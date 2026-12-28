@@ -34,6 +34,8 @@
 
 管理接口均需 `Authorization: Bearer $PAGES_API_TOKEN`。
 
+> 生产环境建议从集群内调用管理 API（`http://fd-pages.fd-prod.svc.cluster.local`）；公网入口 `pages.finddatatech.cloud` 的雷池 WAF 会拦截二进制 zip 上传（403），这是预期防护，公网只开放分享页与 `/v1/reports`。
+
 ### 上传站点（zip）
 
 ```bash
@@ -97,7 +99,7 @@ curl -sS -X PATCH "https://pages.finddatatech.cloud/v1/reports/<reportId>" \
 
 ```bash
 npm ci
-npm test                      # 14 个单测（MemoryStore + HTTP 全链路）
+npm test                      # 16 个单测（MemoryStore + HTTP 全链路）
 # 可选：真实 PG 的 PgStore 集成测试（会 DROP 目标库里的 pages_* 表）
 TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node --test test/pg-store.test.js
 ```
@@ -108,3 +110,4 @@ TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node
 - 部署清单：`fd-infra-deploy/all-services/prod/fd-pages.yaml`（ns `fd-prod`，NodePort 31924，PVC `fd-pages-data`，Secret `fd-pages-env` 在集群内单独维护）。
 - 边缘：`pages.finddatatech.cloud` A → 103.236.89.212，雷池 site 31 加域并重签 SAN 证书，cheap1 Caddy 增加 `pages.finddatatech.cloud:8080` → 各节点 `:31924`。
 - 健康检查：`GET /healthz`。
+- 生产状态（2026-12-29）：已部署 `fd-prod/fd-pages`（镜像 `sha-047ff99`），`https://pages.finddatatech.cloud/` 返回 200；site31 证书 29 SAN（含 `pages.finddatatech.cloud`，不再含由 EdgeOne 托管证书的 `www`）。
