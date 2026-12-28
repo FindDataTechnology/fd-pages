@@ -1,0 +1,54 @@
+import crypto from 'node:crypto';
+
+export const newSiteId = () => `sit_${crypto.randomBytes(8).toString('hex')}`;
+export const newShareId = () => `sh_${crypto.randomBytes(8).toString('hex')}`;
+export const newReportId = () => `rep_${crypto.randomBytes(8).toString('hex')}`;
+// 24 random bytes -> 32 URL-safe characters. The token is the only capability
+// guarding an unlisted page, so it must stay unguessable.
+export const newShareToken = () => crypto.randomBytes(24).toString('base64url');
+
+const iso = (value) => (value ? new Date(value).toISOString() : null);
+
+export function serializeSite(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    sha256: row.sha256,
+    fileCount: Number(row.fileCount ?? 0),
+    totalBytes: Number(row.totalBytes ?? 0),
+    status: row.status || 'active',
+    createdAt: iso(row.createdAt),
+  };
+}
+
+export function serializeShare(row, { includeToken = true } = {}) {
+  if (!row) return null;
+  const out = {
+    id: row.id,
+    siteId: row.siteId,
+    label: row.label || '',
+    expiresAt: iso(row.expiresAt),
+    revokedAt: iso(row.revokedAt),
+    createdAt: iso(row.createdAt),
+    viewCount: Number(row.viewCount ?? 0),
+    lastViewedAt: iso(row.lastViewedAt),
+  };
+  if (includeToken) out.token = row.token;
+  return out;
+}
+
+export function serializeReport(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    token: row.token || null,
+    siteId: row.siteId || null,
+    reason: row.reason,
+    detail: row.detail || '',
+    contact: row.contact || '',
+    status: row.status,
+    createdAt: iso(row.createdAt),
+    updatedAt: iso(row.updatedAt),
+  };
+}

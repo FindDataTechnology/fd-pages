@@ -1,0 +1,118 @@
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+
+const MIME = new Map(Object.entries({
+  html: 'text/html; charset=utf-8',
+  htm: 'text/html; charset=utf-8',
+  js: 'text/javascript; charset=utf-8',
+  mjs: 'text/javascript; charset=utf-8',
+  css: 'text/css; charset=utf-8',
+  json: 'application/json; charset=utf-8',
+  map: 'application/json; charset=utf-8',
+  txt: 'text/plain; charset=utf-8',
+  md: 'text/markdown; charset=utf-8',
+  xml: 'application/xml; charset=utf-8',
+  svg: 'image/svg+xml',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  ico: 'image/x-icon',
+  woff: 'font/woff',
+  woff2: 'font/woff2',
+  ttf: 'font/ttf',
+  otf: 'font/otf',
+  wasm: 'application/wasm',
+  pdf: 'application/pdf',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  csv: 'text/csv; charset=utf-8',
+  webmanifest: 'application/manifest+json',
+}));
+
+export function contentTypeFor(filePath) {
+  const ext = path.extname(filePath).slice(1).toLowerCase();
+  return MIME.get(ext) || 'application/octet-stream';
+}
+
+export function isHtmlType(contentType) {
+  return contentType.startsWith('text/html');
+}
+
+/** Decode the raw URL remainder after /p/<token>/ into safe path segments. */
+export function parseSiteSegments(rawRest) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawRest || '');
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0') || decoded.includes('\\')) return null;
+  const segments = [];
+  for (const seg of decoded.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') return null;
+    segments.push(seg);
+  }
+  return segments;
+}
+
+async function statFile(p) {
+  try {
+    const st = await fsp.stat(p);
+    return st.isFile() ? st : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve a request path to a static file inside siteDir. Supports directory
+ * index.html and clean URLs (/about -> about.html or about/index.html).
+ */
+export async function resolveSiteFile(siteDir, segments) {
+  const target = path.resolve(siteDir, ...segments);
+  if (target !== siteDir && !target.startsWith(siteDir + path.sep)) return null;
+
+  const direct = await statFile(target);
+  if (direct) return { filePath: target, stat: direct };
+
+  let dirStat = null;
+  try { dirStat = await fsp.stat(target); } catch { /* missing */ }
+  if (dirStat && dirStat.isDirectory()) {
+    const idx = path.join(target, 'index.html');
+    const st = await statFile(idx);
+    return st ? { filePath: idx, stat: st } : null;
+  }
+
+  const last = segments[segments.length - 1] || '';
+  if (segments.length > 0 && !last.includes('.')) {
+    const asHtml = await statFile(`${target}.html`);
+    if (asHtml) return { filePath: `${target}.html`, stat: asHtml };
+    const asDirIndex = await statFile(path.join(target, 'index.html'));
+    if (asDirIndex) return { filePath: path.join(target, 'index.html'), stat: asDirIndex };
+  }
+  return null;
+}
+
+export function badgeHtml(token) {
+  const href = `/report?token=${encodeURIComponent(token)}`;
+  return (
+    '<div id="fd-pages-badge" style="position:fixed;right:12px;bottom:12px;z-index:2147483647;' +
+    "font:12px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;" +
+    'background:rgba(17,24,39,.82);color:#fff;padding:6px 10px;border-radius:999px;' +
+    'box-shadow:0 2px 8px rgba(0,0,0,.2)">' +
+    `<a href="${href}" style="color:#fff;text-decoration:none" rel="noopener">AI 辅助创建 · 举报 / Report</a></div>`
+  );
+}
+
+export function injectBadge(html, token) {
+  const badge = badgeHtml(token);
+  const idx = html.toLowerCase().lastIndexOf('</body>');
+  if (idx === -1) return html + badge;
+  return html.slice(0, idx) + badge + html.slice(idx);
+}
