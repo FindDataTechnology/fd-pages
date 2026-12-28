@@ -21,6 +21,7 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       totalBytes: 1234,
     });
     assert.equal(site.id, 'sit_test01');
+    assert.equal(site.spa, false);
     assert.equal(site.fileCount, 3);
     assert.equal(Number(site.totalBytes), 1234);
     assert.ok(site.createdAt instanceof Date);

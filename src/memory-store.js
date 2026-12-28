@@ -21,6 +21,7 @@ export class MemoryStore {
       fileCount: site.fileCount,
       totalBytes: site.totalBytes,
       status: 'active',
+      spa: Boolean(site.spa),
       createdAt: new Date(),
     };
     this.sites.set(row.id, row);

@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS pages_sites (
   file_count INTEGER NOT NULL DEFAULT 0,
   total_bytes BIGINT NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',
+  spa BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS pages_sites_created_idx ON pages_sites (created_at DESC);
@@ -50,7 +51,7 @@ CREATE TABLE IF NOT EXISTS pages_audit_log (
 );
 `;
 
-const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, created_at AS "createdAt"`;
+const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa, created_at AS "createdAt"`;
 const SHARE_COLS = `id, site_id AS "siteId", token, label, expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
 
@@ -78,9 +79,9 @@ export class PgStore {
   // --- sites -------------------------------------------------------------
   async createSite(site) {
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status)
-       VALUES ($1, $2, $3, $4, $5, 'active') RETURNING ${SITE_COLS}`,
-      [site.id, site.name, site.sha256, site.fileCount, site.totalBytes],
+      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa)
+       VALUES ($1, $2, $3, $4, $5, 'active', $6) RETURNING ${SITE_COLS}`,
+      [site.id, site.name, site.sha256, site.fileCount, site.totalBytes, Boolean(site.spa)],
     );
     return rows[0];
   }

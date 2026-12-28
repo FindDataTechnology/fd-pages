@@ -99,6 +99,24 @@ export async function resolveSiteFile(siteDir, segments) {
   return null;
 }
 
+export function rewriteCssUrls(css, token) {
+  const prefix = `/p/${token}/`;
+  return css.replace(/url\(\s*(['"]?)\/(?!\/|p\/)/gi, (m, quote) => `url(${quote}${prefix}`);
+}
+
+/**
+ * Rewrite root-absolute URLs (href="/x", src="/x", CSS url(/x)) so sites built
+ * with a "/" base (Vite/CRA/Next static exports) keep working under /p/<token>/.
+ */
+export function rewriteHtmlUrls(html, token) {
+  const prefix = `/p/${token}/`;
+  const out = html.replace(
+    /(\s(?:href|src|action|poster)\s*=\s*)(["']?)\/(?!\/|p\/)/gi,
+    (m, attr, quote) => `${attr}${quote}${prefix}`,
+  );
+  return rewriteCssUrls(out, token);
+}
+
 export function badgeHtml(token) {
   const href = `/report?token=${encodeURIComponent(token)}`;
   return (

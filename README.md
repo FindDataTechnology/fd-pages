@@ -45,6 +45,8 @@ curl -sS -X POST "https://pages.finddatatech.cloud/v1/sites?name=my-site" \
 ```
 
 - zip 根目录须有 `index.html`；如果 zip 只有一个顶层目录（如 `dist/` 包着所有文件），会自动剥掉这一层。
+- 构建时用根绝对路径的站点（Vite / CRA / Next 静态导出，如 `/assets/app.js`、CSS `url(/assets/x.png)`）无需改构建配置：服务端在返回 HTML / CSS 时会把单斜杠根路径自动改写到 `/p/<token>/` 前缀下（JS 文件内硬编码的根绝对路径不改写，需要站点自己用相对路径或配 base）。
+- SPA（前端路由）站点上传时加 `&spa=1`：找不到文件且路径无扩展名时回退到 `index.html`（200）；缺资源（`.js`/`.css` 等）仍返回 404。
 - 自动跳过 `__MACOSX/`、`.DS_Store`、`._*`。
 - 拒绝绝对路径、`..` 路径穿越、符号链接；超限返回 400/413。
 

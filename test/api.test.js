@@ -379,3 +379,53 @@ test('makeZip helper produces a buffer accepted by upload', async (t) => {
   const res = await uploadZip(baseUrl, { 'index.html': '<html><body>helper</body></html>' });
   assert.equal(res.status, 201);
 });
+test('root-absolute URLs in HTML and CSS are rewritten under the share prefix', async (t) => {
+  const { baseUrl } = await startTestServer(t);
+  const { share } = await createSiteWithShare(t, baseUrl, {
+    'index.html':
+      '<html><head><link rel="stylesheet" href="/assets/app.css"></head>' +
+      '<body><img src="/assets/bg.png"><script type="module" src="/assets/app.js"></script></body></html>',
+    'assets/app.css': 'body{background:url(/assets/bg.png)}',
+    'assets/app.js': 'console.log("vite")',
+    'assets/bg.png': Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+  });
+  const html = await (await fetch(`${baseUrl}/p/${share.token}/`)).text();
+  assert.match(html, new RegExp(`href="/p/${share.token}/assets/app.css"`));
+  assert.match(html, new RegExp(`src="/p/${share.token}/assets/app.js"`));
+  assert.match(html, new RegExp(`src="/p/${share.token}/assets/bg.png"`));
+  // the platform badge keeps its own unprefixed report link
+  assert.match(html, new RegExp(`href="/report\\?token=${share.token}"`));
+
+  const css = await (await fetch(`${baseUrl}/p/${share.token}/assets/app.css`)).text();
+  assert.equal(css, `body{background:url(/p/${share.token}/assets/bg.png)}`);
+
+  const js = await fetch(`${baseUrl}/p/${share.token}/assets/app.js`);
+  assert.equal(await js.text(), 'console.log("vite")');
+  const png = await fetch(`${baseUrl}/p/${share.token}/assets/bg.png`);
+  assert.equal(png.status, 200);
+  assert.equal(png.headers.get('content-type'), 'image/png');
+});
+
+test('spa=1 makes unknown extensionless routes fall back to index.html', async (t) => {
+  const { baseUrl } = await startTestServer(t);
+  const up = await uploadZip(baseUrl, {
+    'index.html': '<html><body>spa shell</body></html>',
+    'assets/app.js': 'console.log("spa")',
+  }, { name: 'spa-site', spa: true });
+  assert.equal(up.status, 201);
+  const { site } = await up.json();
+  assert.equal(site.spa, true);
+  const shareRes = await fetch(`${baseUrl}/v1/sites/${site.id}/shares`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  const { share } = await shareRes.json();
+
+  const deep = await fetch(`${baseUrl}/p/${share.token}/dashboard/settings`);
+  assert.equal(deep.status, 200);
+  assert.match(await deep.text(), /spa shell/);
+
+  const missingAsset = await fetch(`${baseUrl}/p/${share.token}/assets/missing.js`);
+  assert.equal(missingAsset.status, 404);
+});

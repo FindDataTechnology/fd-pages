@@ -110,9 +110,10 @@ export async function startTestServer(t, configOverrides = {}) {
   return { baseUrl, store, config, dir };
 }
 
-export async function uploadZip(baseUrl, entries, { name = 'demo', token = TEST_TOKEN } = {}) {
+export async function uploadZip(baseUrl, entries, { name = 'demo', token = TEST_TOKEN, spa = false } = {}) {
   const zip = makeZip(entries);
-  return fetch(`${baseUrl}/v1/sites?name=${encodeURIComponent(name)}`, {
+  const qs = `name=${encodeURIComponent(name)}${spa ? '&spa=1' : ''}`;
+  return fetch(`${baseUrl}/v1/sites?${qs}`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,

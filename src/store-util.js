@@ -18,6 +18,7 @@ export function serializeSite(row) {
     fileCount: Number(row.fileCount ?? 0),
     totalBytes: Number(row.totalBytes ?? 0),
     status: row.status || 'active',
+    spa: Boolean(row.spa),
     createdAt: iso(row.createdAt),
   };
 }

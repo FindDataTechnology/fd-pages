@@ -20,6 +20,8 @@ import {
   isHtmlType,
   parseSiteSegments,
   resolveSiteFile,
+  rewriteCssUrls,
+  rewriteHtmlUrls,
 } from './serve.js';
 
 class HttpError extends Error {
@@ -301,6 +303,7 @@ export function createApp({ store, config, logger = console }) {
     }
     let name = String(url.searchParams.get('name') || 'untitled').trim().slice(0, 120);
     if (!name) name = 'untitled';
+    const spa = ['1', 'true'].includes(String(url.searchParams.get('spa') || '').toLowerCase());
 
     await ensureDirs();
     const tmpZip = path.join(tmpDir, `upload-${crypto.randomBytes(8).toString('hex')}.zip`);
@@ -334,13 +337,13 @@ export function createApp({ store, config, logger = console }) {
 
       let row;
       try {
-        row = await store.createSite({ id: siteId, name, sha256, fileCount, totalBytes });
+        row = await store.createSite({ id: siteId, name, sha256, fileCount, totalBytes, spa });
       } catch (err) {
         await fsp.rm(finalDir, { recursive: true, force: true }).catch(() => {});
         finalDir = null;
         throw err;
       }
-      await audit('site.create', 'site', siteId, { name, fileCount, totalBytes });
+      await audit('site.create', 'site', siteId, { name, fileCount, totalBytes, spa });
       sendJson(res, 201, { site: serializeSite(row) });
     } catch (err) {
       if (finalDir) await fsp.rm(finalDir, { recursive: true, force: true }).catch(() => {});
@@ -373,12 +376,16 @@ export function createApp({ store, config, logger = console }) {
     if (!segments) return sendHtml(res, 404, notFoundHtml());
 
     const siteDir = path.join(sitesDir, site.id);
-    const resolved = await resolveSiteFile(siteDir, segments);
+    let resolved = await resolveSiteFile(siteDir, segments);
+    if (!resolved && site.spa) {
+      const last = segments[segments.length - 1] || '';
+      if (!last.includes('.')) resolved = await resolveSiteFile(siteDir, ['index.html']);
+    }
     if (!resolved) {
       let custom404 = null;
       try {
         const buf = await fsp.readFile(path.join(siteDir, '404.html'));
-        custom404 = injectBadge(buf.toString('utf8'), token);
+        custom404 = injectBadge(rewriteHtmlUrls(buf.toString('utf8'), token), token);
       } catch { /* no custom 404 page */ }
       return sendHtml(res, 404, custom404 || notFoundHtml());
     }
@@ -399,8 +406,15 @@ export function createApp({ store, config, logger = console }) {
 
     if (isHtmlType(contentType)) {
       const raw = await fsp.readFile(resolved.filePath);
-      const body = Buffer.from(injectBadge(raw.toString('utf8'), token));
+      const html = injectBadge(rewriteHtmlUrls(raw.toString('utf8'), token), token);
+      const body = Buffer.from(html);
       await store.recordView(share.id).catch(() => {});
+      res.writeHead(200, { ...baseHeaders, 'Content-Length': body.length });
+      return res.end(method === 'HEAD' ? undefined : body);
+    }
+    if (contentType.startsWith('text/css')) {
+      const raw = await fsp.readFile(resolved.filePath);
+      const body = Buffer.from(rewriteCssUrls(raw.toString('utf8'), token));
       res.writeHead(200, { ...baseHeaders, 'Content-Length': body.length });
       return res.end(method === 'HEAD' ? undefined : body);
     }
