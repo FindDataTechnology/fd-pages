@@ -1,0 +1,506 @@
+{
+  "schema": "object-instance/1",
+  "envelope": "spec-envelope/1",
+  "id": "pkt-001-feature-spec",
+  "title": "行为规格文档",
+  "version": "0.2.0",
+  "status": "review",
+  "owner": "tide",
+  "objectType": "document",
+  "kind": "bdd-scenarios",
+  "template": {
+    "id": "doc-bdd-scenarios",
+    "version": "1.0.0",
+    "digest": "sha256:fe11e1a37db1738946655e4bb529c62d55440ccee1bee48cfab2758c95a1bec6"
+  },
+  "blocks": {
+    "summary": "作为站点所有者（r-owner）与平台运维（r-operator），在 TXT 归属验证与 DNS 指向独立自定义域名边缘入口后，可通过 API/CLI/SDK/管理台一键触发自定义域名激活：平台按域授权协调边缘 ACME 自动签发与续期可信证书并完成 DNS A/CNAME、HTTPS 证书、Host 路由四项探测，把域名如实推进为 pending/provisioning/active/blocked 并给出具体 blockers，支持原地重试且 site.domain.activated 仅发一次；独立自定义域名边缘只在 fd-pages 按域授权允许（TXT 已验证、站点未暂停/未过期/未删除）时签发证书并经 tailnet 回源 fd-pages，撤销即时生效，既有 SafeLine 主站与 pages.finddatatech.cloud 链路不受影响。",
+    "scenarios": [
+      {
+        "id": "SCN-A1-DNS-GUIDANCE",
+        "title": "创建自定义域名返回 TXT 验证与指向自定义域名边缘入口的 DNS 指引",
+        "given": [
+          "一个已发布站点（owner=alice）与 alice 的 sites:write 作用域令牌",
+          "平台已配置自定义域名边缘入口：PAGES_CUSTOM_DOMAIN_CNAME_TARGET 指向独立自定义域名边缘主机名，PAGES_CUSTOM_DOMAIN_EDGE_IPS 给出该边缘公网入口 IP 列表"
+        ],
+        "when": [
+          "通过 POST /v1/sites/{siteId}/domains 创建域名 shop.example.com（或 CLI fd-pages domain add <siteId> shop.example.com、管理台「添加域名」）"
+        ],
+        "then": [
+          "返回 201，域名视图包含 TXT 指引 verification.txtName=_fd-pages-verify.shop.example.com、verification.txtValue=fd-pages-verify=<token>，以及指向自定义域名边缘入口的 CNAME/A 指引 verification.cnameName=shop.example.com、verification.cnameTarget=<PAGES_CUSTOM_DOMAIN_CNAME_TARGET>、verification.edgeIps=<PAGES_CUSTOM_DOMAIN_EDGE_IPS 列表>",
+          "初始状态为 status=pending、verified=false、tlsStatus=pending_domain_verification、tls.status=pending_domain_verification、activationStatus=pending、activationBlockers=[]",
+          "CLI 与管理台展示同一份 TXT 与 CNAME/A 指引，目标地址来自平台配置而不是硬编码的主站主机名"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A1-CONSTRAINTS-PRESERVED",
+        "title": "域名创建的保留后缀、重复主机、配额与 owner 隔离约束保持生效",
+        "given": [
+          "站点 A（owner=alpha）、站点 B（owner=beta）与已用满 maxDomainsPerSite 配额的站点 C（owner=alpha）",
+          "alpha 的 sites:write 令牌与 sites:read 只读令牌；主机名 taken.example.com 已绑定到站点 B；无令牌请求"
+        ],
+        "when": [
+          "以 alpha 令牌分别尝试创建保留后缀主机名 x.finddatatech.cloud、重复主机名 taken.example.com、在站点 B 上创建域名、在站点 C 上创建第 N+1 个域名，以及用只读令牌和无令牌创建域名；并提交非法主机名（含 scheme/path、IP、localhost）"
+        ],
+        "then": [
+          "保留后缀返回 400 reserved_hostname；重复主机返回 409 domain_taken；跨 owner 站点返回 404 site_not_found；超出每站点域名配额返回 429 domain_limit；只读令牌返回 403 forbidden；无令牌返回 401 unauthorized；非法主机名返回 400 invalid_hostname",
+          "所有拒绝均不创建域名记录、不触发边缘授权或证书动作，既有域名与站点状态保持不变"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A1-ACTIVATE-UNVERIFIED",
+        "title": "未通过 TXT 归属验证时激活返回 409 且不向边缘发起证书授权",
+        "given": [
+          "已发布站点绑定自定义域名 shop.example.com，尚未通过 TXT 归属验证（status=pending、verified=false、tlsStatus=pending_domain_verification、activationStatus=pending）"
+        ],
+        "when": [
+          "调用 POST /v1/sites/{siteId}/domains/{domainId}/activate（或 CLI fd-pages domain activate、管理台「一键激活」）"
+        ],
+        "then": [
+          "返回 409 domain_not_verified，错误信息说明需先完成 TXT 归属验证",
+          "不向边缘发起证书授权或签发请求（按域授权与探测调用次数为 0），不改变域名任何状态",
+          "域名保持 status=pending、tlsStatus=pending_domain_verification、activationStatus=pending，不写 site.domain.activated 事件，不产生成功的 site.domain.activate 审计",
+          "随后完成 TXT 验证后 status=active、activationStatus 仍为 pending，等待显式触发激活"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A2-ACTIVATE-SUCCESS",
+        "title": "已验证且 DNS 指向自定义边缘的域名一键激活到 active 并只发一次事件",
+        "given": [
+          "已发布站点（当前版本 v1）绑定域名 shop.example.com，TXT 归属验证已通过（status=active、activationStatus=pending）",
+          "域名 DNS 的 CNAME 或 A 记录已指向平台自定义域名边缘入口（与 PAGES_CUSTOM_DOMAIN_CNAME_TARGET/PAGES_CUSTOM_DOMAIN_EDGE_IPS 匹配）",
+          "边缘按域授权对 shop.example.com 返回允许，已通过 ACME 签发出覆盖该主机名的可信证书，且 https://shop.example.com/ 返回平台站点内容与 X-FD-Pages-Edge: custom-domain 响应头",
+          "已配置订阅 site.domain.activated 的 Webhook"
+        ],
+        "when": [
+          "调用 POST /v1/sites/{siteId}/domains/{domainId}/activate（或 CLI fd-pages domain activate <siteId> <domainId>、管理台「一键激活」），并轮询域名状态直至终态"
+        ],
+        "then": [
+          "激活请求返回成功（202 已受理且 activationStatus=provisioning，或已得到终态时 200），响应体与随后查询的域名视图暴露同一份状态字段：activationStatus、activationBlockers、activationUpdatedAt、tlsStatus 与 tls.{status,checkedAt,blockers,summary}",
+          "终态前查询为 provisioning 或 pending，绝不把未完成状态标为 tlsStatus=active；终态为 activationStatus=active、activationBlockers=[]，域名持久化 tlsStatus=active、tls.status=active、tls.checkedAt 与 tls.summary（dnsA/dnsCname/httpsCertificate/httpsHost 四项均 ok=true、blockers 为空）",
+          "首次从非 active 翻转为 active 时响应 activated=true，写审计 site.domain.activate（含 domainId、hostname、activated=true、tlsStatus=active、blockers=[]），并只产生 1 条 site.domain.activated Webhook 投递（payload 含 siteId 与域名视图）",
+          "站点当前版本、版本列表与文件内容保持不变；GET /v1/sites/{siteId}、GET /v1/sites/{siteId}/domains 与 GET /v1/domains 同步返回 active 状态"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A2-BLOCKED-DNS-RETRY",
+        "title": "DNS 未指向自定义边缘时激活阻塞并给出 blockers，修复后原地重试成功",
+        "given": [
+          "TXT 已验证域名 shop.example.com，DNS 尚未指向自定义域名边缘入口（A 记录缺失或 CNAME 指向其他地址）",
+          "已配置订阅 site.domain.activated 的 Webhook"
+        ],
+        "when": [
+          "调用激活接口并等待终态；随后把 DNS 修正为指向自定义边缘入口、边缘证书就绪后，对同一 domainId 再次调用激活（不重建域名）"
+        ],
+        "then": [
+          "首次激活终态为 activationStatus=blocked、activationBlockers 包含失败项 dnsA 与/或 dnsCname（与探测结果一致），tlsStatus 保持 edge_activation_required，activated=false",
+          "不产生 site.domain.activated Webhook；写审计 site.domain.activate 记录阻塞结果、blockers 与 activated=false；域名 id、TXT 验证状态与站点内容不变",
+          "修复后第二次激活保持同一 domainId 原地推进 provisioning→active：activationStatus=active、activationBlockers=[]、tlsStatus=active、activated=true，此时才产生 1 条 site.domain.activated 投递",
+          "阻塞与成功两次激活在审计中均可按同一 domainId 追溯，不需要删除重建域名"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A2-BLOCKED-CERT-RETRY",
+        "title": "边缘证书未签发或不可信时激活阻塞于 httpsCertificate，修复后原地重试成功",
+        "given": [
+          "TXT 已验证且 DNS 已指向自定义边缘入口的域名 shop.example.com",
+          "边缘尚未完成 ACME 签发（TLS 握手失败）、证书不受信任/主机名不匹配/已过期，或 HTTPS 响应缺少 X-FD-Pages-Edge: custom-domain 标识"
+        ],
+        "when": [
+          "调用激活接口并等待终态；随后边缘完成证书签发并通过 Host 返回平台站点内容后，对同一域名再次调用激活"
+        ],
+        "then": [
+          "首次激活终态 activationStatus=blocked，activationBlockers 精确反映失败项（如 httpsCertificate、httpsHost），dnsA/dnsCname 保持通过，tlsStatus 保持 edge_activation_required，activated=false，不发 site.domain.activated",
+          "域名视图与 GET /v1/sites/{siteId}/domains 同步展示 blocked 状态与 blockers，不出现 active",
+          "修复后重试无需重建域名即变为 active、tlsStatus=active、activationBlockers=[]，site.domain.activated 仅发 1 次"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A2-IDEMPOTENT",
+        "title": "重复激活与自检幂等，并发触发也只发一次激活事件",
+        "given": [
+          "域名已激活（activationStatus=active、tlsStatus=active），已存在 1 条 site.domain.activated Webhook 投递"
+        ],
+        "when": [
+          "在探测条件保持通过的情况下再次调用激活接口，再调用 POST /v1/sites/{siteId}/domains/{domainId}/check 激活自检；并并发触发两次激活或自检"
+        ],
+        "then": [
+          "再次激活返回 activationStatus=active、tlsStatus=active、activated=false、activationBlockers=[]，activationUpdatedAt 与 tls.checkedAt 刷新为本次时间",
+          "site.domain.activated 事件与 Webhook 投递总数保持为 1，不新增 activated=true 的 site.domain.activate 成功审计记录",
+          "并发触发时只有一次非 active→active 翻转产生 activated=true 与 1 条 site.domain.activated，其余请求返回 activated=false 或轮询到 active",
+          "站点内容、版本与发布状态保持不变"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A2-SURFACES",
+        "title": "CLI、SDK、管理台与域名接口同步展示激活状态、阻塞项与轮询结果",
+        "given": [
+          "两个 TXT 已验证域名：ok.example.test 满足激活条件，blocked.example.test 的 DNS 未指向自定义边缘入口",
+          "CLI 已配置 FD_PAGES_URL 与 PAGES_API_TOKEN；SDK 使用同一地址与令牌；管理台可登录对应站点"
+        ],
+        "when": [
+          "执行 fd-pages domain activate <siteId> <okDomainId> [--json]、fd-pages domain activate <siteId> <blockedDomainId> [--json] 与文本模式输出",
+          "通过 SDK 调用 activateDomain(siteId, domainId) 并轮询域名状态",
+          "在管理台站点详情点击域名行「一键激活」按钮并观察轮询与阻塞项展示"
+        ],
+        "then": [
+          "CLI 对成功激活退出码 0，输出 activationStatus=active、tlsStatus=active、activated=true 且 blockers 为空；对阻塞激活退出码 2，输出 activationStatus=blocked 与具体 activationBlockers；--json 字段与 API 响应一致",
+          "SDK 返回与 API 一致的激活状态与阻塞项并支持轮询至终态",
+          "管理台域名行展示 activationStatus、tlsStatus、阻塞项与最近更新时间，点击后轮询更新为 active/blocked 并展示 blockers",
+          "GET /v1/sites/{siteId}/domains、GET /v1/sites/{siteId} 与 GET /v1/domains 返回同一份激活状态，不出现不同入口状态不一致"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-ACTIVATE-AUTH-SCOPE",
+        "title": "激活接口遵守认证、作用域与 owner 隔离",
+        "given": [
+          "站点 A（owner=alpha）拥有已验证域名 a.example.test；站点 B（owner=beta）拥有已验证域名 b.example.test",
+          "alpha 的 sites:write 与 sites:read 令牌、beta 的 sites:write 令牌、无令牌请求"
+        ],
+        "when": [
+          "分别以 alpha sites:write、alpha sites:read、beta sites:write、无令牌调用站点 A 域名激活；用 alpha 与 beta 令牌互相访问对方站点域名；用 alpha 令牌访问不存在的 domainId"
+        ],
+        "then": [
+          "alpha sites:write 对站点 A 域名可正常进入激活流程",
+          "alpha sites:read 返回 403 forbidden；无令牌返回 401 unauthorized；跨 owner 访问站点域名返回 404 site_not_found；不存在的 domainId 返回 404 domain_not_found",
+          "所有拒绝不改变任何域名状态、不发起探测或边缘授权，也不产生 site.domain.activated 事件或成功激活审计"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A3-REVOKE-SUSPENDED",
+        "title": "站点暂停后按域授权立即拒绝且 Host 访问返回 410",
+        "given": [
+          "域名 shop.example.com 已激活（tlsStatus=active、activationStatus=active），所属站点正常可访问",
+          "按域授权端点与自定义域名边缘运行中"
+        ],
+        "when": [
+          "暂停站点后，以服务令牌请求 GET /v1/edge/ask?domain=shop.example.com，并以 Host: shop.example.com 访问 https://shop.example.com/",
+          "随后恢复站点（取消暂停）并再次请求按域授权与访问该 Host"
+        ],
+        "then": [
+          "暂停期间按域授权返回结构化拒绝 allowed=false 且 reason 指明站点已暂停（site_suspended），写审计 edge.ask（含 hostname、allowed=false、reason）",
+          "暂停期间以该 Host 访问返回 410 且保留 X-FD-Pages-Edge: custom-domain 响应头，不返回站点内容；边缘不会为该域名签发新证书",
+          "站点暂停与恢复操作及拒绝记录可在审计中追溯",
+          "恢复站点后按域授权重新返回 allowed=true，Host 访问恢复 200 与站点内容"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A3-REVOKE-DELETED-EXPIRED",
+        "title": "域名或站点删除、站点过期后按域授权立即失效且访问返回明确 404",
+        "given": [
+          "两个已激活域名分别绑定在站点 1 与站点 2，且各自通过边缘可正常访问"
+        ],
+        "when": [
+          "分别删除域名、删除站点、将站点置为已过期（expires_at 已过），并在每种状态下请求 GET /v1/edge/ask?domain=<原hostname> 且以原 Host 访问 https://<hostname>/"
+        ],
+        "then": [
+          "按域授权对已删除域名、已删除站点、已过期站点均返回结构化拒绝 allowed=false（reason 分别为 domain_not_found 或 site_expired），不返回任何 owner 数据",
+          "已过期站点仍命中自定义域名路由并返回 404（带 X-FD-Pages-Edge: custom-domain），不返回站点内容；域名或站点被删除后该 Host 不再命中自定义域名路由，返回 404 且不泄露任何站点内容",
+          "边缘不再为这些 hostname 签发新证书；每次拒绝写审计 edge.ask（hostname、allowed=false、reason），删除或过期导致的撤销可追溯"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-EDGE-ASK-ALLOW",
+        "title": "按域授权仅对 TXT 已验证且站点可用的域名返回允许且不回显 owner 数据",
+        "given": [
+          "平台配置了非空 PAGES_EDGE_ASK_TOKEN 共享服务令牌",
+          "域名 shop.example.com 已通过 TXT 归属验证（status=active、verifiedAt 非空），所属站点存在、未暂停、未过期且未删除"
+        ],
+        "when": [
+          "边缘 on-demand TLS 的 ask 回调携带正确的 PAGES_EDGE_ASK_TOKEN 请求头请求 GET /v1/edge/ask?domain=shop.example.com（包括大小写或末尾点等规范形式）"
+        ],
+        "then": [
+          "返回 200 与结构化 JSON { allowed: true, domain: \"shop.example.com\", reason: \"ok\" }",
+          "响应仅包含授权结论与规范化主机名，不包含 siteId、owner、站点名称、版本或令牌等 owner 数据",
+          "写入一条按域授权审计 edge.ask（含 hostname、allowed=true、reason；不记录令牌明文）",
+          "TXT 已验证但尚未激活（tlsStatus=edge_activation_required）的域名同样允许，保证激活过程中边缘可签发证书"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-EDGE-ASK-DENY",
+        "title": "未验证、保留后缀、暂停、过期、删除或不存在的域名一律拒绝",
+        "given": [
+          "正确的 PAGES_EDGE_ASK_TOKEN 服务令牌；以下主机名场景：未通过 TXT 验证的已绑定域名、保留后缀主机名（如 x.finddatatech.cloud）、站点已暂停的已验证域名、站点已过期的已验证域名、站点删除后的域名、域名已删除的主机名、从未绑定的任意主机名、缺失或非法的 domain 参数"
+        ],
+        "when": [
+          "分别请求 GET /v1/edge/ask?domain=<hostname>（带正确服务令牌）"
+        ],
+        "then": [
+          "一律返回非 2xx 拒绝（策略拒绝如 403，参数非法 400）与结构化 JSON { allowed: false, reason: <原因> }，原因至少可区分 domain_not_verified、reserved_hostname、site_suspended、site_expired、domain_not_found、invalid_domain",
+          "不返回任何 owner 数据，不修改域名或站点状态",
+          "每次拒绝写入审计 edge.ask（含 hostname、allowed=false、reason；不记录令牌明文）"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-EDGE-ASK-AUTH-FAILCLOSED",
+        "title": "令牌鉴权失败、服务未配置或 fd-pages 不可用时按拒绝处理（fail-closed）",
+        "given": [
+          "一个已验证且站点可用的域名 shop.example.com；平台配置了 PAGES_EDGE_ASK_TOKEN"
+        ],
+        "when": [
+          "分别以缺失令牌、错误令牌、普通管理员/owner Bearer 令牌调用 GET /v1/edge/ask?domain=shop.example.com",
+          "在未配置 PAGES_EDGE_ASK_TOKEN 的 fd-pages 实例调用该端点",
+          "边缘侧模拟 fd-pages 不可用（连接拒绝、超时、5xx 或返回非 JSON）执行 on-demand TLS ask"
+        ],
+        "then": [
+          "缺失令牌返回 401、错误令牌与普通管理员/owner 令牌返回 403，均为结构化拒绝 { allowed: false }，不泄露域名或站点存在性",
+          "未配置 PAGES_EDGE_ASK_TOKEN 时端点 fail-closed：不返回允许（拒绝或 503），任何域名都不被授权",
+          "边缘只有在得到明确 200 且 allowed=true 时才允许签发；ask 失败、超时或异常响应一律按拒绝处理，不为该域名向 ACME 发起签发或续期，TLS 握手失败而不是提供未授权证书",
+          "鉴权失败不产生允许审计或状态变更，响应与审计中不出现令牌明文"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-EDGE-TLS-ISSUE-ROUTE",
+        "title": "已授权域名通过 ACME 自动签发证书并经 Host 回源到 fd-pages",
+        "given": [
+          "TXT 已验证且 DNS CNAME/A 已指向自定义域名边缘入口的域名 shop.example.com，所属站点已发布 v1 内容（含 index.html 与静态资源）",
+          "独立自定义域名边缘已配置 on-demand TLS 与 ask 回调指向 fd-pages 的 GET /v1/edge/ask 并携带 PAGES_EDGE_ASK_TOKEN；边缘可经 tailnet 访问 fd-pages NodePort；ACME CA 可出网"
+        ],
+        "when": [
+          "以 https://shop.example.com/ 发起 TLS 握手与 HTTPS 请求（边缘此前没有该域名证书，且未做逐域配置修改或重启）"
+        ],
+        "then": [
+          "边缘在签发前调用按域授权并得到允许，通过 ACME（HTTP-01 或 TLS-ALPN）自动获得覆盖 shop.example.com 的有效可信证书（证书链受信、SAN/CN 覆盖主机名、处于有效期内）",
+          "请求保留原始 Host 经 tailnet 转发到 fd-pages，返回站点 v1 页面内容且响应带 X-FD-Pages-Edge: custom-domain 头，静态资源、SPA、自定义 404 与非 GET/HEAD 405 等自定义域名既有路由语义保持不变",
+          "全过程无需逐域修改配置或重启边缘；生产验收由公共受信 CA 签发证书，本地自动化可用受控测试 CA 或本地 ACME 等价验证签发决策链路"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-EDGE-CERT-REUSE-RENEW-PERSIST",
+        "title": "证书复用、自动续期与持久化，重复访问和边缘重启不丢证书",
+        "given": [
+          "shop.example.com 已在边缘成功签发证书并正常提供 HTTPS 服务，证书存储目录已持久化"
+        ],
+        "when": [
+          "连续多次访问 https://shop.example.com/",
+          "在证书临近到期时让边缘执行自动续期（或模拟到达续期窗口）",
+          "重启边缘进程/容器（不清空证书存储）后再次访问 https://shop.example.com/"
+        ],
+        "then": [
+          "重复访问复用已存证书，不重复触发 ACME 签发（签发次数保持不变）",
+          "临近到期时自动完成续期，新证书覆盖同一 hostname 且在有效期内，续期不需要逐域重启或人工介入",
+          "边缘重启后从持久化存储加载既有证书继续服务，不因重启丢失证书或重复签发",
+          "边缘提供健康检查与证书到期可观测检查（可报告已存证书的到期时间/剩余天数）"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-EDGE-REVOKE-404-410",
+        "title": "域名或站点暂停、过期、删除后授权失效且访问返回明确 404/410",
+        "given": [
+          "shop.example.com 已通过边缘签发证书并可访问站点内容"
+        ],
+        "when": [
+          "依次将站点暂停、恢复后再使站点过期、再删除域名或站点，并在每种状态下：请求按域授权查询；以 Host: shop.example.com 继续访问 https://shop.example.com/；在无证书缓存的新边缘节点触发对 shop.example.com 的 TLS 握手"
+        ],
+        "then": [
+          "每种撤销状态下的按域授权均返回 allowed=false（site_suspended、site_expired 或 domain_not_found），且不返回 owner 数据",
+          "已暂停站点访问返回 410；已过期或已删除站点/域名访问返回 404；均不泄露站点内容，自定义域名路由响应保留 X-FD-Pages-Edge: custom-domain 标识",
+          "无证书缓存的新边缘节点不会为撤销域名签发新证书（ask 拒绝导致握手失败）；已持有证书的旧节点也不会返回站点内容",
+          "每次拒绝与撤销写入审计，可按 hostname 追溯"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-PHASE0-PRECONDITION-EVIDENCE",
+        "title": "候选自定义域名边缘主机前置验证通过时记录实测证据",
+        "given": [
+          "一个候选独立边缘主机（不属于 SafeLine 主站链路，不影响 pages.finddatatech.cloud）与 fd-pages 生产 NodePort/tailnet 信息"
+        ],
+        "when": [
+          "执行前置验证：公网 80/443 可达性、ACME CA 出网连通性、经 tailnet 访问 fd-pages NodePort 可用性、既有 SafeLine/主站基线对比（验证前后 https://pages.finddatatech.cloud/healthz 与主站路由保持不变）"
+        ],
+        "then": [
+          "四项全部通过，并把实测命令、时间、主机/IP、输出摘要与主站基线对比记录为可复核证据",
+          "只有记录证据后才进入后续边缘实现、部署与生产验收"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-PHASE0-BLOCKED",
+        "title": "前置验证不满足时标记 BLOCKED 并停止后续实现与生产验收，不伪造通过",
+        "given": [
+          "候选边缘主机或网络条件中至少一项不满足：公网 80/443 不可达、ACME CA 不可出网、经 tailnet 无法访问 fd-pages NodePort，或会影响既有 SafeLine/主站"
+        ],
+        "when": [
+          "执行前置验证并核验结果"
+        ],
+        "then": [
+          "在结果与记录中标记 BLOCKED，写明失败项、实测输出与阻塞原因",
+          "停止后续边缘实现、证书签发与生产验收，不伪造证书、不把未验证能力标为完成",
+          "不修改 SafeLine 主站配置与既有 pages.finddatatech.cloud 链路"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-CONTRACT-META",
+        "title": "契约冻结与能力元数据同步且不泄露服务令牌",
+        "given": [
+          "v0.18 契约已冻结：激活 API 与状态字段/错误码、GET /v1/edge/ask 与 PAGES_EDGE_ASK_TOKEN 请求头、环境变量、DNS 指引字段、部署仓边缘配置路径与回滚方案写入文档"
+        ],
+        "when": [
+          "以管理令牌请求 GET /v1/meta",
+          "检查 docs/CUSTOM_DOMAINS.md、docs/STABILITY.md 与 README 中的契约、配置与部署路径记录"
+        ],
+        "then": [
+          "/v1/meta 的 capabilities 包含域名自助激活能力（如 sites.domain_activate），webhookEvents 包含 site.domain.activated，limits 包含 customDomainCnameTarget、customDomainEdgeIps 与 domainCheckTimeoutMs",
+          "/v1/meta 与任何管理响应均不包含 PAGES_EDGE_ASK_TOKEN、PAGES_API_TOKEN 等凭据值",
+          "文档记录的激活状态字段（activationStatus、activationBlockers、activationUpdatedAt 与 tlsStatus、tls.*）、错误码（409 domain_not_verified、404 site_not_found/domain_not_found 等）、请求头名称、环境变量与部署仓边缘配置路径、回滚方案完整且与实现一致"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-EDGE-DEPLOY-ROLLBACK",
+        "title": "边缘配置可校验、可重复部署、可回滚且不影响既有主站",
+        "given": [
+          "部署仓中已准备自定义域名边缘配置与运维/回滚方案草稿，且不改动 SafeLine 主站站点配置与既有平台 Caddy 主站站点配置"
+        ],
+        "when": [
+          "校验边缘配置并连续两次执行重复部署",
+          "模拟部署或配置失败触发回滚演练，恢复上一版配置并重新加载边缘",
+          "对比部署前后既有 pages.finddatatech.cloud 与 SafeLine 主站路由及证书"
+        ],
+        "then": [
+          "配置校验通过；重复部署结果一致（幂等、无配置漂移），不产生重复站点或重复证书配置",
+          "部署失败时可回滚到上一版配置并恢复服务，回滚过程有记录；边缘配置与主站配置隔离，变更 diff 不包含对 SafeLine 主站站点与平台证书链路的修改",
+          "部署前后既有主站访问（healthz、页面、证书）保持不变；边缘具备健康检查与证书到期可观测检查及操作文档"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-PROD-FULL-ACCEPTANCE",
+        "title": "生产真实可控测试域名全链路与负向验收后清理测试数据",
+        "given": [
+          "生产 fd-pages 已部署 v0.18 且配置 PAGES_CUSTOM_DOMAIN_CNAME_TARGET、PAGES_CUSTOM_DOMAIN_EDGE_IPS、PAGES_EDGE_ASK_TOKEN 指向新的自定义域名边缘；存在可控制 DNS TXT/CNAME 的测试域名"
+        ],
+        "when": [
+          "执行全链路：创建测试站点→创建域名→配置 TXT 并验证→DNS 指向自定义边缘→一键激活→等待 ACME 自动签发可信证书→观察 active→复核 CLI/管理台/SDK",
+          "执行负向：未验证域名激活返回 409 且无证书签发；错误令牌或异常 ask 被拒绝；站点暂停后访问 410；域名或站点删除/过期后授权失效；访问 pages.finddatatech.cloud 主站",
+          "验收完成后清理测试站点、域名、Webhook、临时令牌与证书测试记录，并核对生产业务表回到基线"
+        ],
+        "then": [
+          "全链路成功：activationStatus=active、tlsStatus=active、activationBlockers=[]、tls.checkedAt 与四项探测摘要齐全；site.domain.activated 恰好 1 次；证书由公共受信 CA 签发并覆盖测试域名；CLI、管理台与 SDK 同步显示 active",
+          "负向全部符合预期：未验证 409 不触发签发、错误 ask 被拒、暂停 410、删除或过期撤销、pages.finddatatech.cloud 主站访问与证书不受影响",
+          "验收后测试数据清理完毕，生产业务表归零或回到基线（审计日志保留验收记录），临时凭据不留存"
+        ],
+        "status": "planned"
+      }
+    ],
+    "edgeCases": [
+      "站点暂停或过期期间触发激活不能成功：activationStatus=blocked，activationBlockers 反映站点不可用原因（如 site_suspended、site_expired），不写 tlsStatus=active、不发 site.domain.activated；站点恢复后同一域名原地重试可成功",
+      "domain 参数缺失、为空、含端口/路径/通配符或为非法主机名时按域授权返回 400 结构化拒绝（invalid_domain），不当作允许",
+      "主机名大小写与末尾点规范化：SHOP.Example.COM. 视为 shop.example.com；IDNA 域名按 ASCII 形式匹配；保留后缀判断在规范化之后进行",
+      "按域授权对已激活与仅 TXT 已验证（未激活）域名都允许；是否 active 不参与签发授权判定，激活状态与路由结果由激活流程如实反映",
+      "同一域名并发触发激活或自检时只有一次非 active→active 翻转产生 activated=true 与 1 条 site.domain.activated，其余请求返回 activated=false 或轮询到 active",
+      "激活流程只更新域名激活/TLS 字段与检查摘要，不修改站点当前版本、版本列表、文件内容或发布状态",
+      "v0.17 的 POST /v1/sites/{siteId}/domains/{domainId}/check 自检接口保持可用并与激活共用同一份 tlsStatus 与 tls.* 状态；已激活域名自检失败会如实降级为 edge_activation_required，修复后再次转为 active 时只再发一次 site.domain.activated",
+      "旧库原地迁移保留既有 pages_site_domains 域名数据与 tlsStatus/tlsCheckedAt/tlsSummary，不丢数据，迁移后行为与新库一致",
+      "按域授权审计与激活审计不记录令牌明文；拒绝响应不回显 siteId、owner、站点名等 owner 数据",
+      "边缘 ask 失败包含连接拒绝、超时、5xx、非 JSON 响应与 TLS 错误，全部按拒绝处理（fail-closed），不缓存允许结果导致撤销后继续放行",
+      "证书存储为空、丢失或边缘重启后，仅在按域授权允许时重新获取证书；已撤销域名仍被拒绝",
+      "生产配置 PAGES_CUSTOM_DOMAIN_CNAME_TARGET 与 PAGES_CUSTOM_DOMAIN_EDGE_IPS 指向新边缘后，域名创建指引、激活探测与文档保持一致；未配置 PAGES_EDGE_ASK_TOKEN 的实例按域授权 fail-closed",
+      "本地自动化测试通过注入可控 DNS/TLS/HTTP 探针（与 v0.17 相同方式）确定性覆盖 provisioning→active/blocked 状态转换、阻塞项、原地重试与幂等；真实 ACME 签发与回滚演练在生产/边缘环境验证"
+    ],
+    "openQuestions": [
+      "按域授权请求头的具体名称（如 X-FD-Pages-Edge-Ask-Token 或 Authorization: Bearer）与部署仓自定义域名边缘配置的最终路径需在任务 1.2/1.3 冻结，并同步到 Caddy 配置、部署脚本与运维文档",
+      "候选自定义域名边缘主机的具体主机名/IP、ACME CA（如 Let's Encrypt）与 ACME 挑战方式（HTTP-01 或 TLS-ALPN）需在任务 1.1 前置验证中确认；若不满足 80/443 可达、ACME 出网或 tailnet 回源任一条件将标记 BLOCKED",
+      "激活 API 的受理状态码（202 受理加轮询或 200 直接终态）需与 CLI/管理台轮询语义保持一致；无论哪种，终态前绝不能出现 tlsStatus=active",
+      "边缘证书续期失败的告警阈值与重试策略（证书剩余有效期天数告警、ACME 限流退避）需在可观测检查与运维文档中明确"
+    ]
+  },
+  "refs": [
+    {
+      "id": "product-blueprint",
+      "path": "../../../../../product-blueprints/fd-pages.yaml"
+    },
+    {
+      "id": "change-proposal",
+      "path": "../../../../../openspec/changes/fd-pages-v018-domain-self-service-tls/proposal.md"
+    },
+    {
+      "id": "change-tasks",
+      "path": "../../../../../openspec/changes/fd-pages-v018-domain-self-service-tls/tasks.md"
+    },
+    {
+      "id": "custom-domains-doc",
+      "path": "../../../../CUSTOM_DOMAINS.md"
+    },
+    {
+      "id": "stability-doc",
+      "path": "../../../../STABILITY.md"
+    },
+    {
+      "id": "app-source",
+      "path": "../../../../../src/app.js"
+    },
+    {
+      "id": "domain-activation-source",
+      "path": "../../../../../src/domain-activation.js"
+    },
+    {
+      "id": "config-source",
+      "path": "../../../../../src/config.js"
+    },
+    {
+      "id": "store-util-source",
+      "path": "../../../../../src/store-util.js"
+    },
+    {
+      "id": "pg-store-source",
+      "path": "../../../../../src/pg-store.js"
+    },
+    {
+      "id": "memory-store-source",
+      "path": "../../../../../src/memory-store.js"
+    },
+    {
+      "id": "cli-source",
+      "path": "../../../../../bin/fd-pages.js"
+    },
+    {
+      "id": "sdk-source",
+      "path": "../../../../../sdk/fd-pages-client.js"
+    },
+    {
+      "id": "admin-console-source",
+      "path": "../../../../../src/admin-console.js"
+    },
+    {
+      "id": "webhooks-source",
+      "path": "../../../../../src/webhooks.js"
+    },
+    {
+      "id": "domain-activation-test",
+      "path": "../../../../../test/domain-activation.test.js"
+    },
+    {
+      "id": "readme",
+      "path": "../../../../../README.md"
+    }
+  ],
+  "changelog": [
+    {
+      "version": "0.1.0",
+      "change": "由模板 doc-bdd-scenarios@1.0.0 初始化"
+    },
+    {
+      "version": "0.2.0",
+      "change": "按 us-fp-domain-self-service-activation 与 us-fp-custom-domain-edge-tls 的 A1–A3 及 Phase 0/契约冻结任务补全 22 个 Given/When/Then 行为场景、边界条件与待澄清问题（specify 阶段，状态 review）"
+    }
+  ]
+}
