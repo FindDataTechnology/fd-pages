@@ -101,7 +101,7 @@ test('scoped API tokens: create, scopes, rotate, expiry, revoke, audit and SDK',
   const sites = await reader.listSites();
   assert.equal(sites.total, 0);
   assert.equal((await reader.stats()).sites, 0);
-  assert.equal((await reader.meta()).version, '0.10.0');
+  assert.equal((await reader.meta()).version, '0.11.0');
   await expectApiError(reader.uploadHtmlSite('<html>x</html>', { name: 'blocked' }), 403, 'forbidden');
   await expectApiError(reader.listApiTokens(), 403, 'forbidden');
   await expectApiError(reader.listOwnerQuotas(), 403, 'forbidden');
@@ -346,11 +346,11 @@ test('sites CSV inventory export: filters, RFC4180 escaping, headers and SDK', a
   assert.match(res.headers.get('content-disposition'), /^attachment; filename="fd-pages-sites-\d{4}-\d{2}-\d{2}\.csv"$/);
   const text = await res.text();
   const lines = text.trimEnd().split('\n');
-  assert.equal(lines[0], 'id,name,owner,project_id,task_id,source,tags,created_at,expires_at,expired,current_version,bytes,files,versions,shares,active_shares');
+  assert.equal(lines[0], 'id,name,owner,project_id,task_id,source,tags,created_at,expires_at,expired,current_version,bytes,files,versions,shares,active_shares,suspended');
   assert.equal(lines.length, 3);
 
   const rowA = parseCsvLine(lines.find((line) => line.startsWith(siteA.site.id)));
-  assert.equal(rowA.length, 16);
+  assert.equal(rowA.length, 17);
   assert.equal(rowA[0], siteA.site.id);
   assert.equal(rowA[1], 'Acme, "Store"');
   assert.equal(rowA[2], 'team,alpha');
@@ -366,6 +366,7 @@ test('sites CSV inventory export: filters, RFC4180 escaping, headers and SDK', a
   assert.equal(rowA[13], '2');
   assert.equal(rowA[14], '1');
   assert.equal(rowA[15], '1');
+  assert.equal(rowA[16], 'false');
 
   const rowB = parseCsvLine(lines.find((line) => line.startsWith(siteB.site.id)));
   assert.equal(rowB[1], 'Other store');
@@ -374,6 +375,7 @@ test('sites CSV inventory export: filters, RFC4180 escaping, headers and SDK', a
   assert.equal(rowB[13], '1');
   assert.equal(rowB[14], '1');
   assert.equal(rowB[15], '0');
+  assert.equal(rowB[16], 'false');
 
   // Filtering works with owner containing comma, tag and search.
   const filteredCsv = await root.exportSitesCsv({
@@ -409,7 +411,7 @@ test('sites CSV inventory export: filters, RFC4180 escaping, headers and SDK', a
   assert.ok(html.includes('id="sites-export-btn"'));
   assert.ok(html.includes('id="tokens-list"'));
   assert.ok(html.includes('id="quotas-list"'));
-  assert.ok(html.includes('v0.10.0'));
+  assert.ok(html.includes('v0.11.0'));
   assert.equal(html.includes(TEST_TOKEN), false);
   const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, 'expected inline admin script');

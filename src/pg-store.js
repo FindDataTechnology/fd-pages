@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS pages_sites (
   redirects JSONB NOT NULL DEFAULT '[]'::jsonb,
   headers JSONB NOT NULL DEFAULT '[]'::jsonb,
   tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+  suspended_at TIMESTAMPTZ,
+  suspend_reason TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
@@ -31,12 +33,15 @@ ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS redirects JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS headers JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS suspend_reason TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS pages_sites_tags_idx ON pages_sites USING GIN (tags);
 CREATE INDEX IF NOT EXISTS pages_sites_created_idx ON pages_sites (created_at DESC);
 CREATE INDEX IF NOT EXISTS pages_sites_owner_idx ON pages_sites (owner);
 CREATE INDEX IF NOT EXISTS pages_sites_project_idx ON pages_sites (project_id);
 CREATE INDEX IF NOT EXISTS pages_sites_task_idx ON pages_sites (task_id);
 CREATE INDEX IF NOT EXISTS pages_sites_expires_idx ON pages_sites (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS pages_sites_suspended_idx ON pages_sites (suspended_at) WHERE suspended_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS pages_site_versions (
   id TEXT PRIMARY KEY,
@@ -46,9 +51,11 @@ CREATE TABLE IF NOT EXISTS pages_site_versions (
   file_count INTEGER NOT NULL DEFAULT 0,
   total_bytes BIGINT NOT NULL DEFAULT 0,
   note TEXT NOT NULL DEFAULT '',
+  spa BOOLEAN,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (site_id, version)
 );
+ALTER TABLE pages_site_versions ADD COLUMN IF NOT EXISTS spa BOOLEAN;
 CREATE INDEX IF NOT EXISTS pages_site_versions_site_idx ON pages_site_versions (site_id, version DESC);
 
 CREATE TABLE IF NOT EXISTS pages_shares (
@@ -202,8 +209,8 @@ CREATE TABLE IF NOT EXISTS pages_owner_quotas (
 
 const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa,
   current_version AS "currentVersion", owner, project_id AS "projectId", task_id AS "taskId", source,
-  expires_at AS "expiresAt", redirects, headers, tags, created_at AS "createdAt"`;
-const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, created_at AS "createdAt"`;
+  expires_at AS "expiresAt", redirects, headers, tags, suspended_at AS "suspendedAt", suspend_reason AS "suspendReason", created_at AS "createdAt"`;
+const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, spa, created_at AS "createdAt"`;
 const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, title, description, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
 const DEPLOY_TOKEN_COLS = `id, site_id AS "siteId", token_hint AS "tokenHint", label, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
@@ -320,6 +327,8 @@ export class PgStore {
             OR tags::text ILIKE ${p} ESCAPE '\\')`,
         );
       }
+    if (filters.suspended === true) where.push('suspended_at IS NOT NULL');
+    else if (filters.suspended === false) where.push('suspended_at IS NULL');
     const { rows } = await this.pool.query(
       `SELECT ${SITE_COLS} FROM pages_sites WHERE ${where.join(' AND ')}
        ORDER BY created_at DESC, id DESC`,
@@ -340,6 +349,8 @@ export class PgStore {
       redirects: 'redirects',
       headers: 'headers',
       tags: 'tags',
+      suspendedAt: 'suspended_at',
+      suspendReason: 'suspend_reason',
     };
     const sets = [];
     const params = [];
@@ -438,10 +449,11 @@ export class PgStore {
 
   // --- site versions -----------------------------------------------------
   async createSiteVersion(v) {
+    const spa = v.spa === undefined || v.spa === null ? null : Boolean(v.spa);
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_site_versions (id, site_id, version, sha256, file_count, total_bytes, note)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${VERSION_COLS}`,
-      [v.id, v.siteId, Number(v.version), v.sha256, v.fileCount, v.totalBytes, v.note || ''],
+      `INSERT INTO pages_site_versions (id, site_id, version, sha256, file_count, total_bytes, note, spa)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ${VERSION_COLS}`,
+      [v.id, v.siteId, Number(v.version), v.sha256, v.fileCount, v.totalBytes, v.note || '', spa],
     );
     return rows[0];
   }

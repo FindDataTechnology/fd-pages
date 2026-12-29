@@ -7,8 +7,8 @@ import path from 'node:path';
 import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
 
-const CLI_VERSION = '0.10.0';
-const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'version', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled']);
+const CLI_VERSION = '0.11.0';
+const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled', 'no-activate', 'suspended', 'active']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 
 Environment:
@@ -24,18 +24,24 @@ Usage:
                    [--access-code C] [--max-views N] [--spa]
                    [--owner O] [--project P] [--task T] [--source S] [--tags A,B] [--json]
   fd-pages sites [--q Q] [--tag T] [--owner O] [--project P] [--task T] [--source S]
-                 [--sort created|name|bytes|files] [--limit N] [--offset N] [--csv] [--out sites.csv] [--json]
+                 [--sort created|name|bytes|files] [--limit N] [--offset N]
+                 [--active|--suspended] [--csv] [--out sites.csv] [--json]
   fd-pages shares [--q Q] [--status active|expired|revoked|all] [--site ID]
                   [--owner O] [--project P] [--task T] [--source S]
                   [--limit N] [--offset N] [--json]
   fd-pages rotate <siteId> <shareId>
   fd-pages revoke <siteId> <shareId>
   fd-pages delete <siteId>
-  fd-pages clone <siteId> [--name N]
+  fd-pages clone <siteId> [--name N] [--version N]
+  fd-pages suspend <siteId> [--reason R] [--json]
+  fd-pages resume <siteId> [--json]
   fd-pages update <siteId> [--name N] [--owner O] [--project P] [--task T]
                   [--source S] [--spa|--no-spa] [--expires-at ISO|none]
                   [--tags A,B|--clear-tags]
                   [--redirects-file FILE] [--headers-file FILE] [--json]
+  fd-pages version upload <siteId> <dir|zip|html> [--note N] [--spa|--no-spa]
+                           [--no-activate] [--json]
+  fd-pages manifest <siteId> [--version N] [--json]
   fd-pages export <siteId> <out.zip> [--version N]
   fd-pages qr <token|slug> [--size 240] [--format svg|png] [--out qr.svg] [--json]
   fd-pages deploy-token create <siteId> [--label L] [--ttl-hours H] [--json]
@@ -76,6 +82,16 @@ function parseArgs(argv) {
     }
     if (token === '-h') { opts.help = true; continue; }
     if (token === '-v') { opts.version = true; continue; }
+    if (token === '--version') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-') && !/^[A-Za-z]/.test(next)) {
+        opts.version = next;
+        i += 1;
+      } else {
+        opts.version = true;
+      }
+      continue;
+    }
     const body = token.replace(/^--/, '');
     const eq = body.indexOf('=');
     if (eq !== -1) {
@@ -152,7 +168,7 @@ function usageError(message) {
 async function main() {
   const { positionals, opts } = parseArgs(process.argv.slice(2));
   const cmd = positionals[0];
-  if (cmd === 'version' || opts.version) {
+  if ((cmd === 'version' && positionals.length === 1) || opts.version === true) {
     console.log(CLI_VERSION);
     return;
   }
@@ -313,6 +329,7 @@ async function main() {
       source: typeof opts.source === 'string' ? opts.source : undefined,
       tag: typeof opts.tag === 'string' ? opts.tag : undefined,
       sort: typeof opts.sort === 'string' ? opts.sort : undefined,
+      suspended: opts.suspended ? true : (opts.active ? false : undefined),
       limit: numberOpt(opts, 'limit', 'limit'),
       offset: numberOpt(opts, 'offset', 'offset'),
     };
@@ -333,7 +350,7 @@ async function main() {
     } else {
       console.log(`total=${data.total} limit=${data.limit} offset=${data.offset} sort=${data.sort}`);
       for (const s of data.sites) {
-        console.log(`${s.id}\t${s.name}\tv${s.currentVersion}\t${s.fileCount} files\t${s.totalBytes} bytes\t[${(s.tags || []).join(',')}]\t${s.owner || '-'}`);
+        console.log(`${s.id}\t${s.name}\tv${s.currentVersion}\t${s.fileCount} files\t${s.totalBytes} bytes\t${s.suspended ? 'SUSPENDED' : 'active'}\t[${(s.tags || []).join(',')}]\t${s.owner || '-'}`);
       }
     }
     return;
@@ -407,6 +424,55 @@ async function main() {
     throw usageError('deploy-token requires create|list|revoke');
   }
 
+  if (cmd === 'version') {
+    const sub = positionals[1];
+    if (sub !== 'upload') throw usageError('version requires: version upload <siteId> <dir|zip|html> [--note N] [--spa|--no-spa] [--no-activate] [--json]');
+    const siteId = positionals[2];
+    const target = positionals[3];
+    if (!siteId || !target) throw usageError('version upload requires <siteId> <dir|zip|html>');
+    const stat = await fsp.stat(target);
+    const uploadOpts = {
+      note: typeof opts.note === 'string' ? opts.note : undefined,
+      spa: opts.spa ? true : (opts['no-spa'] ? false : undefined),
+      activate: opts['no-activate'] ? false : undefined,
+    };
+    let result;
+    if (stat.isDirectory()) {
+      const tmpZip = path.join(os.tmpdir(), `fd-pages-cli-${process.pid}-${Date.now()}.zip`);
+      try {
+        await buildStoredZip(target, tmpZip);
+        result = await pages.uploadVersion(siteId, await fsp.readFile(tmpZip), uploadOpts);
+      } finally {
+        await fsp.rm(tmpZip, { force: true }).catch(() => {});
+      }
+    } else if (/\.(html?|xhtml)$/i.test(target)) {
+      result = await pages.uploadHtmlVersion(siteId, await fsp.readFile(target, 'utf8'), uploadOpts);
+    } else {
+      result = await pages.uploadVersion(siteId, await fsp.readFile(target), uploadOpts);
+    }
+    if (wantsJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(`uploaded v${result.version.version} to ${siteId} (${result.version.fileCount} files, ${result.version.totalBytes} bytes) activated=${Boolean(result.activated)}`);
+    }
+    return;
+  }
+
+  if (cmd === 'manifest') {
+    const siteId = positionals[1];
+    if (!siteId) throw usageError('manifest requires <siteId>');
+    const version = numberOpt(opts, 'version', 'version');
+    const data = await pages.getSiteManifest(siteId, { version });
+    if (wantsJson) {
+      console.log(JSON.stringify(data, null, 2));
+    } else {
+      console.log(`site=${data.siteId} version=v${data.version} current=v${data.currentVersion} files=${data.fileCount} bytes=${data.totalBytes}`);
+      console.log(`digest=${data.digest}`);
+      for (const f of data.files) console.log(`${f.sha256}  ${f.size}\t${f.path}`);
+    }
+    return;
+  }
+
   if (cmd === 'update') {
     const siteId = positionals[1];
     if (!siteId) throw usageError('update requires <siteId>');
@@ -434,8 +500,26 @@ async function main() {
     const data = await pages.updateSite(siteId, patch);
     if (wantsJson) console.log(JSON.stringify(data, null, 2));
     else {
-      console.log(`updated ${data.site.id} (${data.site.name}) expires=${data.site.expiresAt || 'never'} spa=${data.site.spa} tags=${(data.site.tags || []).join(',') || '-'} redirects=${data.site.redirects.length} headers=${data.site.headers.length}`);
+      console.log(`updated ${data.site.id} (${data.site.name}) status=${data.site.suspended ? 'suspended' : 'active'} expires=${data.site.expiresAt || 'never'} spa=${data.site.spa} tags=${(data.site.tags || []).join(',') || '-'} redirects=${data.site.redirects.length} headers=${data.site.headers.length}`);
     }
+    return;
+  }
+
+  if (cmd === 'suspend') {
+    const siteId = positionals[1];
+    if (!siteId) throw usageError('suspend requires <siteId>');
+    const data = await pages.suspendSite(siteId, { reason: typeof opts.reason === 'string' ? opts.reason : undefined });
+    if (wantsJson) console.log(JSON.stringify(data, null, 2));
+    else console.log(`suspended ${data.site.id} (${data.site.name}) reason=${data.site.suspendReason || '-'} at=${data.site.suspendedAt}`);
+    return;
+  }
+
+  if (cmd === 'resume') {
+    const siteId = positionals[1];
+    if (!siteId) throw usageError('resume requires <siteId>');
+    const data = await pages.resumeSite(siteId);
+    if (wantsJson) console.log(JSON.stringify(data, null, 2));
+    else console.log(`resumed ${data.site.id} (${data.site.name})`);
     return;
   }
 
@@ -469,9 +553,13 @@ async function main() {
   if (cmd === 'clone') {
     const siteId = positionals[1];
     if (!siteId) throw usageError('clone requires <siteId>');
-    const data = await pages.cloneSite(siteId, { name: typeof opts.name === 'string' ? opts.name : undefined });
+    const version = numberOpt(opts, 'version', 'version');
+    const data = await pages.cloneSite(siteId, {
+      name: typeof opts.name === 'string' ? opts.name : undefined,
+      version,
+    });
     if (wantsJson) console.log(JSON.stringify(data, null, 2));
-    else console.log(`cloned ${siteId} -> ${data.site.id} (${data.site.name})`);
+    else console.log(`cloned ${siteId}@v${data.source.version} -> ${data.site.id} (${data.site.name})`);
     return;
   }
 

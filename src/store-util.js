@@ -37,6 +37,9 @@ export function serializeSite(row) {
     tags: Array.isArray(row.tags) ? row.tags.map((tag) => String(tag)) : [],
     expiresAt: iso(row.expiresAt),
     expired: Boolean(row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()),
+    suspended: Boolean(row.suspendedAt),
+    suspendedAt: iso(row.suspendedAt),
+    suspendReason: row.suspendReason || '',
     redirects: Array.isArray(row.redirects)
       ? row.redirects.map((rule) => ({ from: rule.from, to: rule.to, status: Number(rule.status || 302) }))
       : [],
@@ -57,6 +60,7 @@ export function serializeSiteVersion(row, currentVersion) {
     fileCount: Number(row.fileCount ?? 0),
     totalBytes: Number(row.totalBytes ?? 0),
     note: row.note || '',
+    spa: row.spa === null || row.spa === undefined ? null : Boolean(row.spa),
     isCurrent: Number(row.version ?? 0) === Number(currentVersion ?? 0),
     createdAt: iso(row.createdAt),
   };

@@ -63,7 +63,7 @@ export function requiredScopesFor(method, pathname) {
     const rest = pathname.slice(`/v1/sites/${sitePart[1]}`.length);
     if (rest === '' || rest === '/') return m === 'GET' ? ['sites:read'] : ['sites:write'];
     if (rest === '/clone') return ['sites:write'];
-    if (rest === '/export' || rest === '/diff' || rest === '/versions' || /^\/versions\/\d+$/.test(rest)) {
+    if (rest === '/export' || rest === '/diff' || rest === '/manifest' || rest === '/versions' || /^\/versions\/\d+$/.test(rest)) {
       return m === 'GET' ? ['sites:read'] : ['sites:write'];
     }
     if (rest.startsWith('/deploy-tokens')) return ['sites:write'];

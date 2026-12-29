@@ -133,7 +133,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    listSites({ owner, projectId, taskId, source, q, tag, sort, limit, offset } = {}) {
+    listSites({ owner, projectId, taskId, source, q, tag, sort, suspended, limit, offset } = {}) {
       return request(`/v1/sites${buildQuery({
         owner,
         project_id: projectId,
@@ -142,6 +142,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
         q,
         tag,
         sort,
+        suspended: suspended === undefined ? undefined : (suspended ? '1' : '0'),
         limit,
         offset,
       })}`);
@@ -153,9 +154,10 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
 
     updateSite(siteId, patch = {}) {
       const body = {};
-      for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source', 'tags', 'redirects', 'headers']) {
+      for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source', 'tags', 'redirects', 'headers', 'suspended']) {
         if (patch[key] !== undefined) body[key] = patch[key];
       }
+      if (patch.suspendReason !== undefined) body.suspend_reason = patch.suspendReason;
       if (patch.expiresAt !== undefined) {
         body.expires_at = patch.expiresAt instanceof Date ? patch.expiresAt.toISOString() : patch.expiresAt;
       }
@@ -166,13 +168,22 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
+    suspendSite(siteId, { reason } = {}) {
+      return this.updateSite(siteId, { suspended: true, ...(reason !== undefined ? { suspendReason: reason } : {}) });
+    },
+
+    resumeSite(siteId) {
+      return this.updateSite(siteId, { suspended: false });
+    },
+
     deleteSite(siteId) {
       return request(`/v1/sites/${encodeURIComponent(siteId)}`, { method: 'DELETE' });
     },
 
-    cloneSite(siteId, { name } = {}) {
+    cloneSite(siteId, { name, version } = {}) {
       const body = {};
       if (name !== undefined) body.name = name;
+      if (version !== undefined) body.version = version;
       return request(`/v1/sites/${encodeURIComponent(siteId)}/clone`, {
         method: 'POST',
         body: JSON.stringify(body),
@@ -180,10 +191,11 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    uploadVersion(siteId, zip, { note, spa } = {}) {
+    uploadVersion(siteId, zip, { note, spa, activate } = {}) {
       return request(`/v1/sites/${encodeURIComponent(siteId)}/versions${buildQuery({
         note,
         spa: spa === undefined ? undefined : (spa ? '1' : '0'),
+        activate: activate === undefined ? undefined : (activate ? '1' : '0'),
       })}`, {
         method: 'POST',
         body: zip,
@@ -191,15 +203,20 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    uploadHtmlVersion(siteId, html, { note, spa } = {}) {
+    uploadHtmlVersion(siteId, html, { note, spa, activate } = {}) {
       return request(`/v1/sites/${encodeURIComponent(siteId)}/versions${buildQuery({
         note,
         spa: spa === undefined ? undefined : (spa ? '1' : '0'),
+        activate: activate === undefined ? undefined : (activate ? '1' : '0'),
       })}`, {
         method: 'POST',
         body: html,
         contentType: 'text/html; charset=utf-8',
       });
+    },
+
+    getSiteManifest(siteId, { version } = {}) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/manifest${buildQuery({ version })}`);
     },
 
     listVersions(siteId) {
@@ -283,12 +300,13 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    batchSites({ action, siteIds, expiresAt, tags } = {}) {
+    batchSites({ action, siteIds, expiresAt, tags, reason } = {}) {
       const body = { action, site_ids: siteIds };
       if (expiresAt !== undefined) {
         body.expires_at = expiresAt instanceof Date ? expiresAt.toISOString() : expiresAt;
       }
       if (tags !== undefined) body.tags = tags;
+      if (reason !== undefined) body.reason = reason;
       return request('/v1/sites/batch', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -541,7 +559,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    async exportSitesCsv({ owner, projectId, taskId, source, q, tag, sort } = {}) {
+    async exportSitesCsv({ owner, projectId, taskId, source, q, tag, sort, suspended } = {}) {
       const query = buildQuery({
         owner,
         project_id: projectId,
@@ -550,6 +568,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
         q,
         tag,
         sort,
+        suspended: suspended === undefined ? undefined : (suspended ? '1' : '0'),
       });
       const res = await fetchImpl(`${base}/v1/sites/export.csv${query}`, { headers: authHeaders });
       const text = await res.text();

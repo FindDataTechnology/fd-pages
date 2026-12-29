@@ -1,4 +1,4 @@
-export function adminConsoleHtml({ version = '0.10.0', publicBaseUrl = '' } = {}) {
+export function adminConsoleHtml({ version = '0.11.0', publicBaseUrl = '' } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -128,6 +128,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
           <input id="sites-q" placeholder="搜索名称 / ID / owner / 标签">
           <input id="sites-tag" placeholder="按标签过滤（如 erp）">
           <select id="sites-sort"><option value="created">最新创建</option><option value="name">按名称</option><option value="bytes">按体积</option><option value="files">按文件数</option></select>
+          <select id="sites-suspended"><option value="">全部状态</option><option value="0">正常</option><option value="1">已暂停</option></select>
           <button id="sites-search-btn" class="primary" type="button">查询</button>
           <button id="sites-export-btn" type="button">导出 CSV</button>
         </div>
@@ -354,6 +355,8 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     if (q) qs.set('q', q);
     if (tag) qs.set('tag', tag);
     qs.set('sort', $('sites-sort').value);
+    var suspendedFilter = $('sites-suspended').value;
+    if (suspendedFilter) qs.set('suspended', suspendedFilter);
     qs.set('limit', '100');
     var data = await api('/v1/sites?' + qs.toString());
     if (!data.sites.length) { $('sites-list').innerHTML = '<div class="muted">没有匹配的站点。</div>'; return; }
@@ -361,7 +364,8 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       var tags = (s.tags || []).map(function (t) { return '<span class="tag">' + esc(t) + '</span>'; }).join('') || '<span class="muted">-</span>';
       var shares = (s.shares || []).length;
       return '<tr>' +
-        '<td><div style="font-weight:600">' + esc(s.name) + '</div><div class="small muted"><code>' + esc(s.id) + '</code></div>' +
+        '<td><div style="font-weight:600">' + esc(s.name) + (s.suspended ? ' <span class="status failed">已暂停</span>' : '') + '</div><div class="small muted"><code>' + esc(s.id) + '</code></div>' +
+        (s.suspended ? '<div class="small muted">原因：' + esc(s.suspendReason || '-') + ' · ' + esc(fmtTime(s.suspendedAt)) + '</div>' : '') +
         (s.owner ? '<div class="small muted">owner: ' + esc(s.owner) + '</div>' : '') +
         (s.projectId ? '<div class="small muted">project: ' + esc(s.projectId) + '</div>' : '') + '</td>' +
         '<td>' + tags + '</td>' +
@@ -372,6 +376,9 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         '<button class="small" data-action="site-share" data-id="' + esc(s.id) + '">创建分享</button>' +
         '<button class="small" data-action="site-tags" data-id="' + esc(s.id) + '" data-tags="' + esc((s.tags || []).join(',')) + '">改标签</button>' +
         '<button class="small" data-action="site-detail" data-id="' + esc(s.id) + '">详情</button>' +
+        (s.suspended
+          ? '<button class="small" data-action="site-resume" data-id="' + esc(s.id) + '" data-name="' + esc(s.name) + '">恢复</button>'
+          : '<button class="small" data-action="site-suspend" data-id="' + esc(s.id) + '" data-name="' + esc(s.name) + '">暂停</button>') +
         '<button class="small danger" data-action="site-delete" data-id="' + esc(s.id) + '" data-name="' + esc(s.name) + '">删除</button>' +
         '</div></td></tr>';
     }).join('');
@@ -382,13 +389,13 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
   async function siteDetail(id) {
     var data = await api('/v1/sites/' + encodeURIComponent(id));
     var versions = (data.versions || []).map(function (v) {
-      return '<li>v' + esc(v.version) + (v.isCurrent ? '（当前）' : '') + ' · ' + esc(fmtBytes(v.totalBytes)) + ' · ' + esc(v.fileCount) + ' 文件 · ' + esc(v.note || '') + ' · ' + esc(fmtTime(v.createdAt)) + '</li>';
+      return '<li>v' + esc(v.version) + (v.isCurrent ? '（当前）' : '（草稿/历史）') + (v.spa ? ' · SPA' : '') + ' · ' + esc(fmtBytes(v.totalBytes)) + ' · ' + esc(v.fileCount) + ' 文件 · ' + esc(v.note || '') + ' · ' + esc(fmtTime(v.createdAt)) + '</li>';
     }).join('');
     var shares = (data.shares || []).map(function (sh) {
       return '<li>' + esc(sh.url || sh.slug || sh.token) + ' · 访问 ' + esc(sh.viewCount) + (sh.revokedAt ? ' · 已撤销' : '') + '</li>';
     }).join('');
     $('site-detail').innerHTML = '<div class="card" style="margin-top:12px"><h3>站点详情 ' + esc(data.site.name) + '</h3>' +
-      '<div class="small muted">ID: <code>' + esc(data.site.id) + '</code> · 规则：重定向 ' + esc((data.site.redirects || []).length) + ' 条，自定义头 ' + esc((data.site.headers || []).length) + ' 组</div>' +
+      '<div class="small muted">ID: <code>' + esc(data.site.id) + '</code> · 状态：' + (data.site.suspended ? ('已暂停（' + esc(data.site.suspendReason || '无原因') + '）') : '正常') + ' · 规则：重定向 ' + esc((data.site.redirects || []).length) + ' 条，自定义头 ' + esc((data.site.headers || []).length) + ' 组</div>' +
       '<h3>版本</h3><ul class="small">' + (versions || '<li>无版本记录</li>') + '</ul>' +
       '<h3>分享</h3><ul class="small">' + (shares || '<li>暂无分享</li>') + '</ul>' +
       '<button class="small" data-action="site-detail-close">关闭详情</button></div>';
@@ -441,6 +448,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         '<td><div class="small">site: ' + esc(r.siteId || '-') + '</div><div class="small muted" style="word-break:break-all">token: ' + esc(r.token || '-') + '</div></td>' +
         '<td><div class="row">' +
         (r.token ? '<button class="small danger" data-action="report-takedown" data-id="' + esc(r.id) + '" data-scope="share">撤销关联分享</button>' : '') +
+        ((r.siteId || r.token) ? '<button class="small" data-action="report-takedown" data-id="' + esc(r.id) + '" data-scope="suspend">暂停关联站点</button>' : '') +
         ((r.siteId || r.token) ? '<button class="small danger" data-action="report-takedown" data-id="' + esc(r.id) + '" data-scope="site">删除关联站点</button>' : '') +
         (r.status === 'open' ? '<button class="small" data-action="report-status" data-id="' + esc(r.id) + '" data-status="reviewed">标记已复核</button>' : '') +
         (r.status !== 'dismissed' && r.status !== 'actioned' ? '<button class="small" data-action="report-status" data-id="' + esc(r.id) + '" data-status="dismissed">驳回</button>' : '') +
@@ -667,6 +675,8 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       if (q) qs.set('q', q);
       if (tag) qs.set('tag', tag);
       qs.set('sort', $('sites-sort').value);
+      var suspendedFilter = $('sites-suspended').value;
+      if (suspendedFilter) qs.set('suspended', suspendedFilter);
       await downloadCsv('/v1/sites/export.csv?' + qs.toString(), 'fd-pages-sites.csv');
     } catch (err) { showGlobalError(err); }
   });
@@ -771,6 +781,21 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       }
       else if (action === 'site-detail') { await siteDetail(btn.getAttribute('data-id')); }
       else if (action === 'site-detail-close') { $('site-detail').innerHTML = ''; }
+      else if (action === 'site-suspend') {
+        var suspendName = btn.getAttribute('data-name') || btn.getAttribute('data-id');
+        var reason = prompt('暂停站点 ' + suspendName + ' 的原因（可选）', '');
+        if (reason === null) return;
+        await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-id')), { method: 'PATCH', body: { suspended: true, suspend_reason: reason } });
+        notice('global-notice', '站点已暂停：' + suspendName, 'ok');
+        await loadSites();
+      }
+      else if (action === 'site-resume') {
+        var resumeName = btn.getAttribute('data-name') || btn.getAttribute('data-id');
+        if (!confirm('确认恢复站点 ' + resumeName + ' 的对外访问？')) return;
+        await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-id')), { method: 'PATCH', body: { suspended: false } });
+        notice('global-notice', '站点已恢复：' + resumeName, 'ok');
+        await loadSites();
+      }
       else if (action === 'site-delete') {
         var name = btn.getAttribute('data-name') || btn.getAttribute('data-id');
         if (!confirm('确认删除站点 ' + name + '？该操作会同时删除所有分享与版本，且不可恢复。')) return;
@@ -792,7 +817,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       }
       else if (action === 'report-takedown') {
         var scope = btn.getAttribute('data-scope');
-        if (!confirm('确认执行处置（范围：' + scope + '）？')) return;
+        if (!confirm('确认执行处置（范围：' + scope + (scope === 'suspend' ? '，站点将被暂停，可后续恢复' : '') + '）？')) return;
         await api('/v1/reports/' + encodeURIComponent(btn.getAttribute('data-id')) + '/takedown', { method: 'POST', body: { scope: scope } });
         notice('global-notice', '举报已处置', 'ok');
         await loadReports();

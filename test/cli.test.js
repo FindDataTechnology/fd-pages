@@ -41,12 +41,12 @@ test('fd-pages CLI publishes html/directory, lists, rotates, clones, exports, QR
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.10.0');
+  assert.equal(r.stdout.trim(), '0.11.0');
 
   r = await runCli(['meta', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
   const meta = JSON.parse(r.stdout);
-  assert.equal(meta.version, '0.10.0');
+  assert.equal(meta.version, '0.11.0');
   assert.ok(meta.capabilities.includes('upload.html'));
 
   const htmlPath = path.join(tmp, 'landing.html');
@@ -527,4 +527,82 @@ test('fd-pages CLI v0.10: sites CSV, scoped tokens and owner quotas', async (t) 
   r = await runCli(['quotas', 'delete', 'team-cli', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(JSON.parse(r.stdout).deleted, false);
+});
+
+test('fd-pages CLI v0.11: draft version upload, manifest, suspend/resume, clone from version and versioned export', async (t) => {
+  const { baseUrl } = await startTestServer(t);
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fd-pages-cli-v11-test-'));
+  t.after(async () => { await fsp.rm(tmp, { recursive: true, force: true }); });
+  const env = {
+    FD_PAGES_URL: baseUrl,
+    FD_PAGES_PUBLIC_URL: baseUrl,
+    PAGES_API_TOKEN: TEST_TOKEN,
+  };
+
+  const htmlV1 = path.join(tmp, 'v1.html');
+  const htmlV2 = path.join(tmp, 'v2.html');
+  await fsp.writeFile(htmlV1, '<html><body><h1>cli v1</h1></body></html>', 'utf8');
+  await fsp.writeFile(htmlV2, '<html><body><h1>cli v2</h1></body></html>', 'utf8');
+
+  let r = await runCli(['publish', htmlV1, '--name', 'cli-v11', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const pub = JSON.parse(r.stdout);
+  const siteId = pub.site.id;
+  const pageUrl = `${baseUrl}/p/${pub.share.token}/`;
+
+  r = await runCli(['version', 'upload', siteId, htmlV2, '--no-activate', '--spa', '--note', 'cli draft', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const draft = JSON.parse(r.stdout);
+  assert.equal(draft.activated, false);
+  assert.equal(draft.version.version, 2);
+  assert.equal(draft.version.isCurrent, false);
+  assert.equal(draft.version.spa, true);
+  assert.equal(draft.site.currentVersion, 1);
+  assert.ok((await (await fetch(pageUrl)).text()).includes('cli v1'));
+
+  r = await runCli(['manifest', siteId, '--version', '2', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const manifest = JSON.parse(r.stdout);
+  assert.equal(manifest.version, 2);
+  assert.equal(manifest.fileCount, 1);
+  assert.match(manifest.digest, /^[0-9a-f]{64}$/);
+  assert.equal(manifest.files[0].path, 'index.html');
+
+  r = await runCli(['suspend', siteId, '--reason', 'cli maintenance', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).site.suspended, true);
+  assert.equal((await fetch(pageUrl)).status, 410);
+
+  r = await runCli(['sites', '--suspended', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).total, 1);
+  r = await runCli(['sites', '--active', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).total, 0);
+
+  r = await runCli(['resume', siteId, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).site.suspended, false);
+  assert.ok((await (await fetch(pageUrl)).text()).includes('cli v1'));
+
+  r = await runCli(['clone', siteId, '--version', '2', '--name', 'cli-clone-v2', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const cloned = JSON.parse(r.stdout);
+  assert.equal(cloned.source.version, 2);
+  assert.equal(cloned.site.name, 'cli-clone-v2');
+  assert.equal(cloned.site.currentVersion, 1);
+  r = await runCli(['manifest', cloned.site.id, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).digest, manifest.digest);
+
+  const outZip = path.join(tmp, 'v2.zip');
+  r = await runCli(['export', siteId, outZip, '--version', '2', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).version, 2);
+  const zipBuf = await fsp.readFile(outZip);
+  assert.equal(zipBuf.subarray(0, 2).toString(), 'PK');
+
+  r = await runCli(['version'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), '0.11.0');
 });

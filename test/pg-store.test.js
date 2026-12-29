@@ -163,9 +163,12 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       fileCount: 2,
       totalBytes: 200,
       note: 'two',
+      spa: true,
     });
     assert.deepEqual((await store.listSiteVersions('sit_ver')).map((v) => v.version), [2, 1]);
     assert.equal((await store.getSiteVersion('sit_ver', 2)).note, 'two');
+    assert.equal((await store.getSiteVersion('sit_ver', 2)).spa, true);
+    assert.equal((await store.getSiteVersion('sit_ver', 1)).spa, null);
     assert.equal(await store.getSiteVersion('sit_ver', 9), null);
     assert.deepEqual(await store.getUsage(), { sites: 1, bytes: 300 });
     assert.equal((await store.getStats()).versions, 2);
@@ -189,6 +192,20 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     assert.deepEqual(retagged.tags, ['店铺', 'erp']);
     assert.equal((await store.listSites({ tag: '店铺' }))[0].id, 'sit_ver');
     assert.deepEqual((await store.updateSite('sit_ver', { tags: [] })).tags, []);
+
+    const suspendedRow = await store.updateSite('sit_ver', {
+      suspendedAt: new Date(),
+      suspendReason: 'pg test',
+    });
+    assert.ok(suspendedRow.suspendedAt instanceof Date);
+    assert.equal(suspendedRow.suspendReason, 'pg test');
+    assert.ok((await store.listSites({ suspended: true })).some((x) => x.id === 'sit_ver'));
+    assert.equal((await store.listSites({ suspended: false })).some((x) => x.id === 'sit_ver'), false);
+    const resumedRow = await store.updateSite('sit_ver', { suspendedAt: null, suspendReason: '' });
+    assert.equal(resumedRow.suspendedAt, null);
+    assert.equal(resumedRow.suspendReason, '');
+    assert.equal((await store.listSites({ suspended: false })).some((x) => x.id === 'sit_ver'), true);
+    assert.equal((await store.listSites({ suspended: true })).some((x) => x.id === 'sit_ver'), false);
 
     const prom = await store.setSiteCurrentVersion('sit_ver', {
       version: 2,

@@ -72,6 +72,6 @@ export function loadConfig(env = process.env) {
     webhookIntervalMs: nonNegativeIntEnv(env.PAGES_WEBHOOK_INTERVAL_MS, 15000),
     webhookDeliveryRetentionDays: nonNegativeIntEnv(env.PAGES_WEBHOOK_DELIVERY_RETENTION_DAYS, 30),
     trustProxy: env.PAGES_TRUST_PROXY !== '0',
-    version: '0.10.0',
+    version: '0.11.0',
   };
 }

@@ -62,6 +62,7 @@ import {
 } from './site-rules.js';
 import { analyzeSiteDir } from './preflight.js';
 import { diffVersionDirs } from './version-diff.js';
+import { buildSiteManifest } from './site-manifest.js';
 import QRCode from 'qrcode';
 import {
   contentTypeFor,
@@ -310,6 +311,20 @@ function deployTokenView(config, row, { token = null } = {}) {
 
 function isSiteExpired(site, nowMs = Date.now()) {
   return Boolean(site && site.expiresAt && new Date(site.expiresAt).getTime() <= nowMs);
+}
+
+const MAX_SUSPEND_REASON = 300;
+
+function isSiteSuspended(site) {
+  return Boolean(site && site.suspendedAt);
+}
+
+function parseSuspendedFilter(raw) {
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  const v = String(raw).toLowerCase();
+  if (['1', 'true', 'yes'].includes(v)) return true;
+  if (['0', 'false', 'no'].includes(v)) return false;
+  throw new HttpError(400, 'invalid_suspended', 'suspended must be 1 or 0');
 }
 
 function parseSiteExpiresAt(value) {
@@ -633,6 +648,15 @@ function limitReachedHtml() {
     '<h1 style="font-size:22px;margin:0 0 12px">访问次数已达上限</h1>' +
       '<p style="color:#4b5563">该分享链接已达到设定的最大访问次数。</p>' +
       '<p style="color:#6b7280;font-size:13px">This share has reached its maximum number of views.</p>',
+  );
+}
+
+function suspendedHtml() {
+  return pageShell(
+    '站点已暂停访问 · 410',
+    '<h1 style="font-size:22px;margin:0 0 12px">站点已暂停访问</h1>' +
+      '<p style="color:#4b5563">该站点已被平台暂停对外访问。</p>' +
+      '<p style="color:#6b7280;font-size:13px">This site has been suspended and is temporarily unavailable.</p>',
   );
 }
 
@@ -1016,6 +1040,7 @@ export function createApp({ store, config, logger = console }) {
           fileCount: upload.fileCount,
           totalBytes: upload.totalBytes,
           note: '',
+          spa: Boolean(spa),
         });
       } catch (err) {
         await store.deleteSite(siteId).catch(() => {});
@@ -1052,11 +1077,20 @@ export function createApp({ store, config, logger = console }) {
     }
   }
 
-  async function createVersionFromUpload(req, site, url, { auditExtra = {} } = {}) {
+  async function createVersionFromUpload(req, site, url, { auditExtra = {}, forceActivate = false } = {}) {
     const note = String(url.searchParams.get('note') || '').trim().slice(0, 200);
     const rawSpa = url.searchParams.get('spa');
     const spaProvided = rawSpa !== null && rawSpa !== '';
-    const spa = spaProvided ? ['1', 'true'].includes(rawSpa.toLowerCase()) : site.spa;
+    const spa = spaProvided ? ['1', 'true'].includes(rawSpa.toLowerCase()) : Boolean(site.spa);
+    let activate = true;
+    const rawActivate = url.searchParams.get('activate');
+    if (!forceActivate && rawActivate !== null && rawActivate !== '') {
+      const flag = rawActivate.toLowerCase();
+      if (['0', 'false', 'no'].includes(flag)) activate = false;
+      else if (!['1', 'true', 'yes'].includes(flag)) {
+        throw new HttpError(400, 'invalid_activate', 'activate must be 1 or 0');
+      }
+    }
     const upload = await receiveUpload(req);
     let committedDir = null;
     let versionRow = null;
@@ -1103,6 +1137,7 @@ export function createApp({ store, config, logger = console }) {
               fileCount: site.fileCount,
               totalBytes: site.totalBytes,
               note: 'legacy',
+              spa: Boolean(site.spa),
             });
             legacyVersionCreated = legacyVersion;
             site = await store.setSiteCurrentVersion(site.id, {
@@ -1141,18 +1176,21 @@ export function createApp({ store, config, logger = console }) {
           fileCount: upload.fileCount,
           totalBytes: upload.totalBytes,
           note,
+          spa,
         });
-        let updated = await store.setSiteCurrentVersion(site.id, {
-          version: versionNumber,
-          sha256: upload.sha256,
-          fileCount: upload.fileCount,
-          totalBytes: upload.totalBytes,
-        });
-        if (!updated) throw new HttpError(404, 'site_not_found', 'site not found');
-        if (spaProvided && Boolean(updated.spa) !== spa) {
-          updated = await store.updateSite(site.id, { spa });
+        if (activate) {
+          let updated = await store.setSiteCurrentVersion(site.id, {
+            version: versionNumber,
+            sha256: upload.sha256,
+            fileCount: upload.fileCount,
+            totalBytes: upload.totalBytes,
+          });
+          if (!updated) throw new HttpError(404, 'site_not_found', 'site not found');
+          if (Boolean(updated.spa) !== spa) {
+            updated = await store.updateSite(site.id, { spa });
+          }
+          site = updated;
         }
-        site = updated;
       } catch (err) {
         if (versionRow) await store.deleteSiteVersion(site.id, versionNumber).catch(() => {});
         if (committedDir) await fsp.rm(committedDir, { recursive: true, force: true }).catch(() => {});
@@ -1161,7 +1199,7 @@ export function createApp({ store, config, logger = console }) {
       }
 
       try {
-        await pruneSiteVersions(site.id, versionNumber);
+        await pruneSiteVersions(site.id, site.currentVersion);
       } catch (err) {
         logger.error?.(JSON.stringify({ level: 'error', msg: 'prune versions failed', siteId: site.id, error: err?.message || String(err) }));
       }
@@ -1171,6 +1209,8 @@ export function createApp({ store, config, logger = console }) {
         fileCount: upload.fileCount,
         totalBytes: upload.totalBytes,
         note,
+        spa,
+        activated: activate,
         ...auditExtra,
       });
       await emitEvent('site.version.created', {
@@ -1181,9 +1221,11 @@ export function createApp({ store, config, logger = console }) {
         fileCount: upload.fileCount,
         totalBytes: upload.totalBytes,
         note,
+        spa,
+        activated: activate,
         ...auditExtra,
       });
-      return { site, versionRow, versionNumber };
+      return { site, versionRow, versionNumber, activated: activate };
     } finally {
       await upload.cleanup();
     }
@@ -1196,6 +1238,7 @@ export function createApp({ store, config, logger = console }) {
     return sendJson(res, 201, {
       site: serializeSite(result.site),
       version: serializeSiteVersion(result.versionRow, result.site.currentVersion),
+      activated: result.activated,
     });
   }
 
@@ -1211,8 +1254,12 @@ export function createApp({ store, config, logger = console }) {
     if (isSiteExpired(site, nowMs)) {
       return sendError(res, 410, 'site_expired', 'site has expired');
     }
+    if (isSiteSuspended(site)) {
+      return sendError(res, 410, 'site_suspended', 'site is suspended');
+    }
     const result = await createVersionFromUpload(req, site, url, {
       auditExtra: { via: 'deploy_token', deployTokenId: tokenRow.id },
+      forceActivate: true,
     });
     await store.touchDeployToken(tokenRow.id).catch(() => {});
     await audit('deploy_token.use', 'deploy_token', tokenRow.id, {
@@ -1227,6 +1274,7 @@ export function createApp({ store, config, logger = console }) {
       ok: true,
       site: serializeSite(result.site),
       version: serializeSiteVersion(result.versionRow, result.site.currentVersion),
+      activated: true,
     });
   }
 
@@ -1241,13 +1289,16 @@ export function createApp({ store, config, logger = console }) {
     } catch {
       throw new HttpError(409, 'version_files_missing', 'site version files are missing');
     }
-    const updated = await store.setSiteCurrentVersion(siteId, {
+    let updated = await store.setSiteCurrentVersion(siteId, {
       version: Number(version),
       sha256: row.sha256,
       fileCount: row.fileCount,
       totalBytes: row.totalBytes,
     });
     if (!updated) return sendError(res, 404, 'site_not_found', 'site not found');
+    if (row.spa !== null && row.spa !== undefined && Boolean(updated.spa) !== Boolean(row.spa)) {
+      updated = await store.updateSite(siteId, { spa: Boolean(row.spa) });
+    }
     await audit('site.version.activate', 'site', siteId, { version: Number(version) });
     await emitEvent('site.version.activated', {
       siteId,
@@ -1256,6 +1307,7 @@ export function createApp({ store, config, logger = console }) {
       sha256: row.sha256,
       fileCount: row.fileCount,
       totalBytes: row.totalBytes,
+      spa: row.spa === null || row.spa === undefined ? Boolean(updated.spa) : Boolean(row.spa),
     });
     return sendJson(res, 200, { site: serializeSite(updated), version: serializeSiteVersion(row, updated.currentVersion) });
   }
@@ -1332,6 +1384,10 @@ export function createApp({ store, config, logger = console }) {
     if (!unlockSite || isSiteExpired(unlockSite, now)) {
       if (wantsJson) return sendError(res, 404, 'share_not_found', 'share not found');
       return sendHtml(res, 404, notFoundHtml());
+    }
+    if (isSiteSuspended(unlockSite)) {
+      if (wantsJson) return sendError(res, 410, 'site_suspended', 'site is suspended');
+      return sendHtml(res, 410, suspendedHtml(), { 'Cache-Control': 'no-store' });
     }
     if (!share.accessCodeHash) {
       if (wantsJson) return sendJson(res, 200, { ok: true, unlocked: true, share: serializeShare(share, { includeToken: false }) });
@@ -1431,6 +1487,9 @@ export function createApp({ store, config, logger = console }) {
     const site = await store.getSite(share.siteId);
     if (!site || isSiteExpired(site, now)) {
       return sendHtml(res, 404, notFoundHtml());
+    }
+    if (isSiteSuspended(site)) {
+      return sendHtml(res, 410, suspendedHtml(), { 'Cache-Control': 'no-store' });
     }
     if (tail === 'qr.svg' || tail === 'qr.png') {
       const qrUrl = new URL(req.url || pathname, 'http://localhost');
@@ -1706,6 +1765,10 @@ export function createApp({ store, config, logger = console }) {
           'api_tokens',
           'quotas.owner',
           'sites.export_csv',
+          'sites.suspend',
+          'sites.draft_versions',
+          'sites.manifest',
+          'sites.clone_version',
           'admin_console',
           'upload.html',
           'unlock.json',
@@ -1731,6 +1794,7 @@ export function createApp({ store, config, logger = console }) {
           webhookDeliveryRetentionDays: config.webhookDeliveryRetentionDays,
           maxApiTokens: config.maxApiTokens,
           apiTokenMaxTtlHours: config.apiTokenMaxTtlHours,
+          maxSuspendReasonLength: MAX_SUSPEND_REASON,
         },
       });
     }
@@ -1885,6 +1949,7 @@ export function createApp({ store, config, logger = console }) {
         throw err;
       }
       const { limit, offset } = parsePagination(url);
+      const suspendedFilter = parseSuspendedFilter(url.searchParams.get('suspended'));
       const filters = {
         owner: url.searchParams.get('owner') || '',
         projectId: url.searchParams.get('project_id') || '',
@@ -1892,6 +1957,7 @@ export function createApp({ store, config, logger = console }) {
         source: url.searchParams.get('source') || '',
         q,
         tag: tag || '',
+        suspended: suspendedFilter,
       };
       const sites = await store.listSites(filters);
       const createdAt = (s) => new Date(s.createdAt || 0).getTime();
@@ -1911,7 +1977,16 @@ export function createApp({ store, config, logger = console }) {
           shares: shares.filter((sh) => !sh.revokedAt).map((sh) => shareView(config, sh)),
         });
       }
-      return sendJson(res, 200, { sites: out, total, limit, offset, sort: rawSort, q, tag });
+      return sendJson(res, 200, {
+        sites: out,
+        total,
+        limit,
+        offset,
+        sort: rawSort,
+        q,
+        tag,
+        suspended: suspendedFilter === undefined ? null : (suspendedFilter ? '1' : '0'),
+      });
     }
     if (pathname === '/v1/sites/export.csv' && method === 'GET') {
       const rawSort = (url.searchParams.get('sort') || 'created').toLowerCase();
@@ -1926,6 +2001,7 @@ export function createApp({ store, config, logger = console }) {
         if (err instanceof SiteTagError) throw new HttpError(400, err.code, err.message);
         throw err;
       }
+      const suspendedFilter = parseSuspendedFilter(url.searchParams.get('suspended'));
       const filters = {
         owner: url.searchParams.get('owner') || '',
         projectId: url.searchParams.get('project_id') || '',
@@ -1933,6 +2009,7 @@ export function createApp({ store, config, logger = console }) {
         source: url.searchParams.get('source') || '',
         q,
         tag: tag || '',
+        suspended: suspendedFilter,
       };
       const sites = await store.listSites(filters);
       const createdAt = (s) => new Date(s.createdAt || 0).getTime();
@@ -1943,7 +2020,7 @@ export function createApp({ store, config, logger = console }) {
         return createdAt(b) - createdAt(a) || b.id.localeCompare(a.id);
       });
       const nowMs = Date.now();
-      const lines = ['id,name,owner,project_id,task_id,source,tags,created_at,expires_at,expired,current_version,bytes,files,versions,shares,active_shares'];
+      const lines = ['id,name,owner,project_id,task_id,source,tags,created_at,expires_at,expired,current_version,bytes,files,versions,shares,active_shares,suspended'];
       for (const site of sites) {
         const versions = await store.listSiteVersions(site.id);
         const shares = await store.listShares(site.id);
@@ -1966,6 +2043,7 @@ export function createApp({ store, config, logger = console }) {
           versions.length,
           shares.length,
           activeShares.length,
+          isSiteSuspended(site) ? 'true' : 'false',
         ].map(csvCell).join(','));
       }
       const body = Buffer.from(`${lines.join('\n')}\n`, 'utf8');
@@ -2009,8 +2087,8 @@ export function createApp({ store, config, logger = console }) {
     if (pathname === '/v1/sites/batch' && method === 'POST') {
       const body = await readJsonBody(req, 16 * 1024);
       const action = body.action;
-      if (!['delete', 'set_expires', 'clear_expires', 'set_tags'].includes(action)) {
-        throw new HttpError(400, 'invalid_action', 'action must be one of delete, set_expires, clear_expires, set_tags');
+      if (!['delete', 'set_expires', 'clear_expires', 'set_tags', 'suspend', 'resume'].includes(action)) {
+        throw new HttpError(400, 'invalid_action', 'action must be one of delete, set_expires, clear_expires, set_tags, suspend, resume');
       }
       const rawIds = body.site_ids;
       if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 100) {
@@ -2026,6 +2104,13 @@ export function createApp({ store, config, logger = console }) {
       }
       let expiresAt = null;
       let batchTags = null;
+      let batchReasonInput;
+      if (action === 'suspend' && Object.prototype.hasOwnProperty.call(body, 'reason')) {
+        if (body.reason !== null && typeof body.reason !== 'string') {
+          throw new HttpError(400, 'invalid_reason', 'reason must be a string');
+        }
+        batchReasonInput = (body.reason || '').trim().slice(0, MAX_SUSPEND_REASON);
+      }
       if (action === 'set_expires') {
         if (!Object.prototype.hasOwnProperty.call(body, 'expires_at')) {
           throw new HttpError(400, 'invalid_expires_at', 'expires_at is required for set_expires');
@@ -2062,6 +2147,52 @@ export function createApp({ store, config, logger = console }) {
           await audit('site.delete', 'site', site.id, { name: site.name, batch: true });
           await emitEvent('site.deleted', { site: serializeSite(site), batch: true });
           results.push({ siteId, ok: true });
+          succeeded += 1;
+          continue;
+        }
+        if (action === 'suspend') {
+          const already = isSiteSuspended(site);
+          const nextReason = batchReasonInput !== undefined
+            ? batchReasonInput
+            : (already ? (site.suspendReason || '') : '');
+          if (already && nextReason === (site.suspendReason || '')) {
+            results.push({ siteId, ok: true, site: serializeSite(site), alreadySuspended: true });
+            succeeded += 1;
+            continue;
+          }
+          const row = await store.updateSite(site.id, {
+            suspendedAt: already ? site.suspendedAt : new Date(),
+            suspendReason: nextReason,
+          });
+          if (!row) {
+            results.push({ siteId, ok: false, code: 'site_not_found' });
+            failed += 1;
+            continue;
+          }
+          await audit('site.suspend', 'site', row.id, { reason: nextReason, batch: true, alreadySuspended: already });
+          await emitEvent('site.suspended', { site: serializeSite(row), reason: nextReason, batch: true });
+          results.push({ siteId, ok: true, site: serializeSite(row), alreadySuspended: already });
+          succeeded += 1;
+          continue;
+        }
+        if (action === 'resume') {
+          if (!isSiteSuspended(site)) {
+            results.push({ siteId, ok: true, site: serializeSite(site), alreadyActive: true });
+            succeeded += 1;
+            continue;
+          }
+          const row = await store.updateSite(site.id, { suspendedAt: null, suspendReason: '' });
+          if (!row) {
+            results.push({ siteId, ok: false, code: 'site_not_found' });
+            failed += 1;
+            continue;
+          }
+          await audit('site.resume', 'site', row.id, {
+            previousReason: site.suspendReason || '',
+            batch: true,
+          });
+          await emitEvent('site.resumed', { site: serializeSite(row), batch: true });
+          results.push({ siteId, ok: true, site: serializeSite(row) });
           succeeded += 1;
           continue;
         }
@@ -2459,6 +2590,7 @@ export function createApp({ store, config, logger = console }) {
     if (deployTokensMatch && method === 'POST') {
       const site = await store.getSite(deployTokensMatch[1]);
       if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      if (isSiteSuspended(site)) return sendError(res, 409, 'site_suspended', 'site is suspended');
       const body = await readJsonBody(req, 4096);
       let label = '';
       if (body.label !== undefined && body.label !== null) {
@@ -2510,28 +2642,46 @@ export function createApp({ store, config, logger = console }) {
     if (cloneMatch && method === 'POST') {
       const source = await store.getSite(cloneMatch[1]);
       if (!source) return sendError(res, 404, 'site_not_found', 'site not found');
+      if (isSiteSuspended(source)) return sendError(res, 409, 'site_suspended', 'site is suspended');
       const body = await readJsonBody(req, 4096);
       let name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
       if (!name) name = `${source.name} copy`.slice(0, 120);
+      let sourceVersion = Number(source.currentVersion || 0);
+      let versionRow = null;
+      const rawVersion = url.searchParams.get('version') !== null && url.searchParams.get('version') !== ''
+        ? url.searchParams.get('version')
+        : (body.version !== undefined && body.version !== null && body.version !== '' ? String(body.version) : null);
+      if (rawVersion !== null) {
+        if (!/^\d+$/.test(rawVersion) || Number(rawVersion) <= 0) {
+          throw new HttpError(400, 'invalid_version', 'version must be a positive integer');
+        }
+        sourceVersion = Number(rawVersion);
+        versionRow = await store.getSiteVersion(source.id, sourceVersion);
+        if (!versionRow) return sendError(res, 404, 'version_not_found', 'site version not found');
+      }
+      const sourceSha = versionRow ? versionRow.sha256 : source.sha256;
+      const sourceFileCount = versionRow ? Number(versionRow.fileCount) : Number(source.fileCount || 0);
+      const sourceTotalBytes = versionRow ? Number(versionRow.totalBytes) : Number(source.totalBytes || 0);
       const usage = await store.getUsage();
       if (usage.sites >= config.maxSites) {
         throw new HttpError(429, 'quota_exceeded', 'site count quota exceeded');
       }
-      if (usage.bytes + Number(source.totalBytes || 0) > config.maxTotalBytes) {
+      if (usage.bytes + sourceTotalBytes > config.maxTotalBytes) {
         throw new HttpError(429, 'quota_exceeded', 'site storage quota exceeded');
       }
       await assertOwnerQuota(source.owner, {
         additionalSites: 1,
-        additionalBytes: Number(source.totalBytes || 0),
+        additionalBytes: sourceTotalBytes,
       });
-      const sourceDir = siteContentDir(sitesDir, source);
+      const sourceDir = versionRow
+        ? siteVersionDir(sitesDir, source.id, sourceVersion)
+        : siteContentDir(sitesDir, source);
       try {
         const st = await fsp.stat(sourceDir);
         if (!st.isDirectory()) throw new Error('not a directory');
       } catch {
         return sendError(res, 409, 'site_files_missing', 'source site files are missing');
       }
-      const sourceVersion = Number(source.currentVersion || 0);
       const newId = newSiteId();
       const finalDir = siteVersionDir(sitesDir, newId, 1);
       let row = null;
@@ -2541,9 +2691,9 @@ export function createApp({ store, config, logger = console }) {
         row = await store.createSite({
           id: newId,
           name,
-          sha256: source.sha256,
-          fileCount: source.fileCount,
-          totalBytes: source.totalBytes,
+          sha256: sourceSha,
+          fileCount: sourceFileCount,
+          totalBytes: sourceTotalBytes,
           spa: Boolean(source.spa),
           currentVersion: 1,
           owner: source.owner || '',
@@ -2559,10 +2709,11 @@ export function createApp({ store, config, logger = console }) {
           id: newVersionId(),
           siteId: newId,
           version: 1,
-          sha256: source.sha256,
-          fileCount: source.fileCount,
-          totalBytes: source.totalBytes,
+          sha256: sourceSha,
+          fileCount: sourceFileCount,
+          totalBytes: sourceTotalBytes,
           note: `cloned from ${source.id}@v${sourceVersion}`,
+          spa: Boolean(source.spa),
         });
       } catch (err) {
         if (row) await store.deleteSite(newId).catch(() => {});
@@ -2573,12 +2724,49 @@ export function createApp({ store, config, logger = console }) {
         sourceSiteId: source.id,
         sourceVersion,
         name,
-        fileCount: source.fileCount,
-        totalBytes: source.totalBytes,
+        fileCount: sourceFileCount,
+        totalBytes: sourceTotalBytes,
       });
       return sendJson(res, 201, {
         site: serializeSite(row),
         source: { siteId: source.id, version: sourceVersion },
+      });
+    }
+
+    const manifestMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/manifest$/.exec(pathname);
+    if (manifestMatch && method === 'GET') {
+      const site = await store.getSite(manifestMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      let version = Number(site.currentVersion || 0);
+      if (url.searchParams.has('version')) {
+        const raw = url.searchParams.get('version') || '';
+        if (!/^\d+$/.test(raw) || Number(raw) <= 0) {
+          throw new HttpError(400, 'invalid_version', 'version must be a positive integer');
+        }
+        version = Number(raw);
+        const row = await store.getSiteVersion(site.id, version);
+        if (!row) return sendError(res, 404, 'version_not_found', 'site version not found');
+      } else if (version > 0) {
+        const row = await store.getSiteVersion(site.id, version);
+        if (!row) return sendError(res, 404, 'version_not_found', 'site version not found');
+      }
+      const sourceDir = version > 0
+        ? siteVersionDir(sitesDir, site.id, version)
+        : path.join(sitesDir, site.id);
+      try {
+        const st = await fsp.stat(sourceDir);
+        if (!st.isDirectory()) throw new Error('not a directory');
+      } catch {
+        return sendError(res, 404, 'site_files_missing', 'site files are missing');
+      }
+      const manifest = await buildSiteManifest(sourceDir);
+      return sendJson(res, 200, {
+        manifestVersion: 1,
+        siteId: site.id,
+        version,
+        currentVersion: Number(site.currentVersion || 0),
+        suspended: isSiteSuspended(site),
+        ...manifest,
       });
     }
 
@@ -2651,8 +2839,12 @@ export function createApp({ store, config, logger = console }) {
       });
     }
     if (siteMatch && method === 'PATCH') {
+      const existing = await store.getSite(siteMatch[1]);
+      if (!existing) return sendError(res, 404, 'site_not_found', 'site not found');
       const body = await readJsonBody(req, 64 * 1024);
       const patch = {};
+      let suspendAction = null;
+      let noop = false;
       if (Object.prototype.hasOwnProperty.call(body, 'name')) {
         const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
         if (!name) throw new HttpError(400, 'invalid_name', 'name is required (1-120 chars)');
@@ -2682,6 +2874,39 @@ export function createApp({ store, config, logger = console }) {
         patch.expiresAt = parseSiteExpiresAt(body[key]);
         break;
       }
+      let reasonInput;
+      if (Object.prototype.hasOwnProperty.call(body, 'suspend_reason')) {
+        if (body.suspend_reason !== null && typeof body.suspend_reason !== 'string') {
+          throw new HttpError(400, 'invalid_suspend_reason', 'suspend_reason must be a string or null');
+        }
+        reasonInput = (body.suspend_reason || '').trim().slice(0, MAX_SUSPEND_REASON);
+      }
+      if (Object.prototype.hasOwnProperty.call(body, 'suspended')) {
+        if (typeof body.suspended !== 'boolean') {
+          throw new HttpError(400, 'invalid_suspended', 'suspended must be a boolean');
+        }
+        if (body.suspended) {
+          if (isSiteSuspended(existing)) {
+            if (reasonInput !== undefined) patch.suspendReason = reasonInput;
+            else noop = true;
+          } else {
+            patch.suspendedAt = new Date();
+            patch.suspendReason = reasonInput !== undefined ? reasonInput : '';
+            suspendAction = 'suspend';
+          }
+        } else if (isSiteSuspended(existing)) {
+          patch.suspendedAt = null;
+          patch.suspendReason = '';
+          suspendAction = 'resume';
+        } else {
+          noop = true;
+        }
+      } else if (reasonInput !== undefined) {
+        if (!isSiteSuspended(existing)) {
+          throw new HttpError(409, 'site_not_suspended', 'suspend_reason requires a suspended site');
+        }
+        patch.suspendReason = reasonInput;
+      }
       parseSiteRulePatch(body, patch);
       if (Object.prototype.hasOwnProperty.call(body, 'tags')) {
         try {
@@ -2692,11 +2917,14 @@ export function createApp({ store, config, logger = console }) {
         }
       }
       if (Object.keys(patch).length === 0) {
-        throw new HttpError(400, 'empty_update', 'provide at least one of name, spa, owner, projectId, taskId, source, tags, expires_at, redirects, headers');
+        if (noop) return sendJson(res, 200, { site: serializeSite(existing) });
+        throw new HttpError(
+          400,
+          'empty_update',
+          'provide at least one of name, spa, owner, projectId, taskId, source, tags, expires_at, redirects, headers, suspended, suspend_reason',
+        );
       }
       if (Object.prototype.hasOwnProperty.call(patch, 'owner')) {
-        const existing = await store.getSite(siteMatch[1]);
-        if (!existing) return sendError(res, 404, 'site_not_found', 'site not found');
         if ((existing.owner || '') !== patch.owner && patch.owner) {
           const siteShares = await store.listShares(existing.id);
           const nowMs = Date.now();
@@ -2711,11 +2939,23 @@ export function createApp({ store, config, logger = console }) {
       }
       const row = await store.updateSite(siteMatch[1], patch);
       if (!row) return sendError(res, 404, 'site_not_found', 'site not found');
-      const auditDetail = { ...patch };
-      if (patch.expiresAt !== undefined) {
-        auditDetail.expiresAt = patch.expiresAt ? new Date(patch.expiresAt).toISOString() : null;
+      if (suspendAction === 'suspend') {
+        await audit('site.suspend', 'site', row.id, { reason: row.suspendReason || '', batch: false });
+        await emitEvent('site.suspended', { site: serializeSite(row), reason: row.suspendReason || '', batch: false });
+      } else if (suspendAction === 'resume') {
+        await audit('site.resume', 'site', row.id, {
+          previousReason: existing.suspendReason || '',
+          previousSuspendedAt: existing.suspendedAt ? new Date(existing.suspendedAt).toISOString() : null,
+          batch: false,
+        });
+        await emitEvent('site.resumed', { site: serializeSite(row), batch: false });
+      } else {
+        const auditDetail = { ...patch };
+        if (patch.expiresAt !== undefined) {
+          auditDetail.expiresAt = patch.expiresAt ? new Date(patch.expiresAt).toISOString() : null;
+        }
+        await audit('site.update', 'site', row.id, auditDetail);
       }
-      await audit('site.update', 'site', row.id, auditDetail);
       return sendJson(res, 200, { site: serializeSite(row) });
     }
     if (siteMatch && method === 'DELETE') {
@@ -2964,8 +3204,8 @@ export function createApp({ store, config, logger = console }) {
       if (!report) return sendError(res, 404, 'report_not_found', 'report not found');
       const body = await readJsonBody(req, 8 * 1024);
       const scope = body.scope === undefined ? 'share' : body.scope;
-      if (scope !== 'share' && scope !== 'site') {
-        throw new HttpError(400, 'invalid_scope', 'scope must be share or site');
+      if (scope !== 'share' && scope !== 'site' && scope !== 'suspend') {
+        throw new HttpError(400, 'invalid_scope', 'scope must be share, site or suspend');
       }
       let linkedShare = report.token ? await store.getShareByToken(report.token) : null;
       if (!linkedShare && report.token && SLUG_RE.test(report.token)) {
@@ -2993,6 +3233,37 @@ export function createApp({ store, config, logger = console }) {
           shareId: linkedShare.id,
           revoked: Boolean(revokedRow),
           alreadyRevoked: !revokedRow,
+        };
+      } else if (scope === 'suspend') {
+        const siteId = report.siteId || linkedShare?.siteId || null;
+        if (!siteId) throw new HttpError(409, 'no_target', 'report is not linked to a site');
+        const site = await store.getSite(siteId);
+        if (!site) throw new HttpError(409, 'no_target', 'linked site no longer exists');
+        const alreadySuspended = isSiteSuspended(site);
+        const suspendedRow = alreadySuspended
+          ? site
+          : await store.updateSite(site.id, {
+            suspendedAt: new Date(),
+            suspendReason: 'report_takedown',
+          });
+        if (!alreadySuspended) {
+          await audit('site.suspend', 'site', site.id, {
+            reason: 'report_takedown',
+            reportId: report.id,
+            batch: false,
+          });
+          await emitEvent('site.suspended', {
+            site: serializeSite(suspendedRow),
+            reason: 'report_takedown',
+            reportId: report.id,
+            batch: false,
+          });
+        }
+        target = {
+          scope: 'suspend',
+          siteId: site.id,
+          suspended: true,
+          alreadySuspended,
         };
       } else {
         const siteId = report.siteId || linkedShare?.siteId || null;

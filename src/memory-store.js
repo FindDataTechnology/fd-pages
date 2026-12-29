@@ -50,6 +50,8 @@ export class MemoryStore {
       source: site.source || '',
       tags: Array.isArray(site.tags) ? site.tags.map((tag) => String(tag)) : [],
       expiresAt: site.expiresAt ? new Date(site.expiresAt) : null,
+      suspendedAt: site.suspendedAt ? new Date(site.suspendedAt) : null,
+      suspendReason: site.suspendReason || '',
       redirects: copyRules(site.redirects),
       headers: copyRules(site.headers),
       createdAt: new Date(),
@@ -71,6 +73,7 @@ export class MemoryStore {
       .filter((s) => (!filters.taskId || s.taskId === filters.taskId))
       .filter((s) => (!filters.source || s.source === filters.source))
       .filter((s) => (!filters.tag || (Array.isArray(s.tags) && s.tags.includes(filters.tag))))
+      .filter((s) => (filters.suspended === true ? Boolean(s.suspendedAt) : (filters.suspended === false ? !s.suspendedAt : true)))
       .filter((s) => {
         if (!filters.q || !String(filters.q).trim()) return true;
         const needle = String(filters.q).trim().toLowerCase();
@@ -98,6 +101,12 @@ export class MemoryStore {
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'expiresAt')) {
       row.expiresAt = patch.expiresAt ? new Date(patch.expiresAt) : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'suspendedAt')) {
+      row.suspendedAt = patch.suspendedAt ? new Date(patch.suspendedAt) : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'suspendReason')) {
+      row.suspendReason = patch.suspendReason || '';
     }
     return { ...row };
   }
@@ -271,6 +280,7 @@ export class MemoryStore {
       fileCount: v.fileCount,
       totalBytes: v.totalBytes,
       note: v.note || '',
+      spa: v.spa === undefined || v.spa === null ? null : Boolean(v.spa),
       createdAt: new Date(),
     };
     if (!this.siteVersions.has(row.siteId)) this.siteVersions.set(row.siteId, new Map());
