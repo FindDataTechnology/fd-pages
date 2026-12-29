@@ -11,9 +11,20 @@ CREATE TABLE IF NOT EXISTS pages_sites (
   total_bytes BIGINT NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',
   spa BOOLEAN NOT NULL DEFAULT false,
+  owner TEXT NOT NULL DEFAULT '',
+  project_id TEXT NOT NULL DEFAULT '',
+  task_id TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS task_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS pages_sites_created_idx ON pages_sites (created_at DESC);
+CREATE INDEX IF NOT EXISTS pages_sites_owner_idx ON pages_sites (owner);
+CREATE INDEX IF NOT EXISTS pages_sites_project_idx ON pages_sites (project_id);
+CREATE INDEX IF NOT EXISTS pages_sites_task_idx ON pages_sites (task_id);
 
 CREATE TABLE IF NOT EXISTS pages_shares (
   id TEXT PRIMARY KEY,
@@ -27,6 +38,8 @@ CREATE TABLE IF NOT EXISTS pages_shares (
   last_viewed_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS pages_shares_site_idx ON pages_shares (site_id);
+CREATE INDEX IF NOT EXISTS pages_shares_expires_idx ON pages_shares (expires_at);
+CREATE INDEX IF NOT EXISTS pages_shares_revoked_idx ON pages_shares (revoked_at);
 
 CREATE TABLE IF NOT EXISTS pages_reports (
   id TEXT PRIMARY KEY,
@@ -51,7 +64,8 @@ CREATE TABLE IF NOT EXISTS pages_audit_log (
 );
 `;
 
-const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa, created_at AS "createdAt"`;
+const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa,
+  owner, project_id AS "projectId", task_id AS "taskId", source, created_at AS "createdAt"`;
 const SHARE_COLS = `id, site_id AS "siteId", token, label, expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
 
@@ -79,9 +93,20 @@ export class PgStore {
   // --- sites -------------------------------------------------------------
   async createSite(site) {
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa)
-       VALUES ($1, $2, $3, $4, $5, 'active', $6) RETURNING ${SITE_COLS}`,
-      [site.id, site.name, site.sha256, site.fileCount, site.totalBytes, Boolean(site.spa)],
+      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, owner, project_id, task_id, source)
+       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10) RETURNING ${SITE_COLS}`,
+      [
+        site.id,
+        site.name,
+        site.sha256,
+        site.fileCount,
+        site.totalBytes,
+        Boolean(site.spa),
+        site.owner || '',
+        site.projectId || '',
+        site.taskId || '',
+        site.source || '',
+      ],
     );
     return rows[0];
   }
@@ -94,11 +119,56 @@ export class PgStore {
     return rows[0] || null;
   }
 
-  async listSites() {
+  async listSites(filters = {}) {
+    const where = ["status = 'active'"];
+    const params = [];
+    for (const [key, col] of [
+      ['owner', 'owner'],
+      ['projectId', 'project_id'],
+      ['taskId', 'task_id'],
+      ['source', 'source'],
+    ]) {
+      if (filters[key]) {
+        params.push(String(filters[key]));
+        where.push(`${col} = $${params.length}`);
+      }
+    }
     const { rows } = await this.pool.query(
-      `SELECT ${SITE_COLS} FROM pages_sites WHERE status = 'active' ORDER BY created_at DESC LIMIT 200`,
+      `SELECT ${SITE_COLS} FROM pages_sites WHERE ${where.join(' AND ')}
+       ORDER BY created_at DESC LIMIT 200`,
+      params,
     );
     return rows;
+  }
+
+  async getUsage() {
+    const { rows } = await this.pool.query(
+      `SELECT COUNT(*)::int AS sites, COALESCE(SUM(total_bytes), 0)::text AS bytes
+       FROM pages_sites WHERE status = 'active'`,
+    );
+    return { sites: Number(rows[0].sites || 0), bytes: Number(rows[0].bytes || 0) };
+  }
+
+  async getStats() {
+    const { rows } = await this.pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM pages_sites WHERE status = 'active') AS sites,
+         (SELECT COALESCE(SUM(total_bytes), 0)::text FROM pages_sites WHERE status = 'active') AS bytes,
+         (SELECT COUNT(*)::int FROM pages_shares) AS shares,
+         (SELECT COUNT(*)::int FROM pages_shares
+           WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())) AS "activeShares",
+         (SELECT COUNT(*)::int FROM pages_reports) AS reports,
+         (SELECT COUNT(*)::int FROM pages_reports WHERE status = 'open') AS "openReports"`,
+    );
+    const r = rows[0];
+    return {
+      sites: Number(r.sites || 0),
+      bytes: Number(r.bytes || 0),
+      shares: Number(r.shares || 0),
+      activeShares: Number(r.activeShares || 0),
+      reports: Number(r.reports || 0),
+      openReports: Number(r.openReports || 0),
+    };
   }
 
   async deleteSite(id) {
@@ -107,6 +177,17 @@ export class PgStore {
       [id],
     );
     return rows[0] || null;
+  }
+
+  async listOrphanSites(createdBefore) {
+    const { rows } = await this.pool.query(
+      `SELECT ${SITE_COLS} FROM pages_sites s
+       WHERE s.status = 'active' AND s.created_at < $1
+         AND NOT EXISTS (SELECT 1 FROM pages_shares sh WHERE sh.site_id = s.id)
+       ORDER BY s.created_at ASC LIMIT 200`,
+      [createdBefore],
+    );
+    return rows;
   }
 
   // --- shares ------------------------------------------------------------
@@ -145,6 +226,17 @@ export class PgStore {
     return rows[0] || null;
   }
 
+  async deleteOldShares(deletedBefore) {
+    const { rows } = await this.pool.query(
+      `DELETE FROM pages_shares
+       WHERE (expires_at IS NOT NULL AND expires_at < $1)
+          OR (revoked_at IS NOT NULL AND revoked_at < $1)
+       RETURNING id, site_id AS "siteId"`,
+      [deletedBefore],
+    );
+    return rows;
+  }
+
   async recordView(shareId) {
     await this.pool.query(
       `UPDATE pages_shares SET view_count = view_count + 1, last_viewed_at = now() WHERE id = $1`,
@@ -160,6 +252,14 @@ export class PgStore {
       [report.id, report.token || null, report.siteId || null, report.reason, report.detail || '', report.contact || ''],
     );
     return rows[0];
+  }
+
+  async getReport(id) {
+    const { rows } = await this.pool.query(
+      `SELECT ${REPORT_COLS} FROM pages_reports WHERE id = $1`,
+      [id],
+    );
+    return rows[0] || null;
   }
 
   async listReports(status = null) {

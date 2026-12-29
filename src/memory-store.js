@@ -22,6 +22,10 @@ export class MemoryStore {
       totalBytes: site.totalBytes,
       status: 'active',
       spa: Boolean(site.spa),
+      owner: site.owner || '',
+      projectId: site.projectId || '',
+      taskId: site.taskId || '',
+      source: site.source || '',
       createdAt: new Date(),
     };
     this.sites.set(row.id, row);
@@ -33,11 +37,41 @@ export class MemoryStore {
     return row && row.status === 'active' ? { ...row } : null;
   }
 
-  async listSites() {
+  async listSites(filters = {}) {
     return [...this.sites.values()]
       .filter((s) => s.status === 'active')
+      .filter((s) => (!filters.owner || s.owner === filters.owner))
+      .filter((s) => (!filters.projectId || s.projectId === filters.projectId))
+      .filter((s) => (!filters.taskId || s.taskId === filters.taskId))
+      .filter((s) => (!filters.source || s.source === filters.source))
       .sort((a, b) => b.createdAt - a.createdAt)
       .map((s) => ({ ...s }));
+  }
+
+  async getUsage() {
+    const active = [...this.sites.values()].filter((s) => s.status === 'active');
+    return {
+      sites: active.length,
+      bytes: active.reduce((sum, s) => sum + Number(s.totalBytes || 0), 0),
+    };
+  }
+
+  async getStats() {
+    const now = Date.now();
+    const shares = [...this.shares.values()];
+    const reports = [...this.reports.values()];
+    return {
+      sites: [...this.sites.values()].filter((s) => s.status === 'active').length,
+      bytes: [...this.sites.values()]
+        .filter((s) => s.status === 'active')
+        .reduce((sum, s) => sum + Number(s.totalBytes || 0), 0),
+      shares: shares.length,
+      activeShares: shares.filter(
+        (s) => !s.revokedAt && (!s.expiresAt || new Date(s.expiresAt).getTime() > now),
+      ).length,
+      reports: reports.length,
+      openReports: reports.filter((r) => r.status === 'open').length,
+    };
   }
 
   async deleteSite(id) {
@@ -51,6 +85,15 @@ export class MemoryStore {
       }
     }
     return { id };
+  }
+
+  async listOrphanSites(createdBefore) {
+    const cutoff = new Date(createdBefore).getTime();
+    const referenced = new Set([...this.shares.values()].map((s) => s.siteId));
+    return [...this.sites.values()]
+      .filter((s) => s.status === 'active' && s.createdAt.getTime() < cutoff && !referenced.has(s.id))
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((s) => ({ ...s }));
   }
 
   async createShare(share) {
@@ -89,6 +132,20 @@ export class MemoryStore {
     return { ...row };
   }
 
+  async deleteOldShares(deletedBefore) {
+    const cutoff = new Date(deletedBefore).getTime();
+    const removed = [];
+    for (const [shareId, share] of [...this.shares.entries()]) {
+      const expired = share.expiresAt && new Date(share.expiresAt).getTime() < cutoff;
+      const revoked = share.revokedAt && new Date(share.revokedAt).getTime() < cutoff;
+      if (!expired && !revoked) continue;
+      this.shares.delete(shareId);
+      this.sharesByToken.delete(share.token);
+      removed.push({ id: shareId, siteId: share.siteId });
+    }
+    return removed;
+  }
+
   async recordView(shareId) {
     const row = this.shares.get(shareId);
     if (!row) return;
@@ -110,6 +167,11 @@ export class MemoryStore {
     };
     this.reports.set(row.id, row);
     return { ...row };
+  }
+
+  async getReport(id) {
+    const row = this.reports.get(id);
+    return row ? { ...row } : null;
   }
 
   async listReports(status = null) {

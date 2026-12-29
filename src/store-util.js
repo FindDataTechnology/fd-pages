@@ -19,6 +19,10 @@ export function serializeSite(row) {
     totalBytes: Number(row.totalBytes ?? 0),
     status: row.status || 'active',
     spa: Boolean(row.spa),
+    owner: row.owner || '',
+    projectId: row.projectId || '',
+    taskId: row.taskId || '',
+    source: row.source || '',
     createdAt: iso(row.createdAt),
   };
 }

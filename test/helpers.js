@@ -107,7 +107,7 @@ export async function startTestServer(t, configOverrides = {}) {
     await new Promise((resolve) => server.close(resolve));
     await fsp.rm(dir, { recursive: true, force: true });
   });
-  return { baseUrl, store, config, dir };
+  return { baseUrl, store, config, dir, app };
 }
 
 export async function uploadZip(baseUrl, entries, { name = 'demo', token = TEST_TOKEN, spa = false } = {}) {

@@ -5,6 +5,14 @@ function intEnv(value, fallback) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
+// Same as intEnv, but explicitly allows 0 (used to disable periodic GC or
+// drop retention grace periods to zero).
+function nonNegativeIntEnv(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
 export function loadConfig(env = process.env) {
   const missing = ['DATABASE_URL', 'PAGES_API_TOKEN'].filter(
     (key) => !env[key] || !String(env[key]).trim(),
@@ -25,7 +33,23 @@ export function loadConfig(env = process.env) {
     maxTtlHours: intEnv(env.PAGES_MAX_TTL_HOURS, 720),
     reportLimitPerWindow: intEnv(env.PAGES_REPORT_LIMIT, 20),
     reportWindowMs: intEnv(env.PAGES_REPORT_WINDOW_MS, 10 * 60 * 1000),
+    // Quota and upload throttling. Defaults fit inside the 5 GiB PVC while
+    // leaving headroom for the 5 GiB volume itself and tmp uploads.
+    maxSites: intEnv(env.PAGES_MAX_SITES, 500),
+    maxTotalBytes: intEnv(env.PAGES_MAX_TOTAL_BYTES, 4 * 1024 * 1024 * 1024),
+    uploadLimitPerWindow: intEnv(env.PAGES_UPLOAD_LIMIT, 30),
+    uploadWindowMs: intEnv(env.PAGES_UPLOAD_WINDOW_MS, 10 * 60 * 1000),
+    // Background garbage collection: expired/revoked share rows are removed
+    // after the retention grace, then sites that have no shares left are
+    // removed after the orphan retention grace.
+    gcIntervalMs: nonNegativeIntEnv(env.PAGES_GC_INTERVAL_MS, 60 * 60 * 1000),
+    gcShareRetentionHours: nonNegativeIntEnv(env.PAGES_SHARE_RETENTION_HOURS, 24),
+    gcOrphanSiteRetentionHours: nonNegativeIntEnv(env.PAGES_ORPHAN_SITE_RETENTION_HOURS, 24),
+    gcTmpRetentionHours: nonNegativeIntEnv(env.PAGES_TMP_RETENTION_HOURS, 24),
+    // Optional webhook (e.g. Mattermost incoming webhook). When set, report
+    // creation and takedown send a structured JSON payload with a text field.
+    alertWebhookUrl: String(env.PAGES_ALERT_WEBHOOK_URL || '').trim(),
     trustProxy: env.PAGES_TRUST_PROXY !== '0',
-    version: '0.1.0',
+    version: '0.2.0',
   };
 }

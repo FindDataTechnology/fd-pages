@@ -4,14 +4,18 @@
 
 用户把自己 / AI harness 做好的静态页面（zip 包）上传后，平台生成一个不可猜测的路径型分享链接。
 链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
-页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看与处置。
+页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
-## 能力边界（v1）
+## 能力边界（v0.2）
 
-- 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理。
+- 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
 - 只支持**平台自有域名下的路径型链接**，不提供用户自绑域名。
-- 单机存储：数据目录 `PAGES_DATA_DIR`（生产为 PVC），状态在共享 PostgreSQL 的 `fd_pages` 库（role `fd_pages`）。
+- 单机存储：数据目录 `PAGES_DATA_DIR`（生产为 PVC），状态在共享 PostgreSQL 的 `fd_pages` 库（role `fd_pages`，与平台其他组件共用同一 PG 实例，逻辑隔离）。
 - 没有 cookie / 会话；所有管理操作走 `Authorization: Bearer $PAGES_API_TOKEN`。
+- 配额与上传限流：站点数、存储总量、每 IP 上传频率均可在环境变量中配置；超限返回 `429 {"error":{"code":"quota_exceeded"|"rate_limited"}}`。
+- 过期自动 GC：后台每小时清理超过保留期的过期/已撤销分享记录，再清理没有任何分享的孤儿站点（DB + 磁盘文件），同时清理陈旧临时上传文件。
+- 举报闭环：举报创建与下架都会写结构化日志；配置 `PAGES_ALERT_WEBHOOK_URL` 后推送带 `text` 字段的 JSON（兼容 Mattermost / Slack incoming webhook）；管理 API 可一键撤销分享或删除站点并将工单置为 `actioned`。
+- 平台集成：提供一次性发布接口 `POST /v1/publish`、站点归属元数据（`owner` / `project_id` / `task_id` / `source`）和零依赖 Node 客户端 `sdk/fd-pages-client.js`。
 
 ## 环境变量
 
@@ -27,7 +31,17 @@
 | `PAGES_MAX_FILE_BYTES` | 否 | `26214400` (25MB) | 单文件上限 |
 | `PAGES_DEFAULT_TTL_HOURS` | 否 | `72` | 默认分享有效期（小时） |
 | `PAGES_MAX_TTL_HOURS` | 否 | `720` | 分享有效期上限（30 天） |
+| `PAGES_MAX_SITES` | 否 | `500` | 全站活跃站点数配额 |
+| `PAGES_MAX_TOTAL_BYTES` | 否 | `4294967296` (4GiB) | 全站站点文件总大小配额（5GiB PVC 留余量） |
+| `PAGES_UPLOAD_LIMIT` | 否 | `30` | 每 IP 每窗口最多上传次数 |
+| `PAGES_UPLOAD_WINDOW_MS` | 否 | `600000` | 上传限流窗口（毫秒） |
 | `PAGES_REPORT_LIMIT` | 否 | `20` | 每个 IP 每窗口最多举报次数 |
+| `PAGES_REPORT_WINDOW_MS` | 否 | `600000` | 举报限流窗口（毫秒） |
+| `PAGES_GC_INTERVAL_MS` | 否 | `3600000` | 后台 GC 周期（毫秒）；`0` 关闭周期任务（仍可手动 `POST /v1/gc`） |
+| `PAGES_SHARE_RETENTION_HOURS` | 否 | `24` | 过期/撤销分享记录在删除前的保留小时数；`0` 表示到期/撤销后即可清理 |
+| `PAGES_ORPHAN_SITE_RETENTION_HOURS` | 否 | `24` | 无分享站点在清理前的保留小时数（创建时间起算） |
+| `PAGES_TMP_RETENTION_HOURS` | 否 | `24` | 临时上传目录中陈旧文件的保留小时数 |
+| `PAGES_ALERT_WEBHOOK_URL` | 否 | 空 | 举报/下架通知 webhook 地址；为空时只写结构化日志 |
 | `PAGES_TRUST_PROXY` | 否 | `1` | 是否信任 `X-Forwarded-For`（在 Caddy/雷池后面设为 1） |
 
 ## API
@@ -39,40 +53,63 @@
 ### 上传站点（zip）
 
 ```bash
-curl -sS -X POST "https://pages.finddatatech.cloud/v1/sites?name=my-site" \
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites?name=my-site&owner=tenant-1&project_id=prj-1&task_id=task-1&source=wanxing" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" \
   -H "Content-Type: application/zip" \
   --data-binary @dist.zip
-# 201 {"site":{"id":"sit_...","name":"my-site","sha256":"...","fileCount":12,"totalBytes":34567,...}}
+# 201 {"site":{"id":"sit_...","name":"my-site","sha256":"...","fileCount":12,"totalBytes":34567,"owner":"tenant-1","projectId":"prj-1","taskId":"task-1","source":"wanxing",...}}
 ```
 
 - zip 根目录须有 `index.html`；如果 zip 只有一个顶层目录（如 `dist/` 包着所有文件），会自动剥掉这一层。
 - 构建时用根绝对路径的站点（Vite / CRA / Next 静态导出，如 `/assets/app.js`、CSS `url(/assets/x.png)`）无需改构建配置：服务端在返回 HTML / CSS 时会把单斜杠根路径自动改写到 `/p/<token>/` 前缀下（JS 文件内硬编码的根绝对路径不改写，需要站点自己用相对路径或配 base）。
 - SPA（前端路由）站点上传时加 `&spa=1`：找不到文件且路径无扩展名时回退到 `index.html`（200）；缺资源（`.js`/`.css` 等）仍返回 404。
 - 自动跳过 `__MACOSX/`、`.DS_Store`、`._*`。
-- 拒绝绝对路径、`..` 路径穿越、符号链接；超限返回 400/413。
+- 拒绝绝对路径、`..` 路径穿越、符号链接；超限返回 400/413；站点数/存储量超配额返回 429 `quota_exceeded`；同一 IP 上传过快返回 429 `rate_limited`。
+
+### 一次性发布（平台/内部调用推荐）
+
+上传 zip 并同时创建分享，返回 `{site, share}`；支持与上传相同的 zip 参数，另可带 `ttl_hours` / `label`。
+
+```bash
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/publish?name=erp-demo&spa=1&ttl_hours=72&label=客户预览&owner=tenant-1&project_id=prj-1&task_id=task-1&source=facet" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist.zip
+# 201 {"site":{...},"share":{"id":"sh_...","token":"...","url":"https://pages.finddatatech.cloud/p/<token>/","expiresAt":"..."}}
+```
 
 ### 创建 / 撤销分享
 
 ```bash
-curl -sS -X POST "https://pages.finddatatech.cloud/v1/sites/<siteId>/shares" \
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
   -d '{"ttl_hours":72,"label":"客户预览"}'
 # 201 {"share":{"id":"sh_...","token":"...","url":"https://pages.finddatatech.cloud/p/<token>/","expiresAt":"..."}}
 
-curl -sS -X DELETE "https://pages.finddatatech.cloud/v1/sites/<siteId>/shares/<shareId>" \
+curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN"
 ```
 
-### 查看与删除
+### 查看、配额与 GC
 
 ```bash
-curl -sS "https://pages.finddatatech.cloud/v1/sites" -H "Authorization: Bearer $PAGES_API_TOKEN"
-curl -sS "https://pages.finddatatech.cloud/v1/sites/<siteId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
-curl -sS -X DELETE "https://pages.finddatatech.cloud/v1/sites/<siteId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites" -H "Authorization: Bearer $PAGES_API_TOKEN"
+# 支持来源过滤：?owner=tenant-1&project_id=prj-1&task_id=task-1&source=wanxing
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 站点数/字节、配额、活跃分享数、待处理举报数与 GC 配置
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/stats" -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 手动触发一次 GC（周期任务由 PAGES_GC_INTERVAL_MS 控制，默认每小时）
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/gc" -H "Authorization: Bearer $PAGES_API_TOKEN"
 ```
 
-删除站点会级联删除其分享并移除磁盘文件。
+删除站点会级联删除其分享并移除磁盘文件。GC 的语义：
+
+1. 删除 `expires_at < now - PAGES_SHARE_RETENTION_HOURS` 或 `revoked_at < now - PAGES_SHARE_RETENTION_HOURS` 的分享记录；
+2. 删除创建时间早于 `now - PAGES_ORPHAN_SITE_RETENTION_HOURS` 且已经没有任何分享记录的站点（DB 行 + `sites/<id>` 目录），记审计 `gc.site.delete`；
+3. 清理 `tmp/` 中修改时间早于 `now - PAGES_TMP_RETENTION_HOURS` 的残留上传文件。
 
 ### 举报与处置
 
@@ -82,10 +119,47 @@ curl -sS -X POST "https://pages.finddatatech.cloud/v1/reports" -H "Content-Type:
   -d '{"token":"<share token>","reason":"侵权/抄袭","detail":"...","contact":"..."}'
 
 # 管理（Bearer）
-curl -sS "https://pages.finddatatech.cloud/v1/reports?status=open" -H "Authorization: Bearer $PAGES_API_TOKEN"
-curl -sS -X PATCH "https://pages.finddatatech.cloud/v1/reports/<reportId>" \
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/reports?status=open" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/reports/<reportId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/reports/<reportId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
   -d '{"status":"actioned"}'   # open | reviewed | actioned | dismissed
+
+# 一键下架：撤销该举报对应的分享（默认 scope=share）；scope=site 则删除整个站点与文件
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/reports/<reportId>/takedown" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"scope":"share"}'
+# scope=site 用于删站点；分享已撤销时重复调用是幂等的（target.alreadyRevoked=true）
+```
+
+举报通知：配置 `PAGES_ALERT_WEBHOOK_URL` 后，`POST /v1/reports` 创建成功会异步 POST JSON，`event=report.created`，包含 `reportId`、`siteId`、`reason`、`detail`、`contact` 和可直接在 Mattermost/Slack 展示的 `text` 字段；下架时发送 `event=report.takedown`。Webhook 内容**不包含**分享 token。投递失败只记录错误日志，不影响举报接口返回。
+
+### Node SDK（供萬星 / FACET / harness 后端调用）
+
+`sdk/fd-pages-client.js` 为零依赖 ESM，Node 22 原生 `fetch` 即可使用，默认从集群内 Service 地址调用：
+
+```js
+import { createPagesClient, PagesApiError } from './sdk/fd-pages-client.js';
+
+const pages = createPagesClient({
+  baseUrl: 'http://fd-pages.fd-prod.svc.cluster.local',
+  token: process.env.PAGES_API_TOKEN,
+});
+
+const { site, share } = await pages.publish(zipBuffer, {
+  name: 'erp-demo',
+  spa: true,
+  ttlHours: 72,
+  label: '客户预览',
+  owner: 'tenant-1',
+  projectId: 'prj-1',
+  taskId: 'task-1',
+  source: 'wanxing',
+});
+console.log(share.url); // https://pages.finddatatech.cloud/p/<token>/
+
+// 其他方法：uploadSite / createShare / revokeShare / deleteSite / listSites
+// / getSite / listReports / getReport / updateReport / takedownReport / stats / runGc
 ```
 
 ### 其他公开端点
@@ -99,15 +173,15 @@ curl -sS -X PATCH "https://pages.finddatatech.cloud/v1/reports/<reportId>" \
 
 ```bash
 npm ci
-npm test                      # 16 个单测（MemoryStore + HTTP 全链路）
+npm test                      # 20 pass + 1 skip（MemoryStore + HTTP 全链路；PG 集成测试需 TEST_DATABASE_URL）
 # 可选：真实 PG 的 PgStore 集成测试（会 DROP 目标库里的 pages_* 表）
 TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node --test test/pg-store.test.js
 ```
 
 ## 部署
 
-- 镜像：GitHub Actions `image.yml` → `FindDataTechnology/fd-ci` 共享工作流 → `hkccr.ccs.tencentyun.com/finddata-business/fd-pages:sha-<7>` → cheap9 relay → `ccr.ccs.tencentyun.com/finddata-business/fd-pages:sha-<7>`。
-- 部署清单：`fd-infra-deploy/all-services/prod/fd-pages.yaml`（ns `fd-prod`，NodePort 31924，PVC `fd-pages-data`，Secret `fd-pages-env` 在集群内单独维护）。
+- 镜像：GitHub Actions `image.yml` → `FindDataTechnology/fd-ci` 共享工作流 → `hkccr.ccs.tencentyun.com/finddata-business/fd-pages:sha-<7>` → cheap9 relay → `ccr.ccs.tencentyun.com/finddata-business/fd-pages:sha-<7>`（cheap9 离线时从 cheap1 节点用 `skopeo copy` 手动同步）。
+- 部署清单：`fd-infra-deploy/all-services/prod/fd-pages.yaml`（ns `fd-prod`，NodePort 31924，PVC `fd-pages-data`，Secret `fd-pages-env` 在集群内单独维护；`PAGES_ALERT_WEBHOOK_URL` 引用 `mattermost-alert-webhook` 的 `url` 键）。
 - 边缘：`pages.finddatatech.cloud` A → 103.236.89.212，雷池 site 31 加域并重签 SAN 证书，cheap1 Caddy 增加 `pages.finddatatech.cloud:8080` → 各节点 `:31924`。
 - 健康检查：`GET /healthz`。
-- 生产状态（2026-12-29）：已部署 `fd-prod/fd-pages`（镜像 `sha-047ff99`），`https://pages.finddatatech.cloud/` 返回 200；site31 证书 29 SAN（含 `pages.finddatatech.cloud`，不再含由 EdgeOne 托管证书的 `www`）。
+- 生产状态（2026-12-29）：已部署 `fd-prod/fd-pages`（v0.1.0 镜像 `sha-047ff99`），`https://pages.finddatatech.cloud/` 返回 200；site31 证书 29 SAN（含 `pages.finddatatech.cloud`，不再含由 EdgeOne 托管证书的 `www`）。v0.2.0 迭代已实现并在本地通过单测与 PG 集成测试，待构建镜像后滚动更新。

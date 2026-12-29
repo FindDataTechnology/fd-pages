@@ -13,6 +13,7 @@ import {
   serializeShare,
   serializeSite,
 } from './store-util.js';
+import { createGcRunner } from './gc.js';
 import { extractZip, ZipError } from './zip.js';
 import {
   contentTypeFor,
@@ -189,6 +190,26 @@ function shareView(config, row) {
   return out;
 }
 
+function validateTtl(value, config) {
+  const ttlHours = value === undefined || value === null || value === ''
+    ? config.defaultTtlHours
+    : Number(value);
+  if (!Number.isFinite(ttlHours) || ttlHours < 1 || ttlHours > config.maxTtlHours) {
+    throw new HttpError(400, 'invalid_ttl', `ttl_hours must be between 1 and ${config.maxTtlHours}`);
+  }
+  return Math.floor(ttlHours);
+}
+
+function parseSiteMeta(params) {
+  const read = (key) => String(params.get(key) || '').trim().slice(0, 120);
+  return {
+    owner: read('owner'),
+    projectId: read('project_id'),
+    taskId: read('task_id'),
+    source: read('source'),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Small HTML pages served by the platform itself
 // ---------------------------------------------------------------------------
@@ -277,6 +298,12 @@ export function createApp({ store, config, logger = console }) {
     config.reportLimitPerWindow ?? 20,
     config.reportWindowMs ?? 10 * 60 * 1000,
   );
+  const uploadLimiter = makeRateLimiter(
+    config.uploadLimitPerWindow ?? 30,
+    config.uploadWindowMs ?? 10 * 60 * 1000,
+  );
+  const alertWebhookUrl = config.alertWebhookUrl || '';
+  const pendingAlerts = new Set();
 
   async function ensureDirs() {
     await fsp.mkdir(sitesDir, { recursive: true });
@@ -291,7 +318,42 @@ export function createApp({ store, config, logger = console }) {
     }
   }
 
-  async function handleUpload(req, res, url) {
+  // Structured log always fires; when PAGES_ALERT_WEBHOOK_URL is configured a
+  // JSON payload with a human-readable `text` field is POSTed (Mattermost /
+  // Slack-compatible). Delivery is best-effort and never blocks the API reply.
+  function notifyAlert(event, fields, text) {
+    logger.log?.(JSON.stringify({ level: 'warn', msg: 'alert', event, ...fields }));
+    if (!alertWebhookUrl) return Promise.resolve(false);
+    const payload = { service: 'fd-pages', event, text: `[fd-pages] ${text}`, ...fields };
+    const pending = (async () => {
+      try {
+        const res = await fetch(alertWebhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) throw new Error(`webhook returned ${res.status}`);
+        logger.log?.(JSON.stringify({ level: 'info', msg: 'alert webhook delivered', event }));
+        return true;
+      } catch (err) {
+        logger.error?.(JSON.stringify({
+          level: 'error',
+          msg: 'alert webhook failed',
+          event,
+          error: err?.message || String(err),
+        }));
+        return false;
+      }
+    })();
+    pendingAlerts.add(pending);
+    pending.finally(() => pendingAlerts.delete(pending));
+    return pending;
+  }
+
+  const gc = createGcRunner({ store, config, sitesDir, tmpDir, logger, audit });
+
+  async function ingestSite(req, url) {
     const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
     const allowed = new Set(['application/zip', 'application/x-zip-compressed', 'application/octet-stream']);
     if (!allowed.has(contentType)) {
@@ -301,9 +363,19 @@ export function createApp({ store, config, logger = console }) {
         'upload a zip archive with Content-Type: application/zip',
       );
     }
+    const ip = clientIp(req, config);
+    if (!uploadLimiter(ip)) {
+      throw new HttpError(429, 'rate_limited', 'too many uploads from this address, try again later');
+    }
+    const usageBefore = await store.getUsage();
+    if (usageBefore.sites >= config.maxSites) {
+      throw new HttpError(429, 'quota_exceeded', 'site count quota exceeded');
+    }
+
     let name = String(url.searchParams.get('name') || 'untitled').trim().slice(0, 120);
     if (!name) name = 'untitled';
     const spa = ['1', 'true'].includes(String(url.searchParams.get('spa') || '').toLowerCase());
+    const meta = parseSiteMeta(url.searchParams);
 
     await ensureDirs();
     const tmpZip = path.join(tmpDir, `upload-${crypto.randomBytes(8).toString('hex')}.zip`);
@@ -329,6 +401,10 @@ export function createApp({ store, config, logger = console }) {
       }
 
       const { stageDir, tmpBase, fileCount, totalBytes } = extracted;
+      const usageAfter = await store.getUsage();
+      if (usageAfter.bytes + totalBytes > config.maxTotalBytes) {
+        throw new HttpError(429, 'quota_exceeded', 'site storage quota exceeded');
+      }
       const siteId = newSiteId();
       finalDir = path.join(sitesDir, siteId);
       await fsp.rename(stageDir, finalDir);
@@ -337,14 +413,22 @@ export function createApp({ store, config, logger = console }) {
 
       let row;
       try {
-        row = await store.createSite({ id: siteId, name, sha256, fileCount, totalBytes, spa });
+        row = await store.createSite({
+          id: siteId,
+          name,
+          sha256,
+          fileCount,
+          totalBytes,
+          spa,
+          ...meta,
+        });
       } catch (err) {
         await fsp.rm(finalDir, { recursive: true, force: true }).catch(() => {});
         finalDir = null;
         throw err;
       }
-      await audit('site.create', 'site', siteId, { name, fileCount, totalBytes, spa });
-      sendJson(res, 201, { site: serializeSite(row) });
+      await audit('site.create', 'site', siteId, { name, fileCount, totalBytes, spa, ...meta });
+      return row;
     } catch (err) {
       if (finalDir) await fsp.rm(finalDir, { recursive: true, force: true }).catch(() => {});
       throw err;
@@ -352,6 +436,36 @@ export function createApp({ store, config, logger = console }) {
       if (extracted) await fsp.rm(extracted.tmpBase, { recursive: true, force: true }).catch(() => {});
       await fsp.unlink(tmpZip).catch(() => {});
     }
+  }
+
+  async function handleUpload(req, res, url) {
+    const row = await ingestSite(req, url);
+    return sendJson(res, 201, { site: serializeSite(row) });
+  }
+
+  async function handlePublish(req, res, url) {
+    const ttlHours = validateTtl(url.searchParams.get('ttl_hours'), config);
+    const label = String(url.searchParams.get('label') || '').trim().slice(0, 120);
+    const row = await ingestSite(req, url);
+    let shareRow;
+    try {
+      shareRow = await store.createShare({
+        id: newShareId(),
+        siteId: row.id,
+        token: newShareToken(),
+        label,
+        expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000),
+      });
+    } catch (err) {
+      await store.deleteSite(row.id).catch(() => {});
+      await fsp.rm(path.join(sitesDir, row.id), { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+    await audit('share.create', 'share', shareRow.id, { siteId: row.id, ttlHours, label });
+    return sendJson(res, 201, {
+      site: serializeSite(row),
+      share: shareView(config, shareRow),
+    });
   }
 
   async function handlePublic(req, res, method, pathname) {
@@ -454,6 +568,18 @@ export function createApp({ store, config, logger = console }) {
       contact,
     });
     await audit('report.create', 'report', row.id, { hasToken: Boolean(token), siteId });
+    notifyAlert(
+      'report.created',
+      {
+        reportId: row.id,
+        siteId,
+        reason,
+        detail: detail.slice(0, 500),
+        contact: contact.slice(0, 200),
+        createdAt: new Date(row.createdAt).toISOString(),
+      },
+      `新举报 ${row.id}：${reason}；站点 ${siteId || '未知'}${detail ? `；详情：${detail.slice(0, 300)}` : ''}`,
+    );
     return sendJson(res, 201, {
       report: {
         id: row.id,
@@ -470,9 +596,16 @@ export function createApp({ store, config, logger = console }) {
       });
     }
 
+    if (pathname === '/v1/publish' && method === 'POST') return handlePublish(req, res, url);
     if (pathname === '/v1/sites' && method === 'POST') return handleUpload(req, res, url);
     if (pathname === '/v1/sites' && method === 'GET') {
-      const sites = await store.listSites();
+      const filters = {
+        owner: url.searchParams.get('owner') || '',
+        projectId: url.searchParams.get('project_id') || '',
+        taskId: url.searchParams.get('task_id') || '',
+        source: url.searchParams.get('source') || '',
+      };
+      const sites = await store.listSites(filters);
       const out = [];
       for (const s of sites) {
         const shares = await store.listShares(s.id);
@@ -482,6 +615,32 @@ export function createApp({ store, config, logger = console }) {
         });
       }
       return sendJson(res, 200, { sites: out });
+    }
+    if (pathname === '/v1/stats' && method === 'GET') {
+      const stats = await store.getStats();
+      return sendJson(res, 200, {
+        sites: stats.sites,
+        bytes: stats.bytes,
+        limits: {
+          sites: config.maxSites,
+          bytes: config.maxTotalBytes,
+          uploadLimitPerWindow: config.uploadLimitPerWindow,
+          uploadWindowMs: config.uploadWindowMs,
+        },
+        shares: { total: stats.shares, active: stats.activeShares },
+        reports: { total: stats.reports, open: stats.openReports },
+        gc: {
+          intervalMs: config.gcIntervalMs,
+          shareRetentionHours: config.gcShareRetentionHours,
+          orphanSiteRetentionHours: config.gcOrphanSiteRetentionHours,
+          tmpRetentionHours: config.gcTmpRetentionHours,
+        },
+      });
+    }
+    if (pathname === '/v1/gc' && method === 'POST') {
+      const result = await gc.runOnce();
+      await audit('admin.gc', 'system', 'gc', result);
+      return sendJson(res, 200, { ok: true, result });
     }
 
     const siteMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)$/.exec(pathname);
@@ -508,11 +667,7 @@ export function createApp({ store, config, logger = console }) {
       const site = await store.getSite(sharesMatch[1]);
       if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
       const body = await readJsonBody(req, 8 * 1024);
-      let ttlHours = body.ttl_hours === undefined ? config.defaultTtlHours : Number(body.ttl_hours);
-      if (!Number.isFinite(ttlHours) || ttlHours < 1 || ttlHours > config.maxTtlHours) {
-        throw new HttpError(400, 'invalid_ttl', `ttl_hours must be between 1 and ${config.maxTtlHours}`);
-      }
-      ttlHours = Math.floor(ttlHours);
+      const ttlHours = validateTtl(body.ttl_hours, config);
       const label = typeof body.label === 'string' ? body.label.trim().slice(0, 120) : '';
       const expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000);
       const row = await store.createShare({
@@ -522,7 +677,7 @@ export function createApp({ store, config, logger = console }) {
         label,
         expiresAt,
       });
-      await audit('share.create', 'share', row.id, { siteId: site.id, ttlHours });
+      await audit('share.create', 'share', row.id, { siteId: site.id, ttlHours, label });
       return sendJson(res, 201, { share: shareView(config, row) });
     }
 
@@ -544,6 +699,11 @@ export function createApp({ store, config, logger = console }) {
     }
 
     const reportMatch = /^\/v1\/reports\/([A-Za-z0-9_]+)$/.exec(pathname);
+    if (reportMatch && method === 'GET') {
+      const row = await store.getReport(reportMatch[1]);
+      if (!row) return sendError(res, 404, 'report_not_found', 'report not found');
+      return sendJson(res, 200, { report: serializeReport(row) });
+    }
     if (reportMatch && method === 'PATCH') {
       const body = await readJsonBody(req, 8 * 1024);
       if (!REPORT_STATUSES.has(body.status)) {
@@ -553,6 +713,59 @@ export function createApp({ store, config, logger = console }) {
       if (!row) return sendError(res, 404, 'report_not_found', 'report not found');
       await audit('report.update', 'report', row.id, { status: row.status });
       return sendJson(res, 200, { report: serializeReport(row) });
+    }
+
+    const takedownMatch = /^\/v1\/reports\/([A-Za-z0-9_]+)\/takedown$/.exec(pathname);
+    if (takedownMatch && method === 'POST') {
+      const report = await store.getReport(takedownMatch[1]);
+      if (!report) return sendError(res, 404, 'report_not_found', 'report not found');
+      const body = await readJsonBody(req, 8 * 1024);
+      const scope = body.scope === undefined ? 'share' : body.scope;
+      if (scope !== 'share' && scope !== 'site') {
+        throw new HttpError(400, 'invalid_scope', 'scope must be share or site');
+      }
+      const linkedShare = report.token ? await store.getShareByToken(report.token) : null;
+      let target;
+      if (scope === 'share') {
+        if (!linkedShare) throw new HttpError(409, 'no_target', 'report is not linked to a share');
+        const revokedRow = linkedShare.revokedAt
+          ? null
+          : await store.revokeShare(linkedShare.siteId, linkedShare.id);
+        if (revokedRow) {
+          await audit('share.revoke', 'share', linkedShare.id, {
+            siteId: linkedShare.siteId,
+            reportId: report.id,
+          });
+        }
+        target = {
+          scope: 'share',
+          siteId: linkedShare.siteId,
+          shareId: linkedShare.id,
+          revoked: Boolean(revokedRow),
+          alreadyRevoked: !revokedRow,
+        };
+      } else {
+        const siteId = report.siteId || linkedShare?.siteId || null;
+        if (!siteId) throw new HttpError(409, 'no_target', 'report is not linked to a site');
+        const site = await store.getSite(siteId);
+        if (!site) throw new HttpError(409, 'no_target', 'linked site no longer exists');
+        await store.deleteSite(site.id);
+        await fsp.rm(path.join(sitesDir, site.id), { recursive: true, force: true }).catch(() => {});
+        await audit('site.delete', 'site', site.id, {
+          name: site.name,
+          reportId: report.id,
+          reason: 'report_takedown',
+        });
+        target = { scope: 'site', siteId: site.id, deleted: true };
+      }
+      const updated = await store.updateReportStatus(report.id, 'actioned');
+      await audit('report.takedown', 'report', report.id, { scope, ...target });
+      notifyAlert(
+        'report.takedown',
+        { reportId: report.id, siteId: target.siteId || null, scope },
+        `已处置举报 ${report.id}（范围：${scope}，站点：${target.siteId || '-'}）`,
+      );
+      return sendJson(res, 200, { ok: true, report: serializeReport(updated), target });
     }
 
     return sendError(res, 404, 'not_found', 'unknown API route');
@@ -621,5 +834,5 @@ export function createApp({ store, config, logger = console }) {
     }
   }
 
-  return { handler };
+  return { handler, gc };
 }
