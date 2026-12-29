@@ -6,7 +6,9 @@ import path from 'node:path';
 // no public route can point at a half-deleted site.
 export function createGcRunner({ store, config, sitesDir, tmpDir, logger = console, audit = async () => {} }) {
   let timer = null;
+  let firstRunTimer = null;
   let running = false;
+  let lastRun = null;
 
   async function cleanupTmp(nowMs) {
     const retentionMs = (config.gcTmpRetentionHours ?? 24) * 3600 * 1000;
@@ -60,6 +62,7 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
         tmpRemoved,
         deletedSiteIds,
       };
+      lastRun = { at: new Date(), ...result };
       if (result.sharesDeleted || result.sitesDeleted || result.tmpRemoved) {
         logger.log?.(JSON.stringify({
           level: 'info',
@@ -75,20 +78,30 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
     }
   }
 
+  function runInBackground() {
+    runOnce().catch((err) => {
+      logger.error?.(JSON.stringify({ level: 'error', msg: 'gc failed', error: err?.message || String(err) }));
+    });
+  }
+
   function start() {
     if (!config.gcIntervalMs || timer) return;
-    timer = setInterval(() => {
-      runOnce().catch((err) => {
-        logger.error?.(JSON.stringify({ level: 'error', msg: 'gc failed', error: err?.message || String(err) }));
-      });
-    }, config.gcIntervalMs);
+    firstRunTimer = setTimeout(runInBackground, 3000);
+    firstRunTimer.unref?.();
+    timer = setInterval(runInBackground, config.gcIntervalMs);
     timer.unref?.();
   }
 
   function stop() {
+    if (firstRunTimer) clearTimeout(firstRunTimer);
     if (timer) clearInterval(timer);
+    firstRunTimer = null;
     timer = null;
   }
 
-  return { runOnce, start, stop };
+  function getStatus() {
+    return lastRun ? { ...lastRun } : null;
+  }
+
+  return { runOnce, start, stop, getStatus };
 }

@@ -46,10 +46,16 @@ export function loadConfig(env = process.env) {
     gcShareRetentionHours: nonNegativeIntEnv(env.PAGES_SHARE_RETENTION_HOURS, 24),
     gcOrphanSiteRetentionHours: nonNegativeIntEnv(env.PAGES_ORPHAN_SITE_RETENTION_HOURS, 24),
     gcTmpRetentionHours: nonNegativeIntEnv(env.PAGES_TMP_RETENTION_HOURS, 24),
+    // Site releases: keep at most this many versions per site, pruning the
+    // oldest non-current version dirs/rows after a successful update.
+    maxSiteVersions: intEnv(env.PAGES_MAX_SITE_VERSIONS, 10),
+    // Protected shares: brute-force throttle for the unlock form.
+    unlockLimitPerWindow: intEnv(env.PAGES_UNLOCK_LIMIT, 30),
+    unlockWindowMs: intEnv(env.PAGES_UNLOCK_WINDOW_MS, 10 * 60 * 1000),
     // Optional webhook (e.g. Mattermost incoming webhook). When set, report
     // creation and takedown send a structured JSON payload with a text field.
     alertWebhookUrl: String(env.PAGES_ALERT_WEBHOOK_URL || '').trim(),
     trustProxy: env.PAGES_TRUST_PROXY !== '0',
-    version: '0.2.0',
+    version: '0.3.0',
   };
 }

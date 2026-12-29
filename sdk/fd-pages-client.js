@@ -55,12 +55,13 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
     return data;
   }
 
-  function siteQuery({ name, spa, ttlHours, label, owner, projectId, taskId, source } = {}) {
+  function siteQuery({ name, spa, ttlHours, label, accessCode, owner, projectId, taskId, source } = {}) {
     return buildQuery({
       name,
       spa: spa ? '1' : undefined,
       ttl_hours: ttlHours,
       label,
+      access_code: accessCode,
       owner,
       project_id: projectId,
       task_id: taskId,
@@ -93,14 +94,56 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return request(`/v1/sites/${encodeURIComponent(siteId)}`);
     },
 
+    updateSite(siteId, patch = {}) {
+      const body = {};
+      for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source']) {
+        if (patch[key] !== undefined) body[key] = patch[key];
+      }
+      return request(`/v1/sites/${encodeURIComponent(siteId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+        contentType: 'application/json',
+      });
+    },
+
     deleteSite(siteId) {
       return request(`/v1/sites/${encodeURIComponent(siteId)}`, { method: 'DELETE' });
     },
 
-    createShare(siteId, { ttlHours, label } = {}) {
+    uploadVersion(siteId, zip, { note, spa } = {}) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/versions${buildQuery({
+        note,
+        spa: spa === undefined ? undefined : (spa ? '1' : '0'),
+      })}`, {
+        method: 'POST',
+        body: zip,
+        contentType: 'application/zip',
+      });
+    },
+
+    listVersions(siteId) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/versions`);
+    },
+
+    activateVersion(siteId, version) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/versions/${encodeURIComponent(version)}/activate`, {
+        method: 'POST',
+        body: '{}',
+        contentType: 'application/json',
+      });
+    },
+
+    deleteVersion(siteId, version) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/versions/${encodeURIComponent(version)}`, {
+        method: 'DELETE',
+      });
+    },
+
+    createShare(siteId, { ttlHours, label, accessCode } = {}) {
       const body = {};
       if (ttlHours !== undefined) body.ttl_hours = ttlHours;
       if (label !== undefined) body.label = label;
+      if (accessCode !== undefined) body.access_code = accessCode;
       return request(`/v1/sites/${encodeURIComponent(siteId)}/shares`, {
         method: 'POST',
         body: JSON.stringify(body),
@@ -108,10 +151,33 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
+    updateShare(siteId, shareId, patch = {}) {
+      const body = {};
+      if (patch.ttlHours !== undefined) body.ttl_hours = patch.ttlHours;
+      if (patch.label !== undefined) body.label = patch.label;
+      if (patch.accessCode !== undefined) body.access_code = patch.accessCode;
+      return request(
+        `/v1/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(shareId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+          contentType: 'application/json',
+        },
+      );
+    },
+
     revokeShare(siteId, shareId) {
       return request(`/v1/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(shareId)}`, {
         method: 'DELETE',
       });
+    },
+
+    getDailyViews({ days } = {}) {
+      return request(`/v1/analytics/views${buildQuery({ days })}`);
+    },
+
+    listAudit({ limit, action, subjectId } = {}) {
+      return request(`/v1/audit${buildQuery({ limit, action, subject_id: subjectId })}`);
     },
 
     listReports(status) {

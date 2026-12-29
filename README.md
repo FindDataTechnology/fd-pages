@@ -6,16 +6,20 @@
 链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
 页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
-## 能力边界（v0.2）
+## 能力边界（v0.3）
 
 - 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
 - 只支持**平台自有域名下的路径型链接**，不提供用户自绑域名。
 - 单机存储：数据目录 `PAGES_DATA_DIR`（生产为 PVC），状态在共享 PostgreSQL 的 `fd_pages` 库（role `fd_pages`，与平台其他组件共用同一 PG 实例，逻辑隔离）。
-- 没有 cookie / 会话；所有管理操作走 `Authorization: Bearer $PAGES_API_TOKEN`。
+- 管理 API 只走 `Authorization: Bearer $PAGES_API_TOKEN`；受访问口令保护的分享在解锁后下发限定到 `/p/<token>` 路径的 `HttpOnly` + `SameSite=Lax` Cookie（不用于任何管理操作）。
 - 配额与上传限流：站点数、存储总量、每 IP 上传频率均可在环境变量中配置；超限返回 `429 {"error":{"code":"quota_exceeded"|"rate_limited"}}`。
-- 过期自动 GC：后台每小时清理超过保留期的过期/已撤销分享记录，再清理没有任何分享的孤儿站点（DB + 磁盘文件），同时清理陈旧临时上传文件。
+- 站点版本化：每次上传新版本存到 `sites/<id>/versions/v<N>/` 并保留历史记录，可激活回滚、删除非当前版本、按 `PAGES_MAX_SITE_VERSIONS` 自动清理旧版本；v0.2 的扁平目录旧站点会在首次上传新版本时自动迁移为 v1。
+- 分享管理：创建后可续期（`ttl_hours`）、改标签（`label`）、设置/更换/清除访问口令（`access_code`，scrypt 哈希存储），撤销后的分享不能再修改。
+- 访问口令门禁：带口令的分享直接访问返回 `401` 解锁页，`POST /p/<token>/unlock` 校验通过后写入作用域 Cookie；解锁按 IP 限流防爆破。
+- 可观测性：记录分享日访问量（`pages_share_daily_views`），提供按日访问统计、可按动作/对象过滤的审计查询、以及公开只读 Prometheus `/metrics`。
+- 过期自动 GC：后台每小时清理超过保留期的过期/已撤销分享记录，再清理没有任何分享的孤儿站点（DB + 磁盘文件），同时清理陈旧临时上传文件；启动 3 秒后先跑一次。
 - 举报闭环：举报创建与下架都会写结构化日志；配置 `PAGES_ALERT_WEBHOOK_URL` 后推送带 `text` 字段的 JSON（兼容 Mattermost / Slack incoming webhook）；管理 API 可一键撤销分享或删除站点并将工单置为 `actioned`。
-- 平台集成：提供一次性发布接口 `POST /v1/publish`、站点归属元数据（`owner` / `project_id` / `task_id` / `source`）和零依赖 Node 客户端 `sdk/fd-pages-client.js`。
+- 平台集成：提供一次性发布接口 `POST /v1/publish`、站点归属元数据（`owner` / `project_id` / `task_id` / `source`）和零依赖 Node 客户端 `sdk/fd-pages-client.js`（覆盖版本、分享编辑、访问口令、访问统计与审计）。
 
 ## 环境变量
 
@@ -41,6 +45,9 @@
 | `PAGES_SHARE_RETENTION_HOURS` | 否 | `24` | 过期/撤销分享记录在删除前的保留小时数；`0` 表示到期/撤销后即可清理 |
 | `PAGES_ORPHAN_SITE_RETENTION_HOURS` | 否 | `24` | 无分享站点在清理前的保留小时数（创建时间起算） |
 | `PAGES_TMP_RETENTION_HOURS` | 否 | `24` | 临时上传目录中陈旧文件的保留小时数 |
+| `PAGES_MAX_SITE_VERSIONS` | 否 | `10` | 每个站点最多保留的版本数（当前版本永不被清理） |
+| `PAGES_UNLOCK_LIMIT` | 否 | `30` | 每 IP 每窗口最多解锁尝试次数 |
+| `PAGES_UNLOCK_WINDOW_MS` | 否 | `600000` | 解锁限流窗口（毫秒） |
 | `PAGES_ALERT_WEBHOOK_URL` | 否 | 空 | 举报/下架通知 webhook 地址；为空时只写结构化日志 |
 | `PAGES_TRUST_PROXY` | 否 | `1` | 是否信任 `X-Forwarded-For`（在 Caddy/雷池后面设为 1） |
 
@@ -61,14 +68,41 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites?name=my-sit
 ```
 
 - zip 根目录须有 `index.html`；如果 zip 只有一个顶层目录（如 `dist/` 包着所有文件），会自动剥掉这一层。
+- 新上传的站点即 `currentVersion=1`，文件存储在 `sites/<siteId>/versions/v1/`；返回体含 `"currentVersion":1`。
 - 构建时用根绝对路径的站点（Vite / CRA / Next 静态导出，如 `/assets/app.js`、CSS `url(/assets/x.png)`）无需改构建配置：服务端在返回 HTML / CSS 时会把单斜杠根路径自动改写到 `/p/<token>/` 前缀下（JS 文件内硬编码的根绝对路径不改写，需要站点自己用相对路径或配 base）。
 - SPA（前端路由）站点上传时加 `&spa=1`：找不到文件且路径无扩展名时回退到 `index.html`（200）；缺资源（`.js`/`.css` 等）仍返回 404。
 - 自动跳过 `__MACOSX/`、`.DS_Store`、`._*`。
 - 拒绝绝对路径、`..` 路径穿越、符号链接；超限返回 400/413；站点数/存储量超配额返回 429 `quota_exceeded`；同一 IP 上传过快返回 429 `rate_limited`。
 
+### 站点版本、回滚与元数据编辑
+
+```bash
+# 上传新版本（保留历史，成功后自动成为当前版本）；可选 note 与 spa=1/0 覆盖 SPA 设置
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/versions?note=build-2026-12-29" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist-v2.zip
+# 201 {"site":{...,"currentVersion":2},"version":{"version":2,"note":"build-2026-12-29","isCurrent":true,...}}
+
+# 版本列表（含当前版本与 isCurrent 标记）
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/versions" -H "Authorization: Bearer $PAGES_API_TOKEN"
+# 回滚/激活指定版本
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/versions/1/activate" -H "Authorization: Bearer $PAGES_API_TOKEN"
+# 删除非当前版本（删当前版本返回 409 cannot_delete_current_version）
+curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/versions/2" -H "Authorization: Bearer $PAGES_API_TOKEN"
+# 编辑站点元数据：name / spa / owner / projectId / taskId / source（也接受 project_id/task_id）
+curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"ERP 演示站","spa":true,"owner":"tenant-1"}'
+```
+
+- `GET /v1/sites/<siteId>` 返回 `{site, shares, versions}`。
+- 历史扁平目录旧站点在首次上传新版本时会把旧文件迁移到 `versions/v1` 并写入 legacy 版本记录，再写入新版本；迁移完成前旧链接保持可用。
+- 超过 `PAGES_MAX_SITE_VERSIONS` 时保留最新版本与当前版本，清理最旧的其余版本（DB 行 + 磁盘目录），记审计 `site.version.prune`；版本创建/激活/删除分别记 `site.version.create` / `site.version.activate` / `site.version.delete`，元数据编辑记 `site.update`。
+
 ### 一次性发布（平台/内部调用推荐）
 
-上传 zip 并同时创建分享，返回 `{site, share}`；支持与上传相同的 zip 参数，另可带 `ttl_hours` / `label`。
+上传 zip 并同时创建分享，返回 `{site, share}`；支持与上传相同的 zip 参数，另可带 `ttl_hours` / `label` / `access_code`。
 
 ```bash
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/publish?name=erp-demo&spa=1&ttl_hours=72&label=客户预览&owner=tenant-1&project_id=prj-1&task_id=task-1&source=facet" \
@@ -78,17 +112,26 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/publish?name=erp-
 # 201 {"site":{...},"share":{"id":"sh_...","token":"...","url":"https://pages.finddatatech.cloud/p/<token>/","expiresAt":"..."}}
 ```
 
-### 创建 / 撤销分享
+### 创建 / 编辑 / 撤销分享与访问口令
 
 ```bash
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"ttl_hours":72,"label":"客户预览"}'
-# 201 {"share":{"id":"sh_...","token":"...","url":"https://pages.finddatatech.cloud/p/<token>/","expiresAt":"..."}}
+  -d '{"ttl_hours":72,"label":"客户预览","access_code":"1234"}'
+# 201 {"share":{"id":"sh_...","token":"...","url":"https://pages.finddatatech.cloud/p/<token>/","expiresAt":"...","hasAccessCode":true}}
+
+# 续期（从现在重算 ttl_hours）、改标签、更换/清除访问口令（null 或 "" 表示清除）
+curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"ttl_hours":168,"label":"客户预览-续期","access_code":"new-code"}'
 
 curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN"
 ```
+
+- `access_code` 长度 4–64 字符；服务端只保存 scrypt 哈希，接口返回只暴露 `hasAccessCode` 布尔值，不返回明文或哈希。
+- 已撤销的分享 `PATCH` 返回 `409 share_revoked`。
+- 受保护分享的公开访问：`GET/HEAD /p/<token>/...` 未解锁返回 `401` 解锁页；`POST /p/<token>/unlock` 提交 `code` 表单字段，校验通过返回 `303` 跳回 `/p/<token>/` 并下发 `fd_pages_unlock` Cookie（`HttpOnly`、`SameSite=Lax`、`Path=/p/<token>`，HTTPS 时带 `Secure`，Cookie 绑定当前 token 与口令哈希，更换口令后旧 Cookie 立即失效）；解锁尝试按 IP 限流返回 `429`。
 
 ### 查看、配额与 GC
 
@@ -98,8 +141,18 @@ curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites" -H "Authorization:
 curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
 curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
 
-# 站点数/字节、配额、活跃分享数、待处理举报数与 GC 配置
+# 站点数/字节/版本数/今日访问、配额、活跃分享数、待处理举报数与 GC 配置
 curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/stats" -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 按日访问统计（days 1-90，默认 7；按 UTC 日期补零）
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/analytics/views?days=7" -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 审计查询（limit 1-500 默认 100；可按 action 与 subject_id 过滤）
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/audit?limit=50&action=site.version.activate&subject_id=<siteId>" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 公开只读 Prometheus 指标（sites/bytes/versions/shares/reports/viewsToday/uptime/gc）
+curl -sS "https://pages.finddatatech.cloud/metrics"
 
 # 手动触发一次 GC（周期任务由 PAGES_GC_INTERVAL_MS 控制，默认每小时）
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/gc" -H "Authorization: Bearer $PAGES_API_TOKEN"
@@ -151,6 +204,7 @@ const { site, share } = await pages.publish(zipBuffer, {
   spa: true,
   ttlHours: 72,
   label: '客户预览',
+  accessCode: '1234', // 可选：设置访问口令
   owner: 'tenant-1',
   projectId: 'prj-1',
   taskId: 'task-1',
@@ -158,8 +212,10 @@ const { site, share } = await pages.publish(zipBuffer, {
 });
 console.log(share.url); // https://pages.finddatatech.cloud/p/<token>/
 
-// 其他方法：uploadSite / createShare / revokeShare / deleteSite / listSites
-// / getSite / listReports / getReport / updateReport / takedownReport / stats / runGc
+// 其他方法：uploadSite / updateSite / uploadVersion / listVersions
+// / activateVersion / deleteVersion / createShare / updateShare / revokeShare
+// / deleteSite / listSites / getSite / getDailyViews / listAudit
+// / listReports / getReport / updateReport / takedownReport / stats / runGc
 ```
 
 ### 其他公开端点
@@ -167,13 +223,15 @@ console.log(share.url); // https://pages.finddatatech.cloud/p/<token>/
 - `GET /healthz`、`GET /readyz`：服务与数据库健康检查
 - `GET /`：服务说明页（noindex）
 - `GET /robots.txt`：`Disallow: /`
-- `GET /p/<token>/...`：分享页面（HTML 会注入「AI 辅助创建 · 举报」标识；支持 `/about` → `about.html` / `about/index.html`；站点含 `404.html` 时作为自定义 404）
+- `GET /metrics`：公开只读 Prometheus 文本指标（不暴露 token 或站点内容）
+- `GET /p/<token>/...`：分享页面（HTML 会注入「AI 辅助创建 · 举报」标识；支持 `/about` → `about.html` / `about/index.html`；站点含 `404.html` 时作为自定义 404；受口令保护时未解锁返回 401 解锁页）
+- `POST /p/<token>/unlock`：提交 `application/x-www-form-urlencoded` 的 `code` 解锁受保护分享
 
 ## 本地开发
 
 ```bash
 npm ci
-npm test                      # 20 pass + 1 skip（MemoryStore + HTTP 全链路；PG 集成测试需 TEST_DATABASE_URL）
+npm test                      # 25 pass + 1 skip（MemoryStore + HTTP 全链路；PG 集成测试需 TEST_DATABASE_URL）
 # 可选：真实 PG 的 PgStore 集成测试（会 DROP 目标库里的 pages_* 表）
 TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node --test test/pg-store.test.js
 ```
