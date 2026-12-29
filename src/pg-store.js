@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS pages_sites (
   project_id TEXT NOT NULL DEFAULT '',
   task_id TEXT NOT NULL DEFAULT '',
   source TEXT NOT NULL DEFAULT '',
+  expires_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
@@ -23,10 +24,12 @@ ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAUL
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS task_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS current_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS pages_sites_created_idx ON pages_sites (created_at DESC);
 CREATE INDEX IF NOT EXISTS pages_sites_owner_idx ON pages_sites (owner);
 CREATE INDEX IF NOT EXISTS pages_sites_project_idx ON pages_sites (project_id);
 CREATE INDEX IF NOT EXISTS pages_sites_task_idx ON pages_sites (task_id);
+CREATE INDEX IF NOT EXISTS pages_sites_expires_idx ON pages_sites (expires_at) WHERE expires_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS pages_site_versions (
   id TEXT PRIMARY KEY,
@@ -47,6 +50,8 @@ CREATE TABLE IF NOT EXISTS pages_shares (
   token TEXT NOT NULL UNIQUE,
   slug TEXT,
   label TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
   access_code_hash TEXT NOT NULL DEFAULT '',
   max_views INTEGER,
   expires_at TIMESTAMPTZ,
@@ -58,10 +63,25 @@ CREATE TABLE IF NOT EXISTS pages_shares (
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS access_code_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS max_views INTEGER;
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS slug TEXT;
+ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT '';
+ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS pages_shares_slug_key ON pages_shares (slug) WHERE slug IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pages_shares_site_idx ON pages_shares (site_id);
 CREATE INDEX IF NOT EXISTS pages_shares_expires_idx ON pages_shares (expires_at);
 CREATE INDEX IF NOT EXISTS pages_shares_revoked_idx ON pages_shares (revoked_at);
+
+CREATE TABLE IF NOT EXISTS pages_deploy_tokens (
+  id TEXT PRIMARY KEY,
+  site_id TEXT NOT NULL REFERENCES pages_sites(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_hint TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  revoked_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS pages_deploy_tokens_site_idx ON pages_deploy_tokens (site_id);
 
 CREATE TABLE IF NOT EXISTS pages_share_daily_views (
   share_id TEXT NOT NULL REFERENCES pages_shares(id) ON DELETE CASCADE,
@@ -97,10 +117,11 @@ CREATE INDEX IF NOT EXISTS pages_audit_log_action_idx ON pages_audit_log (action
 
 const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa,
   current_version AS "currentVersion", owner, project_id AS "projectId", task_id AS "taskId", source,
-  created_at AS "createdAt"`;
+  expires_at AS "expiresAt", created_at AS "createdAt"`;
 const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, created_at AS "createdAt"`;
-const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
+const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, title, description, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
+const DEPLOY_TOKEN_COLS = `id, site_id AS "siteId", token_hint AS "tokenHint", label, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
 const AUDIT_COLS = `id, at, action, subject_type AS "subjectType", subject_id AS "subjectId", detail`;
 
 const USAGE_BYTES_SQL = `(
@@ -152,8 +173,8 @@ export class PgStore {
   // --- sites -------------------------------------------------------------
   async createSite(site) {
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, current_version, owner, project_id, task_id, source)
-       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11) RETURNING ${SITE_COLS}`,
+      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, current_version, owner, project_id, task_id, source, expires_at)
+       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11, $12) RETURNING ${SITE_COLS}`,
       [
         site.id,
         site.name,
@@ -166,6 +187,7 @@ export class PgStore {
         site.projectId || '',
         site.taskId || '',
         site.source || '',
+        site.expiresAt || null,
       ],
     );
     return rows[0];
@@ -217,6 +239,7 @@ export class PgStore {
       projectId: 'project_id',
       taskId: 'task_id',
       source: 'source',
+      expiresAt: 'expires_at',
     };
     const sets = [];
     const params = [];
@@ -289,6 +312,16 @@ export class PgStore {
     return rows[0] || null;
   }
 
+  async listExpiredSites(expiredBefore) {
+    const { rows } = await this.pool.query(
+      `SELECT ${SITE_COLS} FROM pages_sites
+       WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < $1
+       ORDER BY expires_at ASC LIMIT 200`,
+      [expiredBefore],
+    );
+    return rows;
+  }
+
   async listOrphanSites(createdBefore) {
     const { rows } = await this.pool.query(
       `SELECT ${SITE_COLS} FROM pages_sites s
@@ -338,14 +371,16 @@ export class PgStore {
   async createShare(share) {
     try {
       const { rows } = await this.pool.query(
-        `INSERT INTO pages_shares (id, site_id, token, slug, label, access_code_hash, max_views, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ${SHARE_COLS}`,
+        `INSERT INTO pages_shares (id, site_id, token, slug, label, title, description, access_code_hash, max_views, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ${SHARE_COLS}`,
         [
           share.id,
           share.siteId,
           share.token,
           share.slug || null,
           share.label || '',
+          share.title || '',
+          share.description || '',
           share.accessCodeHash || '',
           share.maxViews === undefined || share.maxViews === null ? null : Number(share.maxViews),
           share.expiresAt || null,
@@ -400,6 +435,8 @@ export class PgStore {
   async updateShare(siteId, shareId, patch = {}) {
     const cols = {
       label: 'label',
+      title: 'title',
+      description: 'description',
       slug: 'slug',
       token: 'token',
       expiresAt: 'expires_at',
@@ -555,7 +592,7 @@ export class PgStore {
     const limitPos = params.length + 1;
     const offsetPos = params.length + 2;
     const { rows } = await this.pool.query(
-      `SELECT sh.id, sh.site_id AS "siteId", sh.token, sh.slug, sh.label,
+      `SELECT sh.id, sh.site_id AS "siteId", sh.token, sh.slug, sh.label, sh.title, sh.description,
               sh.access_code_hash AS "accessCodeHash", sh.max_views AS "maxViews",
               sh.expires_at AS "expiresAt", sh.revoked_at AS "revokedAt",
               sh.created_at AS "createdAt", sh.view_count AS "viewCount",
@@ -569,6 +606,66 @@ export class PgStore {
       [...params, limit, offset],
     );
     return { rows, total: Number(countQ.rows[0].total || 0) };
+  }
+
+  // --- deploy tokens -----------------------------------------------------
+  async createDeployToken(token) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO pages_deploy_tokens (id, site_id, token_hash, token_hint, label, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${DEPLOY_TOKEN_COLS}`,
+        [token.id, token.siteId, token.tokenHash, token.tokenHint || '', token.label || '', token.expiresAt || null],
+      );
+      return rows[0];
+    } catch (err) {
+      if (err && err.code === '23505') {
+        const out = new Error('deploy token hash already exists');
+        out.code = 'token_taken';
+        throw out;
+      }
+      throw err;
+    }
+  }
+
+  async listDeployTokens(siteId) {
+    const { rows } = await this.pool.query(
+      `SELECT ${DEPLOY_TOKEN_COLS} FROM pages_deploy_tokens WHERE site_id = $1 ORDER BY created_at DESC, id DESC`,
+      [siteId],
+    );
+    return rows;
+  }
+
+  async getDeployTokenByHash(tokenHash) {
+    const { rows } = await this.pool.query(
+      `SELECT ${DEPLOY_TOKEN_COLS}, token_hash AS "tokenHash" FROM pages_deploy_tokens WHERE token_hash = $1`,
+      [tokenHash],
+    );
+    return rows[0] || null;
+  }
+
+  async getDeployToken(siteId, tokenId) {
+    const { rows } = await this.pool.query(
+      `SELECT ${DEPLOY_TOKEN_COLS} FROM pages_deploy_tokens WHERE site_id = $1 AND id = $2`,
+      [siteId, tokenId],
+    );
+    return rows[0] || null;
+  }
+
+  async revokeDeployToken(siteId, tokenId) {
+    const { rows } = await this.pool.query(
+      `UPDATE pages_deploy_tokens SET revoked_at = now()
+       WHERE site_id = $1 AND id = $2 AND revoked_at IS NULL RETURNING ${DEPLOY_TOKEN_COLS}`,
+      [siteId, tokenId],
+    );
+    return rows[0] || null;
+  }
+
+  async touchDeployToken(tokenId) {
+    const { rows } = await this.pool.query(
+      `UPDATE pages_deploy_tokens SET last_used_at = now() WHERE id = $1 RETURNING ${DEPLOY_TOKEN_COLS}`,
+      [tokenId],
+    );
+    return rows[0] || null;
   }
 
   // --- reports -----------------------------------------------------------

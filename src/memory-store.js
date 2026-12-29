@@ -9,6 +9,8 @@ export class MemoryStore {
     this.shares = new Map();
     this.sharesByToken = new Map();
     this.sharesBySlug = new Map();
+    this.deployTokens = new Map();
+    this.deployTokensByHash = new Map();
     this.dailyViews = new Map(); // shareId -> Map(day -> count)
     this.reports = new Map();
     this.auditLog = [];
@@ -33,6 +35,7 @@ export class MemoryStore {
       projectId: site.projectId || '',
       taskId: site.taskId || '',
       source: site.source || '',
+      expiresAt: site.expiresAt ? new Date(site.expiresAt) : null,
       createdAt: new Date(),
     };
     this.sites.set(row.id, row);
@@ -69,6 +72,9 @@ export class MemoryStore {
     if (!row || row.status !== 'active') return null;
     for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = patch[key];
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'expiresAt')) {
+      row.expiresAt = patch.expiresAt ? new Date(patch.expiresAt) : null;
     }
     return { ...row };
   }
@@ -146,7 +152,21 @@ export class MemoryStore {
     for (const [shareId, share] of [...this.shares.entries()]) {
       if (share.siteId === id) this._dropShare(shareId);
     }
+    for (const [tokenId, token] of [...this.deployTokens.entries()]) {
+      if (token.siteId === id) {
+        this.deployTokens.delete(tokenId);
+        this.deployTokensByHash.delete(token.tokenHash);
+      }
+    }
     return { id };
+  }
+
+  async listExpiredSites(expiredBefore) {
+    const cutoff = new Date(expiredBefore).getTime();
+    return [...this.sites.values()]
+      .filter((s) => s.status === 'active' && s.expiresAt && new Date(s.expiresAt).getTime() < cutoff)
+      .sort((a, b) => new Date(a.expiresAt) - new Date(b.expiresAt))
+      .map((s) => ({ ...s }));
   }
 
   async listOrphanSites(createdBefore) {
@@ -210,6 +230,8 @@ export class MemoryStore {
       token: share.token,
       slug,
       label: share.label || '',
+      title: share.title || '',
+      description: share.description || '',
       accessCodeHash: share.accessCodeHash || '',
       maxViews: share.maxViews === undefined || share.maxViews === null ? null : Number(share.maxViews),
       expiresAt: share.expiresAt || null,
@@ -276,7 +298,7 @@ export class MemoryStore {
       row.token = nextToken;
       if (nextToken) this.sharesByToken.set(nextToken, row.id);
     }
-    for (const key of ['label', 'expiresAt', 'accessCodeHash', 'maxViews']) {
+    for (const key of ['label', 'title', 'description', 'expiresAt', 'accessCodeHash', 'maxViews']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = patch[key];
     }
     return { ...row };
@@ -441,6 +463,60 @@ export class MemoryStore {
     return rows
       .sort((a, b) => (b.views - a.views) || a.shareId.localeCompare(b.shareId))
       .slice(0, limit);
+  }
+
+  // --- deploy tokens -----------------------------------------------------
+  async createDeployToken(token) {
+    if (this.deployTokensByHash.has(token.tokenHash)) {
+      const err = new Error('deploy token hash already exists');
+      err.code = 'token_taken';
+      throw err;
+    }
+    const row = {
+      id: token.id,
+      siteId: token.siteId,
+      tokenHash: token.tokenHash,
+      tokenHint: token.tokenHint || '',
+      label: token.label || '',
+      createdAt: new Date(),
+      expiresAt: token.expiresAt ? new Date(token.expiresAt) : null,
+      lastUsedAt: null,
+      revokedAt: null,
+    };
+    this.deployTokens.set(row.id, row);
+    this.deployTokensByHash.set(row.tokenHash, row.id);
+    return { ...row };
+  }
+
+  async listDeployTokens(siteId) {
+    return [...this.deployTokens.values()]
+      .filter((t) => t.siteId === siteId)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((t) => ({ ...t }));
+  }
+
+  async getDeployTokenByHash(tokenHash) {
+    const id = this.deployTokensByHash.get(tokenHash);
+    return id ? { ...this.deployTokens.get(id) } : null;
+  }
+
+  async getDeployToken(siteId, tokenId) {
+    const row = this.deployTokens.get(tokenId);
+    return row && row.siteId === siteId ? { ...row } : null;
+  }
+
+  async revokeDeployToken(siteId, tokenId) {
+    const row = this.deployTokens.get(tokenId);
+    if (!row || row.siteId !== siteId || row.revokedAt) return null;
+    row.revokedAt = new Date();
+    return { ...row };
+  }
+
+  async touchDeployToken(tokenId) {
+    const row = this.deployTokens.get(tokenId);
+    if (!row) return null;
+    row.lastUsedAt = new Date();
+    return { ...row };
   }
 
   async createReport(report) {

@@ -5,11 +5,14 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 import {
+  newDeployToken,
+  newDeployTokenId,
   newReportId,
   newShareId,
   newShareToken,
   newSiteId,
   newVersionId,
+  serializeDeployToken,
   serializeReport,
   serializeShare,
   serializeSite,
@@ -23,6 +26,7 @@ import QRCode from 'qrcode';
 import {
   contentTypeFor,
   injectBadge,
+  injectPreviewMeta,
   isHtmlType,
   parseSiteSegments,
   resolveSiteFile,
@@ -250,6 +254,46 @@ function shareView(config, row) {
   const active = !row.revokedAt && (!row.expiresAt || new Date(row.expiresAt) > new Date());
   if (active) out.url = shareUrl(config, row.token, row.slug);
   return out;
+}
+
+function deployTokenView(config, row, { token = null } = {}) {
+  const out = serializeDeployToken(row, { includeToken: Boolean(token), token });
+  if (token) out.deployUrl = `${config.publicBaseUrl}/deploy/${token}`;
+  return out;
+}
+
+function isSiteExpired(site, nowMs = Date.now()) {
+  return Boolean(site && site.expiresAt && new Date(site.expiresAt).getTime() <= nowMs);
+}
+
+function parseSiteExpiresAt(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string') {
+    throw new HttpError(400, 'invalid_expires_at', 'expires_at must be an ISO date string or null');
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const date = new Date(trimmed);
+  if (Number.isNaN(date.getTime())) {
+    throw new HttpError(400, 'invalid_expires_at', 'expires_at must be a valid ISO date string or null');
+  }
+  return date;
+}
+
+function parsePreviewText(value, field, maxLen) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') {
+    throw new HttpError(400, `invalid_${field}`, `${field} must be a string`);
+  }
+  const text = value.trim();
+  if (text.length > maxLen) {
+    throw new HttpError(400, `invalid_${field}`, `${field} must be at most ${maxLen} characters`);
+  }
+  return text;
+}
+
+function hashDeployToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
 }
 
 function parseSlug(value) {
@@ -650,6 +694,7 @@ export function createApp({ store, config, logger = console }) {
     if (!name) name = 'untitled';
     const spa = ['1', 'true'].includes(String(url.searchParams.get('spa') || '').toLowerCase());
     const meta = parseSiteMeta(url.searchParams);
+    const expiresAt = parseSiteExpiresAt(url.searchParams.get('expires_at'));
     const upload = await receiveUpload(req);
     const siteId = newSiteId();
     try {
@@ -670,6 +715,7 @@ export function createApp({ store, config, logger = console }) {
           totalBytes: upload.totalBytes,
           spa,
           currentVersion: 1,
+          expiresAt,
           ...meta,
         });
         await store.createSiteVersion({
@@ -692,6 +738,7 @@ export function createApp({ store, config, logger = console }) {
         totalBytes: upload.totalBytes,
         spa,
         currentVersion: 1,
+        ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}),
         ...meta,
       });
       return row;
@@ -714,9 +761,7 @@ export function createApp({ store, config, logger = console }) {
     }
   }
 
-  async function handleCreateVersion(req, res, siteId, url) {
-    let site = await store.getSite(siteId);
-    if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+  async function createVersionFromUpload(req, site, url, { auditExtra = {} } = {}) {
     const note = String(url.searchParams.get('note') || '').trim().slice(0, 200);
     const rawSpa = url.searchParams.get('spa');
     const spaProvided = rawSpa !== null && rawSpa !== '';
@@ -834,14 +879,53 @@ export function createApp({ store, config, logger = console }) {
         fileCount: upload.fileCount,
         totalBytes: upload.totalBytes,
         note,
+        ...auditExtra,
       });
-      return sendJson(res, 201, {
-        site: serializeSite(site),
-        version: serializeSiteVersion(versionRow, site.currentVersion),
-      });
+      return { site, versionRow, versionNumber };
     } finally {
       await upload.cleanup();
     }
+  }
+
+  async function handleCreateVersion(req, res, siteId, url) {
+    const site = await store.getSite(siteId);
+    if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+    const result = await createVersionFromUpload(req, site, url);
+    return sendJson(res, 201, {
+      site: serializeSite(result.site),
+      version: serializeSiteVersion(result.versionRow, result.site.currentVersion),
+    });
+  }
+
+  async function handleDeploy(req, res, token, url) {
+    const tokenHash = hashDeployToken(token);
+    const tokenRow = await store.getDeployTokenByHash(tokenHash);
+    const nowMs = Date.now();
+    if (!tokenRow || tokenRow.revokedAt || (tokenRow.expiresAt && new Date(tokenRow.expiresAt).getTime() <= nowMs)) {
+      return sendError(res, 401, 'invalid_deploy_token', 'invalid or expired deploy token');
+    }
+    const site = await store.getSite(tokenRow.siteId);
+    if (!site) return sendError(res, 401, 'invalid_deploy_token', 'invalid or expired deploy token');
+    if (isSiteExpired(site, nowMs)) {
+      return sendError(res, 410, 'site_expired', 'site has expired');
+    }
+    const result = await createVersionFromUpload(req, site, url, {
+      auditExtra: { via: 'deploy_token', deployTokenId: tokenRow.id },
+    });
+    await store.touchDeployToken(tokenRow.id).catch(() => {});
+    await audit('deploy_token.use', 'deploy_token', tokenRow.id, {
+      siteId: site.id,
+      version: result.versionNumber,
+      sha256: result.versionRow.sha256,
+      fileCount: result.versionRow.fileCount,
+      totalBytes: result.versionRow.totalBytes,
+      note: result.versionRow.note || '',
+    });
+    return sendJson(res, 201, {
+      ok: true,
+      site: serializeSite(result.site),
+      version: serializeSiteVersion(result.versionRow, result.site.currentVersion),
+    });
   }
 
   async function handleActivateVersion(req, res, siteId, version) {
@@ -877,6 +961,8 @@ export function createApp({ store, config, logger = console }) {
     const accessCode = parseAccessCode(url.searchParams.get('access_code'));
     const accessCodeHash = accessCode ? hashAccessCode(accessCode) : '';
     const maxViews = parseMaxViews(url.searchParams.get('max_views'));
+    const title = parsePreviewText(url.searchParams.get('title'), 'title', 120);
+    const description = parsePreviewText(url.searchParams.get('description'), 'description', 300);
     const slug = parseSlug(url.searchParams.get('slug'));
     await assertSlugAvailable(store, slug);
     const row = await ingestSite(req, url);
@@ -888,6 +974,8 @@ export function createApp({ store, config, logger = console }) {
         token: newShareToken(),
         slug,
         label,
+        title,
+        description,
         accessCodeHash,
         maxViews,
         expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000),
@@ -905,6 +993,8 @@ export function createApp({ store, config, logger = console }) {
       ttlHours,
       label,
       slug,
+      title,
+      description,
       hasAccessCode: Boolean(accessCodeHash),
       maxViews,
     });
@@ -919,6 +1009,11 @@ export function createApp({ store, config, logger = console }) {
     const share = await findShareByIdentifier(store, ident);
     const now = Date.now();
     if (!share || share.revokedAt || (share.expiresAt && new Date(share.expiresAt).getTime() <= now)) {
+      if (wantsJson) return sendError(res, 404, 'share_not_found', 'share not found');
+      return sendHtml(res, 404, notFoundHtml());
+    }
+    const unlockSite = await store.getSite(share.siteId);
+    if (!unlockSite || isSiteExpired(unlockSite, now)) {
       if (wantsJson) return sendError(res, 404, 'share_not_found', 'share not found');
       return sendHtml(res, 404, notFoundHtml());
     }
@@ -1017,7 +1112,11 @@ export function createApp({ store, config, logger = console }) {
     if (!share || share.revokedAt || (share.expiresAt && new Date(share.expiresAt).getTime() <= now)) {
       return sendHtml(res, 404, notFoundHtml());
     }
-    if (tail === 'qr.svg') {
+    const site = await store.getSite(share.siteId);
+    if (!site || isSiteExpired(site, now)) {
+      return sendHtml(res, 404, notFoundHtml());
+    }
+    if (tail === 'qr.svg' || tail === 'qr.png') {
       const qrUrl = new URL(req.url || pathname, 'http://localhost');
       const rawSize = qrUrl.searchParams.get('size');
       let size = 240;
@@ -1028,17 +1127,24 @@ export function createApp({ store, config, logger = console }) {
         size = Number(rawSize);
       }
       const canonical = shareUrl(config, share.token, share.slug);
-      const svg = await QRCode.toString(canonical, {
-        type: 'svg',
-        width: size,
-        margin: 2,
-        errorCorrectionLevel: 'M',
-      });
-      const body = Buffer.from(svg);
+      const isPng = tail === 'qr.png';
+      const body = isPng
+        ? await QRCode.toBuffer(canonical, {
+            type: 'png',
+            width: size,
+            margin: 2,
+            errorCorrectionLevel: 'M',
+          })
+        : Buffer.from(await QRCode.toString(canonical, {
+            type: 'svg',
+            width: size,
+            margin: 2,
+            errorCorrectionLevel: 'M',
+          }));
       res.writeHead(200, {
         ...SECURITY_HEADERS,
-        'Content-Type': 'image/svg+xml; charset=utf-8',
-        'Content-Disposition': `inline; filename="${share.slug || share.id}-qr.svg"`,
+        'Content-Type': isPng ? 'image/png' : 'image/svg+xml; charset=utf-8',
+        'Content-Disposition': `inline; filename="${share.slug || share.id}-qr.${isPng ? 'png' : 'svg'}"`,
         'Content-Length': body.length,
         'Cache-Control': 'no-store',
       });
@@ -1055,8 +1161,11 @@ export function createApp({ store, config, logger = console }) {
         });
       }
     }
-    const site = await store.getSite(share.siteId);
-    if (!site) return sendHtml(res, 404, notFoundHtml());
+    const preview = {
+      title: share.title || '',
+      description: share.description || '',
+      url: shareUrl(config, share.token, share.slug),
+    };
 
     const segments = parseSiteSegments(tail);
     if (!segments) return sendHtml(res, 404, notFoundHtml());
@@ -1072,7 +1181,7 @@ export function createApp({ store, config, logger = console }) {
       let custom404 = null;
       try {
         const buf = await fsp.readFile(path.join(siteDir, '404.html'));
-        custom404 = injectBadge(rewriteHtmlUrls(buf.toString('utf8'), ident), share.token);
+        custom404 = injectBadge(injectPreviewMeta(rewriteHtmlUrls(buf.toString('utf8'), ident), preview), share.token);
       } catch { /* no custom 404 page */ }
       return sendHtml(res, 404, custom404 || notFoundHtml(), gateHeaders);
     }
@@ -1098,7 +1207,7 @@ export function createApp({ store, config, logger = console }) {
         return sendHtml(res, 410, limitReachedHtml(), gateHeaders);
       }
       const raw = await fsp.readFile(resolved.filePath);
-      const html = injectBadge(rewriteHtmlUrls(raw.toString('utf8'), ident), share.token);
+      const html = injectBadge(injectPreviewMeta(rewriteHtmlUrls(raw.toString('utf8'), ident), preview), share.token);
       const body = Buffer.from(html);
       if (method !== 'HEAD') {
         const recorded = await store.recordView(share.id).catch(() => false);
@@ -1225,6 +1334,11 @@ export function createApp({ store, config, logger = console }) {
           'shares.search',
           'sites.clone',
           'sites.search',
+          'sites.expire',
+          'sites.batch',
+          'sites.deploy_tokens',
+          'shares.preview',
+          'shares.qr_png',
           'upload.html',
           'unlock.json',
           'range',
@@ -1275,6 +1389,70 @@ export function createApp({ store, config, logger = console }) {
         });
       }
       return sendJson(res, 200, { sites: out, total, limit, offset, sort: rawSort, q });
+    }
+    if (pathname === '/v1/sites/batch' && method === 'POST') {
+      const body = await readJsonBody(req, 16 * 1024);
+      const action = body.action;
+      if (!['delete', 'set_expires', 'clear_expires'].includes(action)) {
+        throw new HttpError(400, 'invalid_action', 'action must be one of delete, set_expires, clear_expires');
+      }
+      const rawIds = body.site_ids;
+      if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 100) {
+        throw new HttpError(400, 'invalid_site_ids', 'site_ids must be an array of 1-100 site ids');
+      }
+      const ids = [];
+      for (const raw of rawIds) {
+        if (typeof raw !== 'string' || !/^[A-Za-z0-9_]{3,64}$/.test(raw.trim())) {
+          throw new HttpError(400, 'invalid_site_ids', 'site_ids must contain valid site ids');
+        }
+        const id = raw.trim();
+        if (!ids.includes(id)) ids.push(id);
+      }
+      let expiresAt = null;
+      if (action === 'set_expires') {
+        if (!Object.prototype.hasOwnProperty.call(body, 'expires_at')) {
+          throw new HttpError(400, 'invalid_expires_at', 'expires_at is required for set_expires');
+        }
+        expiresAt = parseSiteExpiresAt(body.expires_at);
+        if (!expiresAt) {
+          throw new HttpError(400, 'invalid_expires_at', 'expires_at is required for set_expires');
+        }
+      }
+      const results = [];
+      let succeeded = 0;
+      let failed = 0;
+      for (const siteId of ids) {
+        const site = await store.getSite(siteId);
+        if (!site) {
+          results.push({ siteId, ok: false, code: 'site_not_found' });
+          failed += 1;
+          continue;
+        }
+        if (action === 'delete') {
+          await store.deleteSite(site.id);
+          await fsp.rm(path.join(sitesDir, site.id), { recursive: true, force: true }).catch(() => {});
+          await audit('site.delete', 'site', site.id, { name: site.name, batch: true });
+          results.push({ siteId, ok: true });
+          succeeded += 1;
+          continue;
+        }
+        const nextExpiresAt = action === 'set_expires' ? expiresAt : null;
+        const row = await store.updateSite(site.id, { expiresAt: nextExpiresAt });
+        if (!row) {
+          results.push({ siteId, ok: false, code: 'site_not_found' });
+          failed += 1;
+          continue;
+        }
+        await audit('site.update', 'site', row.id, {
+          fields: ['expiresAt'],
+          expiresAt: nextExpiresAt ? nextExpiresAt.toISOString() : null,
+          batch: true,
+        });
+        results.push({ siteId, ok: true, site: serializeSite(row) });
+        succeeded += 1;
+      }
+      await audit('sites.batch', 'system', action, { action, total: ids.length, succeeded, failed });
+      return sendJson(res, 200, { action, total: ids.length, succeeded, failed, results });
     }
     if (pathname === '/v1/shares' && method === 'GET') {
       const rawStatus = url.searchParams.get('status');
@@ -1404,6 +1582,7 @@ export function createApp({ store, config, logger = console }) {
           intervalMs: config.gcIntervalMs,
           shareRetentionHours: config.gcShareRetentionHours,
           orphanSiteRetentionHours: config.gcOrphanSiteRetentionHours,
+          expiredSiteRetentionHours: config.gcExpiredSiteRetentionHours,
           tmpRetentionHours: config.gcTmpRetentionHours,
         },
       });
@@ -1461,6 +1640,57 @@ export function createApp({ store, config, logger = console }) {
       return sendJson(res, 200, { ok: true, result });
     }
 
+    const deployTokensMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/deploy-tokens$/.exec(pathname);
+    if (deployTokensMatch && method === 'POST') {
+      const site = await store.getSite(deployTokensMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const body = await readJsonBody(req, 4096);
+      let label = '';
+      if (body.label !== undefined && body.label !== null) {
+        if (typeof body.label !== 'string') throw new HttpError(400, 'invalid_label', 'label must be a string');
+        label = body.label.trim().slice(0, 120);
+      }
+      let expiresAt = null;
+      if (body.ttl_hours !== undefined && body.ttl_hours !== null && body.ttl_hours !== '') {
+        const ttlHours = validateTtl(body.ttl_hours, config);
+        expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000);
+      }
+      const plain = newDeployToken();
+      const row = await store.createDeployToken({
+        id: newDeployTokenId(),
+        siteId: site.id,
+        tokenHash: hashDeployToken(plain),
+        tokenHint: plain.slice(-6),
+        label,
+        expiresAt,
+      });
+      await audit('deploy_token.create', 'deploy_token', row.id, {
+        siteId: site.id,
+        label,
+        expiresAt: expiresAt ? expiresAt.toISOString() : null,
+        hint: row.tokenHint,
+      });
+      return sendJson(res, 201, { deployToken: deployTokenView(config, row, { token: plain }) });
+    }
+    if (deployTokensMatch && method === 'GET') {
+      const site = await store.getSite(deployTokensMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const rows = await store.listDeployTokens(site.id);
+      return sendJson(res, 200, { deployTokens: rows.map((row) => deployTokenView(config, row)) });
+    }
+    const deployTokenMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/deploy-tokens\/([A-Za-z0-9_]+)$/.exec(pathname);
+    if (deployTokenMatch && method === 'DELETE') {
+      const existing = await store.getDeployToken(deployTokenMatch[1], deployTokenMatch[2]);
+      if (!existing) return sendError(res, 404, 'deploy_token_not_found', 'deploy token not found');
+      if (existing.revokedAt) {
+        return sendJson(res, 200, { ok: true, deployToken: deployTokenView(config, existing), alreadyRevoked: true });
+      }
+      const row = await store.revokeDeployToken(deployTokenMatch[1], deployTokenMatch[2]);
+      if (!row) return sendError(res, 404, 'deploy_token_not_found', 'deploy token not found');
+      await audit('deploy_token.revoke', 'deploy_token', row.id, { siteId: row.siteId, hint: row.tokenHint });
+      return sendJson(res, 200, { ok: true, deployToken: deployTokenView(config, row) });
+    }
+
     const cloneMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/clone$/.exec(pathname);
     if (cloneMatch && method === 'POST') {
       const source = await store.getSite(cloneMatch[1]);
@@ -1501,6 +1731,7 @@ export function createApp({ store, config, logger = console }) {
           projectId: source.projectId || '',
           taskId: source.taskId || '',
           source: source.source || '',
+          expiresAt: source.expiresAt || null,
         });
         await store.createSiteVersion({
           id: newVersionId(),
@@ -1624,12 +1855,21 @@ export function createApp({ store, config, logger = console }) {
           break;
         }
       }
+      for (const key of ['expires_at', 'expiresAt']) {
+        if (!Object.prototype.hasOwnProperty.call(body, key)) continue;
+        patch.expiresAt = parseSiteExpiresAt(body[key]);
+        break;
+      }
       if (Object.keys(patch).length === 0) {
-        throw new HttpError(400, 'empty_update', 'provide at least one of name, spa, owner, projectId, taskId, source');
+        throw new HttpError(400, 'empty_update', 'provide at least one of name, spa, owner, projectId, taskId, source, expires_at');
       }
       const row = await store.updateSite(siteMatch[1], patch);
       if (!row) return sendError(res, 404, 'site_not_found', 'site not found');
-      await audit('site.update', 'site', row.id, patch);
+      const auditDetail = { ...patch };
+      if (patch.expiresAt !== undefined) {
+        auditDetail.expiresAt = patch.expiresAt ? new Date(patch.expiresAt).toISOString() : null;
+      }
+      await audit('site.update', 'site', row.id, auditDetail);
       return sendJson(res, 200, { site: serializeSite(row) });
     }
     if (siteMatch && method === 'DELETE') {
@@ -1683,6 +1923,8 @@ export function createApp({ store, config, logger = console }) {
       const body = await readJsonBody(req, 8 * 1024);
       const ttlHours = validateTtl(body.ttl_hours, config);
       const label = typeof body.label === 'string' ? body.label.trim().slice(0, 120) : '';
+      const title = parsePreviewText(body.title, 'title', 120);
+      const description = parsePreviewText(body.description, 'description', 300);
       const accessCode = body.access_code === undefined ? '' : parseAccessCode(body.access_code);
       const accessCodeHash = accessCode ? hashAccessCode(accessCode) : '';
       const maxViews = parseMaxViews(body.max_views);
@@ -1697,6 +1939,8 @@ export function createApp({ store, config, logger = console }) {
           token: newShareToken(),
           slug,
           label,
+          title,
+          description,
           accessCodeHash,
           maxViews,
           expiresAt,
@@ -1708,6 +1952,8 @@ export function createApp({ store, config, logger = console }) {
         siteId: site.id,
         ttlHours,
         label,
+        title,
+        description,
         slug,
         hasAccessCode: Boolean(accessCodeHash),
         maxViews,
@@ -1755,6 +2001,12 @@ export function createApp({ store, config, logger = console }) {
         if (typeof body.label !== 'string') throw new HttpError(400, 'invalid_label', 'label must be a string');
         patch.label = body.label.trim().slice(0, 120);
       }
+      if (Object.prototype.hasOwnProperty.call(body, 'title')) {
+        patch.title = parsePreviewText(body.title, 'title', 120);
+      }
+      if (Object.prototype.hasOwnProperty.call(body, 'description')) {
+        patch.description = parsePreviewText(body.description, 'description', 300);
+      }
       if (Object.prototype.hasOwnProperty.call(body, 'access_code')) {
         const accessCode = parseAccessCode(body.access_code);
         patch.accessCodeHash = accessCode ? hashAccessCode(accessCode) : '';
@@ -1769,7 +2021,7 @@ export function createApp({ store, config, logger = console }) {
         }
       }
       if (Object.keys(patch).length === 0) {
-        throw new HttpError(400, 'empty_update', 'provide at least one of ttl_hours, label, access_code, max_views, slug');
+        throw new HttpError(400, 'empty_update', 'provide at least one of ttl_hours, label, title, description, access_code, max_views, slug');
       }
       let row;
       try {
@@ -1923,6 +2175,14 @@ export function createApp({ store, config, logger = console }) {
         );
       }
       if (pathname.startsWith('/p/')) return await handlePublic(req, res, method, pathname);
+
+      const deployMatch = /^\/deploy\/([A-Za-z0-9_-]{8,128})$/.exec(pathname);
+      if (deployMatch) {
+        if (method !== 'POST') {
+          return sendError(res, 405, 'method_not_allowed', 'only POST is supported', { Allow: 'POST' });
+        }
+        return await handleDeploy(req, res, deployMatch[1], url);
+      }
 
       if (pathname === '/v1/reports' && method === 'POST') return await handleReportCreate(req, res);
       if (pathname.startsWith('/v1/')) return await handleAdmin(req, res, method, pathname, url);

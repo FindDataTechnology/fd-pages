@@ -8,7 +8,7 @@ const url = process.env.TEST_DATABASE_URL;
 test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async () => {
   const store = new PgStore(url);
   await store.init();
-  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
+  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
   await store.init();
   try {
     assert.equal(await store.health(), true);
@@ -522,7 +522,7 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     // v0.2 -> v0.5 schema migration: an existing v0.2 database (no
     // current_version / access_code_hash / max_views / slug / versions / daily
     // views) migrates in place and keeps legacy rows readable with currentVersion=0.
-    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
+    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
     await store.pool.query(`
       CREATE TABLE pages_sites (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -598,6 +598,38 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       assert.equal(await migrated.recordView('sh_legacy_v2'), true);
       assert.equal(await migrated.recordView('sh_legacy_v2'), false);
       assert.equal((await migrated.getDailyViews(new Date().toISOString().slice(0, 10)))[0].views, 1);
+      assert.equal(legacySite.expiresAt, null);
+      const past = new Date(Date.now() - 3600 * 1000);
+      const expiredSite = await migrated.updateSite('sit_legacy_v2', { expiresAt: past });
+      assert.equal(new Date(expiredSite.expiresAt).getTime(), past.getTime());
+      assert.ok((await migrated.listExpiredSites(new Date())).some((s) => s.id === 'sit_legacy_v2'));
+      const clearedSite = await migrated.updateSite('sit_legacy_v2', { expiresAt: null });
+      assert.equal(clearedSite.expiresAt, null);
+      const previewShare = await migrated.updateShare('sit_legacy_v2', 'sh_legacy_v2', {
+        title: '预览标题',
+        description: '预览描述',
+      });
+      assert.equal(previewShare.title, '预览标题');
+      assert.equal(previewShare.description, '预览描述');
+      assert.equal(legacyShare.title || '', '');
+      const deployTok = await migrated.createDeployToken({
+        id: 'dpt_test_v7',
+        siteId: 'sit_legacy_v2',
+        tokenHash: 'h'.repeat(64),
+        tokenHint: 'abc123',
+        label: 'ci',
+        expiresAt: null,
+      });
+      assert.equal(deployTok.label, 'ci');
+      assert.equal((await migrated.listDeployTokens('sit_legacy_v2'))[0].tokenHint, 'abc123');
+      assert.equal((await migrated.getDeployTokenByHash('h'.repeat(64))).id, 'dpt_test_v7');
+      assert.equal((await migrated.getDeployToken('sit_legacy_v2', 'dpt_test_v7')).tokenHint, 'abc123');
+      await migrated.touchDeployToken('dpt_test_v7');
+      assert.ok((await migrated.getDeployToken('sit_legacy_v2', 'dpt_test_v7')).lastUsedAt);
+      const revoked = await migrated.revokeDeployToken('sit_legacy_v2', 'dpt_test_v7');
+      assert.ok(revoked.revokedAt);
+      await migrated.deleteSite('sit_legacy_v2');
+      assert.equal(await migrated.getDeployToken('sit_legacy_v2', 'dpt_test_v7'), null);
     } finally {
       await migrated.close();
     }

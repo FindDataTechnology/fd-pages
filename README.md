@@ -6,7 +6,7 @@
 链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
 页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
-## 能力边界（v0.6）
+## 能力边界（v0.7）
 
 - 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
 - 只支持**平台自有域名下的路径型链接**，不提供用户自绑域名。
@@ -32,7 +32,12 @@
 - 分享链接轮换：`POST /v1/sites/<siteId>/shares/<shareId>/rotate-token` 生成新 token 并立即让旧 token 与旧解锁 Cookie 失效，slug、label、口令哈希、`max_views`、到期时间等设置保持不变，返回新 `share`（含新 `url`/`token`）；已撤销分享 409 `share_revoked`；审计 `share.rotate_token`（不记录 token）。
 - 站点复制：`POST /v1/sites/<siteId>/clone` 把当前版本文件复制为新站点 v1（可选 JSON `name`，默认 `<原名> copy`），保留 `spa` 与 `owner/project/task/source`，不复制分享；返回 `{site, source:{siteId,version}}`，记审计 `site.clone`；受站点数/存储配额约束。
 - 站点列表检索：`GET /v1/sites?q=&sort=created|name|bytes|files&limit=50&offset=0` 新增按名称/ID/归属元数据的大小写不敏感 `q` 搜索、排序与分页，返回 `{sites,total,limit,offset,sort,q}`（仍兼容按 `owner/project_id/task_id/source` 过滤）；非法 sort 返回 400 `invalid_sort`。
-- 命令行工具：`bin/fd-pages.js`（package `bin` 名 `fd-pages`）封装发布目录/zip/单文件 HTML、站点与分享查询、轮换 token、撤销、删除、复制、导出、二维码与 meta，支持 `--json`，通过 `FD_PAGES_URL` / `PAGES_API_TOKEN` / `FD_PAGES_PUBLIC_URL` 配置。
+- 部署令牌（deploy tokens）：`POST /v1/sites/<siteId>/deploy-tokens` 创建站点级发布令牌（`fdp_` 前缀 24 字节随机串，仅创建时返回一次明文，数据库只存 SHA-256 哈希与末 6 位 `hint`；支持 `label` 与可选 `ttl_hours`），`GET` 列表、`DELETE /v1/sites/<siteId>/deploy-tokens/<tokenId>` 撤销；公开部署入口 `POST /deploy/<token>` 无需 Bearer，接收 zip 或 `text/html` 创建新版本并自动激活，可带 `note`、`spa` 覆盖，成功后更新 `lastUsedAt`；无效/过期/已撤销令牌 401 `invalid_deploy_token`，站点已过期 410 `site_expired`；审计 `deploy_token.create` / `deploy_token.use` / `deploy_token.revoke`（不记录明文 token）。
+- 站点过期生命周期：站点新增 `expires_at`（API 返回 `expiresAt` 与 `expired`），上传/发布用 query `expires_at` 设置，`PATCH /v1/sites/<siteId>` 用 `expires_at` 设置或 `null` 清除（非法 400 `invalid_expires_at`），`clone` 保留源站过期时间；过期站点的公开页面、解锁、二维码（SVG/PNG）均 404，令牌部署返回 410；GC 清理过期超过 `PAGES_EXPIRED_SITE_RETENTION_HOURS`（默认 24 小时）的站点（DB + 文件），记审计 `gc.site.expire`，GC 结果含 `expiredSitesDeleted` 与 `expiredSiteIds`。
+- 站点批量操作：`POST /v1/sites/batch` 支持 `delete`、`set_expires`（必须带合法 `expires_at`）、`clear_expires`，`site_ids` 1–100 自动去重，逐项返回 `{siteId, ok, code|site}` 与汇总 `{action,total,succeeded,failed,results}`；每项记 `site.delete` / `site.update`（`batch:true`）并记汇总审计 `sites.batch`。
+- 分享预览元数据：分享新增 `title`（≤120）与 `description`（≤300），创建/PATCH/`/v1/publish` 支持，`null`/空串清除；公开 HTML 响应会注入 `meta name=description`、`og:title`、`og:description`、`og:url`、`og:type`（属性正确转义、插入 `</head>` 前，无 head 则前置），便于聊天/社交链接预览；非法输入 400 `invalid_title` / `invalid_description`。
+- 分享二维码 PNG：`GET/HEAD /p/<ident>/qr.png?size=240` 返回 `image/png`（`Content-Disposition: inline; filename="<slug|shareId>-qr.png"`、`Cache-Control: no-store`），与 SVG 共用 96–1024 大小校验、过期/撤销 404 与受保护分享可直接取码规则。
+- 命令行工具：`bin/fd-pages.js`（package `bin` 名 `fd-pages`）封装发布目录/zip/单文件 HTML、站点与分享查询、更新站点、轮换 token、撤销、删除、复制、导出、二维码（`--format svg|png`）、部署令牌（`create/list/revoke`）、令牌部署（`deploy <token> ...`）与 meta，支持 `--json`，通过 `FD_PAGES_URL` / `PAGES_API_TOKEN` / `FD_PAGES_PUBLIC_URL` 配置。
 
 ## 环境变量
 
@@ -57,6 +62,7 @@
 | `PAGES_GC_INTERVAL_MS` | 否 | `3600000` | 后台 GC 周期（毫秒）；`0` 关闭周期任务（仍可手动 `POST /v1/gc`） |
 | `PAGES_SHARE_RETENTION_HOURS` | 否 | `24` | 过期/撤销分享记录在删除前的保留小时数；`0` 表示到期/撤销后即可清理 |
 | `PAGES_ORPHAN_SITE_RETENTION_HOURS` | 否 | `24` | 无分享站点在清理前的保留小时数（创建时间起算） |
+| `PAGES_EXPIRED_SITE_RETENTION_HOURS` | 否 | `24` | 站点过期后在删除前的保留小时数；`0` 表示过期即可清理 |
 | `PAGES_TMP_RETENTION_HOURS` | 否 | `24` | 临时上传目录中陈旧文件的保留小时数 |
 | `PAGES_MAX_SITE_VERSIONS` | 否 | `10` | 每个站点最多保留的版本数（当前版本永不被清理） |
 | `PAGES_UNLOCK_LIMIT` | 否 | `30` | 每 IP 每窗口最多解锁尝试次数 |
@@ -115,7 +121,7 @@ curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/
 # 导出站点 ZIP（可选 ?version=N，默认当前版本；返回 application/zip 附件，审计 site.export）
 curl -sS -OJ "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/export?version=1" -H "Authorization: Bearer $PAGES_API_TOKEN"
 
-# 编辑站点元数据：name / spa / owner / projectId / taskId / source（也接受 project_id/task_id）
+# 编辑站点元数据：name / spa / owner / projectId / taskId / source / expires_at（也接受 project_id/task_id；expires_at 传 ISO 时间或 null 清除）
 curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
   -d '{"name":"ERP 演示站","spa":true,"owner":"tenant-1"}'
@@ -134,9 +140,37 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/cl
 - 历史扁平目录旧站点在首次上传新版本时会把旧文件迁移到 `versions/v1` 并写入 legacy 版本记录，再写入新版本；迁移完成前旧链接保持可用。
 - 超过 `PAGES_MAX_SITE_VERSIONS` 时保留最新版本与当前版本，清理最旧的其余版本（DB 行 + 磁盘目录），记审计 `site.version.prune`；版本创建/激活/删除分别记 `site.version.create` / `site.version.activate` / `site.version.delete`，元数据编辑记 `site.update`。
 
+### 站点部署令牌（CI/外部发布）
+
+```bash
+# 创建（明文 token 只在创建响应中出现一次；可选 label 与 expires_at 由 ttl_hours 换算）
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/deploy-tokens" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"label":"CI pipeline","ttl_hours":168}'
+# 201 {"deployToken":{"id":"dpt_...","siteId":"sit_...","label":"CI pipeline","hint":"abc123","createdAt":"...","expiresAt":"...","lastUsedAt":null,"revokedAt":null,"active":true,"token":"fdp_...","deployUrl":"https://pages.finddatatech.cloud/deploy/fdp_..."}}
+
+# 列表（不返回明文 token，只有 hint/状态/最后使用时间）
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/deploy-tokens" -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 撤销（幂等：已撤销再删返回 alreadyRevoked=true）
+curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/deploy-tokens/<tokenId>" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 公开部署（无需 Bearer；zip 或 text/html 均可；可选 note、spa=1/0）
+curl -sS -X POST "https://pages.finddatatech.cloud/deploy/fdp_..." \
+  -H "Content-Type: text/html; charset=utf-8" --data-binary @index.html
+curl -sS -X POST "https://pages.finddatatech.cloud/deploy/fdp_...?note=ci-build-42&spa=1" \
+  -H "Content-Type: application/zip" --data-binary @dist.zip
+# 201 {"ok":true,"site":{...,"currentVersion":2},"version":{"version":2,"note":"ci-build-42","isCurrent":true,...}}
+```
+
+- 令牌格式 `fdp_<32 位 base64url>`；数据库只保存 `token_hash` 与末 6 位 `token_hint`，列表接口只返回 `hint`，不返回 token 或 hash；管理令牌清单不可用时无法撤销，请按站点归属保存创建时的明文 token。
+- 部署走与 `/v1/sites/<siteId>/versions` 相同的上传限流、配额、版本创建/清理与审计逻辑，额外带 `via=deploy_token` 与 `deployTokenId`；部署令牌作用域仅限单个站点，不能创建/修改/删除站点或分享。
+- 生产公网入口的雷池 WAF 可能拦截二进制上传（参见本节开头提示）；若公网 `/deploy` 对 zip 返回 403，请从集群内调用（或使用 HTML/由内部服务调用）并在验收记录中注明实际路径。
+
 ### 一次性发布（平台/内部调用推荐）
 
-上传 zip（或 `Content-Type: text/html` 单文件 HTML）并同时创建分享，返回 `{site, share}`；支持与上传相同的参数，另可带 `ttl_hours` / `label` / `slug` / `access_code` / `max_views`。
+上传 zip（或 `Content-Type: text/html` 单文件 HTML）并同时创建分享，返回 `{site, share}`；支持与上传相同的参数，另可带 `ttl_hours` / `label` / `slug` / `title` / `description` / `access_code` / `max_views`；`expires_at` 可设置站点过期时间。
 
 ```bash
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/publish?name=erp-demo&spa=1&ttl_hours=72&label=客户预览&slug=erp-demo&owner=tenant-1&project_id=prj-1&task_id=task-1&source=facet" \
@@ -151,13 +185,13 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/publish?name=erp-
 ```bash
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"ttl_hours":72,"label":"客户预览","slug":"erp-preview","access_code":"1234","max_views":100}'
+  -d '{"ttl_hours":72,"label":"客户预览","slug":"erp-preview","title":"ERP 演示","description":"客户预览页面","access_code":"1234","max_views":100}'
 # 201 {"share":{"id":"sh_...","token":"...","slug":"erp-preview","url":"https://pages.finddatatech.cloud/p/erp-preview/","expiresAt":"...","hasAccessCode":true,"viewCount":0,"maxViews":100,"remainingViews":100}}
 
-# 续期（从现在重算 ttl_hours）、改标签、改/清除 slug（null 或 "" 清除）、更换/清除访问口令、调整/清除访问次数上限
+# 续期（从现在重算 ttl_hours）、改标签、改预览 title/description（null 或 "" 清除）、改/清除 slug、更换/清除访问口令、调整/清除访问次数上限
 curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"ttl_hours":168,"label":"客户预览-续期","slug":"erp-preview-v2","access_code":"new-code","max_views":50}'
+  -d '{"ttl_hours":168,"label":"客户预览-续期","title":"新标题","description":"新描述","slug":"erp-preview-v2","access_code":"new-code","max_views":50}'
 
 # 批量撤销 / 批量续期（share_ids 1-100 自动去重；renew 必须带 ttl_hours）
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/shares/batch" \
@@ -176,6 +210,7 @@ curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/
 - `access_code` 长度 4–64 字符；服务端只保存 scrypt 哈希，接口返回只暴露 `hasAccessCode` 布尔值，不返回明文或哈希。
 - `max_views` 为 1–1,000,000 的整数或 `null`（不限制）；只有实际 HTML 文档 GET 计入 `viewCount`（HEAD/资源不计数），用尽后返回 `410` 访问次数已达上限页；已渲染页面的 CSS/JS/图片等资源仍可加载。调低 `max_views` 到当前 `viewCount` 以下会立即生效。
 - 已撤销的分享 `PATCH` 返回 `409 share_revoked`。
+- 分享预览字段 `title`（≤120 字符）与 `description`（≤300 字符）会随公开 HTML 注入 `<meta name="description">`、`og:title`、`og:description`、`og:url`、`og:type`；`null` 或空串清除；超长/非字符串 400 `invalid_title` / `invalid_description`。
 - 轮换 token：`POST /v1/sites/<siteId>/shares/<shareId>/rotate-token` 生成新 token 并返回 `{share}`（`url` 优先使用 slug；无 slug 时 URL 变为新 token）；旧 token 访问立即 404，旧解锁 Cookie 因 HMAC 绑定 token 立即失效；slug/标签/口令/次数上限/到期时间保持不变；已撤销分享 409 `share_revoked`，不存在 404 `share_not_found`；审计 `share.rotate_token` 不记录 token 值。
 - `slug`：3–48 位 `[a-z0-9-]`，首尾必须是字母或数字；非法 `400 invalid_slug`，与其他分享的 slug 或 token 冲突 `409 slug_taken`。公开页、解锁/锁定、Range、举报与下架都同时支持 `/p/<slug>` 和 `/p/<token>`；举报/下架定位支持 token 或 slug；修改/清除 slug 后旧 slug 立即 404。
 - 批量操作 `POST /v1/shares/batch`：`action=revoke|renew`；`renew` 缺少或非法 `ttl_hours` 返回 `400 invalid_ttl`；逐项错误码 `share_not_found` / `already_revoked` / `share_revoked`，单条失败不影响其他项；每项记 `share.revoke`/`share.update`（`batch:true`）并记汇总审计 `shares.batch`。
@@ -222,8 +257,9 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/gc" -H "Authoriza
 删除站点会级联删除其分享并移除磁盘文件。GC 的语义：
 
 1. 删除 `expires_at < now - PAGES_SHARE_RETENTION_HOURS` 或 `revoked_at < now - PAGES_SHARE_RETENTION_HOURS` 的分享记录；
-2. 删除创建时间早于 `now - PAGES_ORPHAN_SITE_RETENTION_HOURS` 且已经没有任何分享记录的站点（DB 行 + `sites/<id>` 目录），记审计 `gc.site.delete`；
-3. 清理 `tmp/` 中修改时间早于 `now - PAGES_TMP_RETENTION_HOURS` 的残留上传文件。
+2. 删除站点过期时间早于 `now - PAGES_EXPIRED_SITE_RETENTION_HOURS` 的过期站点（DB 行 + `sites/<id>` 目录），记审计 `gc.site.expire`；
+3. 删除创建时间早于 `now - PAGES_ORPHAN_SITE_RETENTION_HOURS` 且已经没有任何分享记录的站点（DB 行 + `sites/<id>` 目录），记审计 `gc.site.delete`；
+4. 清理 `tmp/` 中修改时间早于 `now - PAGES_TMP_RETENTION_HOURS` 的残留上传文件。
 
 ### 举报与处置
 
@@ -278,6 +314,10 @@ console.log(share.url); // https://pages.finddatatech.cloud/p/erp-demo/（未设
 // v0.6 新增/扩展：publishHtml(html, opts) / uploadHtmlSite(html, opts) / uploadHtmlVersion(siteId, html, {note,spa})
 // readModify / cloneSite(siteId,{name}) / rotateShareToken(siteId,shareId)
 // listSites({owner,projectId,taskId,source,q,sort,limit,offset})
+// v0.7 新增/扩展：createDeployToken(siteId,{label,ttlHours}) / listDeployTokens(siteId) / revokeDeployToken(siteId,tokenId)
+// deployZip(token, zip, {note,spa}) / deployHtml(token, html, {note,spa})（不需要管理 Bearer）
+// batchSites({action,siteIds,expiresAt})；updateSite 支持 {expiresAt}；createShare/updateShare 支持 {title,description}；
+// publish/publishHtml/uploadSite/uploadHtmlSite 支持 {title,description,expiresAt}
 // 其他方法：uploadSite / updateSite / uploadVersion / listVersions
 // / activateVersion / deleteVersion / createShare / updateShare / revokeShare
 // / deleteSite / getSite / getDailyViews / listAudit
@@ -302,6 +342,12 @@ node bin/fd-pages.js rotate <siteId> <shareId>
 node bin/fd-pages.js clone <siteId> --name "副本" --json
 node bin/fd-pages.js export <siteId> out.zip --version 1
 node bin/fd-pages.js qr <token|slug> --size 240 --out qr.svg
+node bin/fd-pages.js qr <token|slug> --format png --out qr.png
+node bin/fd-pages.js update <siteId> --expires-at 2027-01-31T00:00:00Z --no-spa
+node bin/fd-pages.js deploy-token create <siteId> --label ci --ttl-hours 168 --json
+node bin/fd-pages.js deploy-token list <siteId>
+node bin/fd-pages.js deploy-token revoke <siteId> <tokenId>
+node bin/fd-pages.js deploy <token> ./dist --note build-42 --spa
 node bin/fd-pages.js revoke <siteId> <shareId>
 node bin/fd-pages.js delete <siteId>
 node bin/fd-pages.js meta
@@ -316,16 +362,20 @@ node bin/fd-pages.js meta
 - `GET /p/<token>/...` 或 `GET /p/<slug>/...`：分享页面（HTML 会注入「AI 辅助创建 · 举报」标识；支持 `/about` → `about.html` / `about/index.html`；站点含 `404.html` 时作为自定义 404；受口令保护时未解锁返回 401 解锁页；超过 `max_views` 返回 410 上限页；非 HTML/CSS 静态文件支持单段 `Range` 请求）
 - `POST /p/<token>/unlock` 或 `POST /p/<slug>/unlock`：提交 `application/x-www-form-urlencoded` 的 `code` 解锁受保护分享；`Content-Type: application/json` 时返回 JSON
 - `POST /p/<token>/lock` 或 `POST /p/<slug>/lock`：清除当前分享的解锁 Cookie
-- `GET/HEAD /p/<token>/qr.svg` 或 `GET/HEAD /p/<slug>/qr.svg?size=240`：返回该分享链接的 SVG 二维码（编码规范 slug 链接；`size` 96–1024；已撤销/过期 404；受口令保护分享不要求先解锁）
+- `GET/HEAD /p/<token>/qr.svg` 或 `GET/HEAD /p/<slug>/qr.svg?size=240`：返回该分享链接的 SVG 二维码（编码规范 slug 链接；`size` 96–1024；已撤销/过期/站点过期 404；受口令保护分享不要求先解锁）
+- `GET/HEAD /p/<token>/qr.png` 或 `GET/HEAD /p/<slug>/qr.png?size=240`：返回该分享链接的 PNG 二维码（`image/png`，`Content-Disposition: inline; filename="<slug|shareId>-qr.png"`，`Cache-Control: no-store`；其余规则同 SVG）
+- `POST /deploy/<token>`：站点部署令牌公开部署入口（见“站点部署令牌”章节）
 
 ## 本地开发
 
 ```bash
 npm ci
-npm test                      # 41 pass + 1 skip（MemoryStore + HTTP 全链路 + CLI；PG 集成测试需 TEST_DATABASE_URL）
+npm test                      # 47 pass + 1 skip（MemoryStore + HTTP 全链路 + CLI；PG 集成测试需 TEST_DATABASE_URL）
 # 可选：真实 PG 的 PgStore 集成测试 + v0.2→v0.5 迁移测试（会 DROP 目标库里的 pages_* 表）
 TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node --test test/pg-store.test.js
 ```
+
+v0.7.0 本地验证：`npm test` 47 pass + 1 skip（含新增 `test/iteration7.test.js` 5 项：部署令牌创建/列表/撤销与公开 HTML/zip 部署、令牌过期/撤销/审计、站点过期公开隐藏与克隆/GC 清理、站点批量 set/clear/delete 与审计、分享二维码 PNG 与大小校验、分享预览 title/description 注入与转义；新增 `test/cli.test.js` 1 项覆盖 CLI 预览/过期更新/PNG 二维码/部署令牌/令牌部署）；真实 PG 的 `PgStore` CRUD、v0.7 deploy token 表/CRUD/级联、站点 expires_at/listExpiredSites、分享 title/description 及 v0.2 旧表结构 → v0.7 DDL 原地迁移均通过（临时库 `fd_pages_test` 用完已删除）。
 
 v0.6.0 本地验证：`npm test` 41 pass + 1 skip（含新增 `test/iteration6.test.js` 5 项：单文件 HTML 上传/发布/版本/SDK、分享二维码 SVG、token 轮换与旧 Cookie 失效、站点复制当前版本、站点列表 q/排序/分页；新增 `test/cli.test.js` 1 项覆盖 CLI 发布 HTML/目录、列表、轮换、复制、导出、二维码与删除）；真实 PG 的 `PgStore` CRUD、v0.6 站点 q 搜索/转义、分享 token 轮换与 `token_taken` 冲突、站点级联删除及 v0.2 旧表结构 → v0.5 DDL 原地迁移均通过（临时库 `fd_pages_test` 用完已删除）。
 

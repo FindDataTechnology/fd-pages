@@ -4,9 +4,12 @@ export const newSiteId = () => `sit_${crypto.randomBytes(8).toString('hex')}`;
 export const newShareId = () => `sh_${crypto.randomBytes(8).toString('hex')}`;
 export const newReportId = () => `rep_${crypto.randomBytes(8).toString('hex')}`;
 export const newVersionId = () => `ver_${crypto.randomBytes(8).toString('hex')}`;
+export const newDeployTokenId = () => `dpt_${crypto.randomBytes(8).toString('hex')}`;
 // 24 random bytes -> 32 URL-safe characters. The token is the only capability
 // guarding an unlisted page, so it must stay unguessable.
 export const newShareToken = () => crypto.randomBytes(24).toString('base64url');
+// Site-scoped deploy tokens are shown once and stored only as a SHA-256 hash.
+export const newDeployToken = () => `fdp_${crypto.randomBytes(24).toString('base64url')}`;
 
 const iso = (value) => (value ? new Date(value).toISOString() : null);
 
@@ -25,6 +28,8 @@ export function serializeSite(row) {
     projectId: row.projectId || '',
     taskId: row.taskId || '',
     source: row.source || '',
+    expiresAt: iso(row.expiresAt),
+    expired: Boolean(row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()),
     createdAt: iso(row.createdAt),
   };
 }
@@ -53,6 +58,8 @@ export function serializeShare(row, { includeToken = true } = {}) {
     siteId: row.siteId,
     slug: row.slug || null,
     label: row.label || '',
+    title: row.title || '',
+    description: row.description || '',
     expiresAt: iso(row.expiresAt),
     revokedAt: iso(row.revokedAt),
     createdAt: iso(row.createdAt),
@@ -79,4 +86,22 @@ export function serializeReport(row) {
     createdAt: iso(row.createdAt),
     updatedAt: iso(row.updatedAt),
   };
+}
+
+export function serializeDeployToken(row, { includeToken = false, token = null } = {}) {
+  if (!row) return null;
+  const active = !row.revokedAt && (!row.expiresAt || new Date(row.expiresAt).getTime() > Date.now());
+  const out = {
+    id: row.id,
+    siteId: row.siteId,
+    label: row.label || '',
+    hint: row.tokenHint || '',
+    createdAt: iso(row.createdAt),
+    expiresAt: iso(row.expiresAt),
+    lastUsedAt: iso(row.lastUsedAt),
+    revokedAt: iso(row.revokedAt),
+    active,
+  };
+  if (includeToken && token) out.token = token;
+  return out;
 }

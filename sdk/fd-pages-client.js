@@ -26,11 +26,11 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
   const base = String(baseUrl).replace(/\/+$/, '');
   const authHeaders = { Authorization: `Bearer ${token}` };
 
-  async function request(pathname, { method = 'GET', body, contentType, headers = {} } = {}) {
+  async function request(pathname, { method = 'GET', body, contentType, headers = {}, auth = true } = {}) {
     const res = await fetchImpl(`${base}${pathname}`, {
       method,
       headers: {
-        ...authHeaders,
+        ...(auth ? authHeaders : {}),
         ...(contentType ? { 'Content-Type': contentType } : {}),
         ...headers,
       },
@@ -55,7 +55,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
     return data;
   }
 
-  function siteQuery({ name, spa, ttlHours, label, accessCode, maxViews, slug, owner, projectId, taskId, source } = {}) {
+  function siteQuery({ name, spa, ttlHours, label, accessCode, maxViews, slug, title, description, owner, projectId, taskId, source, expiresAt } = {}) {
     return buildQuery({
       name,
       spa: spa ? '1' : undefined,
@@ -64,10 +64,13 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       access_code: accessCode,
       max_views: maxViews,
       slug,
+      title,
+      description,
       owner,
       project_id: projectId,
       task_id: taskId,
       source,
+      expires_at: expiresAt instanceof Date ? expiresAt.toISOString() : expiresAt,
     });
   }
 
@@ -125,6 +128,9 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       const body = {};
       for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source']) {
         if (patch[key] !== undefined) body[key] = patch[key];
+      }
+      if (patch.expiresAt !== undefined) {
+        body.expires_at = patch.expiresAt instanceof Date ? patch.expiresAt.toISOString() : patch.expiresAt;
       }
       return request(`/v1/sites/${encodeURIComponent(siteId)}`, {
         method: 'PATCH',
@@ -187,10 +193,12 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    createShare(siteId, { ttlHours, label, accessCode, maxViews, slug } = {}) {
+    createShare(siteId, { ttlHours, label, title, description, accessCode, maxViews, slug } = {}) {
       const body = {};
       if (ttlHours !== undefined) body.ttl_hours = ttlHours;
       if (label !== undefined) body.label = label;
+      if (title !== undefined) body.title = title;
+      if (description !== undefined) body.description = description;
       if (accessCode !== undefined) body.access_code = accessCode;
       if (maxViews !== undefined) body.max_views = maxViews;
       if (slug !== undefined) body.slug = slug;
@@ -205,6 +213,8 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       const body = {};
       if (patch.ttlHours !== undefined) body.ttl_hours = patch.ttlHours;
       if (patch.label !== undefined) body.label = patch.label;
+      if (patch.title !== undefined) body.title = patch.title;
+      if (patch.description !== undefined) body.description = patch.description;
       if (patch.accessCode !== undefined) body.access_code = patch.accessCode;
       if (patch.maxViews !== undefined) body.max_views = patch.maxViews;
       if (patch.slug !== undefined) body.slug = patch.slug;
@@ -239,6 +249,66 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
         method: 'POST',
         body: JSON.stringify(body),
         contentType: 'application/json',
+      });
+    },
+
+    batchSites({ action, siteIds, expiresAt } = {}) {
+      const body = { action, site_ids: siteIds };
+      if (expiresAt !== undefined) {
+        body.expires_at = expiresAt instanceof Date ? expiresAt.toISOString() : expiresAt;
+      }
+      return request('/v1/sites/batch', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        contentType: 'application/json',
+      });
+    },
+
+    createDeployToken(siteId, { label, ttlHours } = {}) {
+      const body = {};
+      if (label !== undefined) body.label = label;
+      if (ttlHours !== undefined) body.ttl_hours = ttlHours;
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/deploy-tokens`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+        contentType: 'application/json',
+      });
+    },
+
+    listDeployTokens(siteId) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/deploy-tokens`);
+    },
+
+    revokeDeployToken(siteId, tokenId) {
+      return request(
+        `/v1/sites/${encodeURIComponent(siteId)}/deploy-tokens/${encodeURIComponent(tokenId)}`,
+        { method: 'DELETE' },
+      );
+    },
+
+    deployZip(token, zip, { note, spa } = {}) {
+      const query = buildQuery({
+        note,
+        spa: spa === undefined ? undefined : (spa ? '1' : '0'),
+      });
+      return request(`/deploy/${encodeURIComponent(token)}${query}`, {
+        method: 'POST',
+        body: zip,
+        contentType: 'application/zip',
+        auth: false,
+      });
+    },
+
+    deployHtml(token, html, { note, spa } = {}) {
+      const query = buildQuery({
+        note,
+        spa: spa === undefined ? undefined : (spa ? '1' : '0'),
+      });
+      return request(`/deploy/${encodeURIComponent(token)}${query}`, {
+        method: 'POST',
+        body: html,
+        contentType: 'text/html; charset=utf-8',
+        auth: false,
       });
     },
 

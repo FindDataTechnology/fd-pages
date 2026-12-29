@@ -134,3 +134,36 @@ export function injectBadge(html, token) {
   if (idx === -1) return html + badge;
   return html.slice(0, idx) + badge + html.slice(idx);
 }
+export function escapeMetaAttr(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * Inject optional per-share preview metadata (title/description/canonical URL)
+ * into the HTML <head> so chat/social link previews and search snippets use it.
+ * No tags are injected when both title and description are empty.
+ */
+export function injectPreviewMeta(html, { title = '', description = '', url = '' } = {}) {
+  if (!title && !description) return html;
+  const tags = [];
+  if (title) {
+    const t = escapeMetaAttr(title);
+    tags.push(`<meta name="title" content="${t}">`);
+    tags.push(`<meta property="og:title" content="${t}">`);
+  }
+  if (description) {
+    const d = escapeMetaAttr(description);
+    tags.push(`<meta name="description" content="${d}">`);
+    tags.push(`<meta property="og:description" content="${d}">`);
+  }
+  if (url) tags.push(`<meta property="og:url" content="${escapeMetaAttr(url)}">`);
+  tags.push('<meta property="og:type" content="website">');
+  const snippet = tags.join('');
+  const idx = html.toLowerCase().indexOf('</head>');
+  if (idx === -1) return snippet + html;
+  return html.slice(0, idx) + snippet + html.slice(idx);
+}

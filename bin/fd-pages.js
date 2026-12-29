@@ -7,8 +7,8 @@ import path from 'node:path';
 import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
 
-const CLI_VERSION = '0.6.0';
-const BOOLEAN_FLAGS = new Set(['json', 'spa', 'help', 'version']);
+const CLI_VERSION = '0.7.0';
+const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'version']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 
 Environment:
@@ -19,7 +19,8 @@ Environment:
 Usage:
   fd-pages meta
   fd-pages publish <dir|zip|html> [--name N] [--slug S] [--ttl-hours H]
-                   [--label L] [--access-code C] [--max-views N] [--spa]
+                   [--label L] [--title T] [--description D] [--expires-at ISO]
+                   [--access-code C] [--max-views N] [--spa]
                    [--owner O] [--project P] [--task T] [--source S] [--json]
   fd-pages sites [--q Q] [--owner O] [--project P] [--task T] [--source S]
                  [--sort created|name|bytes|files] [--limit N] [--offset N] [--json]
@@ -30,8 +31,14 @@ Usage:
   fd-pages revoke <siteId> <shareId>
   fd-pages delete <siteId>
   fd-pages clone <siteId> [--name N]
+  fd-pages update <siteId> [--name N] [--owner O] [--project P] [--task T]
+                  [--source S] [--spa|--no-spa] [--expires-at ISO|none] [--json]
   fd-pages export <siteId> <out.zip> [--version N]
-  fd-pages qr <token|slug> [--size 240] [--out qr.svg] [--json]
+  fd-pages qr <token|slug> [--size 240] [--format svg|png] [--out qr.svg] [--json]
+  fd-pages deploy-token create <siteId> [--label L] [--ttl-hours H] [--json]
+  fd-pages deploy-token list <siteId> [--json]
+  fd-pages deploy-token revoke <siteId> <tokenId> [--json]
+  fd-pages deploy <token> <dir|zip|html> [--note N] [--spa] [--json]
   fd-pages help | --version`;
 
 function parseArgs(argv) {
@@ -81,6 +88,9 @@ function siteOptionsFrom(opts, defaultName) {
   const ttlHours = numberOpt(opts, 'ttl-hours', 'ttl-hours');
   if (ttlHours !== undefined) out.ttlHours = ttlHours;
   if (typeof opts.label === 'string') out.label = opts.label;
+  if (typeof opts.title === 'string') out.title = opts.title;
+  if (typeof opts.description === 'string') out.description = opts.description;
+  if (typeof opts['expires-at'] === 'string') out.expiresAt = opts['expires-at'];
   if (typeof opts['access-code'] === 'string') out.accessCode = opts['access-code'];
   const maxViews = numberOpt(opts, 'max-views', 'max-views');
   if (maxViews !== undefined) out.maxViews = maxViews;
@@ -122,16 +132,54 @@ async function main() {
     if (!ident) throw usageError('qr requires <token|slug>');
     const size = numberOpt(opts, 'size', 'size') || 240;
     if (!Number.isInteger(size) || size < 96 || size > 1024) throw new Error('--size must be an integer between 96 and 1024');
-    const url = `${publicBase}/p/${encodeURIComponent(ident)}/qr.svg?size=${size}`;
+    const format = typeof opts.format === 'string' ? opts.format.toLowerCase() : 'svg';
+    if (format !== 'svg' && format !== 'png') throw new Error('--format must be svg or png');
+    const url = `${publicBase}/p/${encodeURIComponent(ident)}/qr.${format}?size=${size}`;
     const res = await fetch(url);
-    const text = await res.text();
-    if (!res.ok) throw new Error(`QR request failed (${res.status}): ${text.slice(0, 200)}`);
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`QR request failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
     if (typeof opts.out === 'string') {
-      await fsp.writeFile(opts.out, text, 'utf8');
-      if (wantsJson) console.log(JSON.stringify({ file: opts.out, bytes: Buffer.byteLength(text), size, url }, null, 2));
-      else console.log(`wrote ${opts.out} (${Buffer.byteLength(text)} bytes, size=${size})`);
+      await fsp.writeFile(opts.out, buf);
+      if (wantsJson) console.log(JSON.stringify({ file: opts.out, bytes: buf.length, size, format, url }, null, 2));
+      else console.log(`wrote ${opts.out} (${buf.length} bytes, size=${size}, format=${format})`);
     } else {
-      process.stdout.write(text);
+      process.stdout.write(buf);
+    }
+    return;
+  }
+
+  if (cmd === 'deploy') {
+    const tokenValue = positionals[1];
+    const target = positionals[2];
+    if (!tokenValue || !target) throw usageError('deploy requires <token> <dir|zip|html>');
+    const stat = await fsp.stat(target);
+    const pagesDeploy = createPagesClient({ baseUrl, token: token || 'unused' });
+    const deployOpts = {
+      note: typeof opts.note === 'string' ? opts.note : undefined,
+      spa: opts.spa ? true : undefined,
+    };
+    let result;
+    if (stat.isDirectory()) {
+      const tmpZip = path.join(os.tmpdir(), `fd-pages-cli-${process.pid}-${Date.now()}.zip`);
+      try {
+        await buildStoredZip(target, tmpZip);
+        result = await pagesDeploy.deployZip(tokenValue, await fsp.readFile(tmpZip), deployOpts);
+      } finally {
+        await fsp.rm(tmpZip, { force: true }).catch(() => {});
+      }
+    } else if (/\.(html?|xhtml)$/i.test(target)) {
+      result = await pagesDeploy.deployHtml(tokenValue, await fsp.readFile(target, 'utf8'), deployOpts);
+    } else {
+      result = await pagesDeploy.deployZip(tokenValue, await fsp.readFile(target), deployOpts);
+    }
+    if (wantsJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(`deployed ${result.site.id} (${result.site.name}, v${result.site.currentVersion})`);
+      console.log(`site version: v${result.version.version}`);
     }
     return;
   }
@@ -230,6 +278,73 @@ async function main() {
         console.log(`${s.id}\t${s.siteId}\t${s.slug || '-'}\t${s.label || '-'}\t${s.url || '(inactive)'}`);
       }
     }
+    return;
+  }
+
+  if (cmd === 'deploy-token') {
+    const sub = positionals[1];
+    if (sub === 'create') {
+      const siteId = positionals[2];
+      if (!siteId) throw usageError('deploy-token create requires <siteId>');
+      const ttlHours = numberOpt(opts, 'ttl-hours', 'ttl-hours');
+      const data = await pages.createDeployToken(siteId, {
+        label: typeof opts.label === 'string' ? opts.label : undefined,
+        ttlHours,
+      });
+      if (wantsJson) {
+        console.log(JSON.stringify(data, null, 2));
+      } else {
+        console.log(`deploy token: ${data.deployToken.id}`);
+        console.log(`label: ${data.deployToken.label || '-'}`);
+        console.log(`token: ${data.deployToken.token}`);
+        console.log(`deploy url: ${data.deployToken.deployUrl}`);
+        console.log(`expires: ${data.deployToken.expiresAt || 'never'}`);
+      }
+      return;
+    }
+    if (sub === 'list') {
+      const siteId = positionals[2];
+      if (!siteId) throw usageError('deploy-token list requires <siteId>');
+      const data = await pages.listDeployTokens(siteId);
+      if (wantsJson) {
+        console.log(JSON.stringify(data, null, 2));
+      } else {
+        for (const t of data.deployTokens) {
+          console.log(`${t.id}\t${t.label || '-'}\t${t.hint}\t${t.active ? 'active' : 'inactive'}\t${t.lastUsedAt || '-'}`);
+        }
+      }
+      return;
+    }
+    if (sub === 'revoke') {
+      const [, , siteId, tokenId] = positionals;
+      if (!siteId || !tokenId) throw usageError('deploy-token revoke requires <siteId> <tokenId>');
+      const data = await pages.revokeDeployToken(siteId, tokenId);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`revoked deploy token ${tokenId}`);
+      return;
+    }
+    throw usageError('deploy-token requires create|list|revoke');
+  }
+
+  if (cmd === 'update') {
+    const siteId = positionals[1];
+    if (!siteId) throw usageError('update requires <siteId>');
+    const patch = {};
+    if (typeof opts.name === 'string') patch.name = opts.name;
+    if (typeof opts.owner === 'string') patch.owner = opts.owner;
+    if (typeof opts.project === 'string') patch.projectId = opts.project;
+    if (typeof opts['project-id'] === 'string') patch.projectId = opts['project-id'];
+    if (typeof opts.task === 'string') patch.taskId = opts.task;
+    if (typeof opts['task-id'] === 'string') patch.taskId = opts['task-id'];
+    if (typeof opts.source === 'string') patch.source = opts.source;
+    if (opts.spa) patch.spa = true;
+    if (opts['no-spa']) patch.spa = false;
+    if (typeof opts['expires-at'] === 'string') {
+      patch.expiresAt = opts['expires-at'].toLowerCase() === 'none' ? null : opts['expires-at'];
+    }
+    const data = await pages.updateSite(siteId, patch);
+    if (wantsJson) console.log(JSON.stringify(data, null, 2));
+    else console.log(`updated ${data.site.id} (${data.site.name}) expires=${data.site.expiresAt || 'never'} spa=${data.site.spa}`);
     return;
   }
 

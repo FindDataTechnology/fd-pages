@@ -36,12 +36,28 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
   }
 
   async function runOnce(now = new Date()) {
-    if (running) return { skipped: true, sharesDeleted: 0, sitesDeleted: 0, tmpRemoved: 0, deletedSiteIds: [] };
+    if (running) return { skipped: true, sharesDeleted: 0, sitesDeleted: 0, expiredSitesDeleted: 0, tmpRemoved: 0, deletedSiteIds: [], expiredSiteIds: [] };
     running = true;
     try {
       const nowMs = new Date(now).getTime();
       const shareCutoff = new Date(nowMs - (config.gcShareRetentionHours ?? 24) * 3600 * 1000);
       const deletedShares = await store.deleteOldShares(shareCutoff);
+
+      // Sites with an explicit expiry are hidden immediately by the public
+      // routes; rows/files are removed after the retention grace.
+      const expiredCutoff = new Date(nowMs - (config.gcExpiredSiteRetentionHours ?? 24) * 3600 * 1000);
+      const expiredSites = await store.listExpiredSites(expiredCutoff);
+      const expiredSiteIds = [];
+      for (const site of expiredSites) {
+        const row = await store.deleteSite(site.id);
+        if (!row) continue;
+        await fsp.rm(path.join(sitesDir, site.id), { recursive: true, force: true }).catch(() => {});
+        await audit('gc.site.expire', 'site', site.id, {
+          name: site.name,
+          expiresAt: site.expiresAt ? new Date(site.expiresAt).toISOString() : null,
+        });
+        expiredSiteIds.push(site.id);
+      }
 
       const siteCutoff = new Date(nowMs - (config.gcOrphanSiteRetentionHours ?? 24) * 3600 * 1000);
       const orphans = await store.listOrphanSites(siteCutoff);
@@ -58,9 +74,11 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
       const result = {
         skipped: false,
         sharesDeleted: deletedShares.length,
-        sitesDeleted: deletedSiteIds.length,
+        sitesDeleted: expiredSiteIds.length + deletedSiteIds.length,
+        expiredSitesDeleted: expiredSiteIds.length,
         tmpRemoved,
-        deletedSiteIds,
+        deletedSiteIds: [...expiredSiteIds, ...deletedSiteIds],
+        expiredSiteIds,
       };
       lastRun = { at: new Date(), ...result };
       if (result.sharesDeleted || result.sitesDeleted || result.tmpRemoved) {
@@ -69,6 +87,7 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
           msg: 'gc',
           sharesDeleted: result.sharesDeleted,
           sitesDeleted: result.sitesDeleted,
+          expiredSitesDeleted: result.expiredSitesDeleted,
           tmpRemoved: result.tmpRemoved,
         }));
       }
