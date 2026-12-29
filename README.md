@@ -232,9 +232,11 @@ console.log(share.url); // https://pages.finddatatech.cloud/p/<token>/
 ```bash
 npm ci
 npm test                      # 25 pass + 1 skip（MemoryStore + HTTP 全链路；PG 集成测试需 TEST_DATABASE_URL）
-# 可选：真实 PG 的 PgStore 集成测试（会 DROP 目标库里的 pages_* 表）
+# 可选：真实 PG 的 PgStore 集成测试 + v0.2→v0.3 迁移测试（会 DROP 目标库里的 pages_* 表）
 TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node --test test/pg-store.test.js
 ```
+
+v0.3.0 本地验证：`npm test` 25 pass + 1 skip；真实 PG 的 `PgStore` CRUD、版本/日访问/审计方法及 v0.2 旧表结构 → v0.3 DDL 原地迁移均通过（临时库 `fd_pages_test` 用完已删除）。
 
 ## 部署
 
@@ -242,5 +244,6 @@ TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node
 - 部署清单：`fd-infra-deploy/all-services/prod/fd-pages.yaml`（ns `fd-prod`，NodePort 31924，PVC `fd-pages-data`，Secret `fd-pages-env` 在集群内单独维护；`PAGES_ALERT_WEBHOOK_URL` 引用 `mattermost-alert-webhook` 的 `url` 键）。
 - 边缘：`pages.finddatatech.cloud` A → 103.236.89.212，雷池 site 31 加域并重签 SAN 证书，cheap1 Caddy 增加 `pages.finddatatech.cloud:8080` → 各节点 `:31924`。
 - 健康检查：`GET /healthz`。
-- 生产状态（2026-12-29）：已部署 `fd-prod/fd-pages` v0.2.0（镜像 `sha-223f9db`），`https://pages.finddatatech.cloud/healthz` 返回 `{"ok":true,"service":"fd-pages","version":"0.2.0"}`；site31 证书 29 SAN（含 `pages.finddatatech.cloud`，不再含由 EdgeOne 托管证书的 `www`）。
+- 生产状态（2026-12-29）：已部署 `fd-prod/fd-pages` v0.3.0（镜像 `sha-ef71516`，部署仓 `a2cab2f1`），`https://pages.finddatatech.cloud/healthz` 返回 `{"ok":true,"service":"fd-pages","version":"0.3.0"}`；启动后 PostgreSQL 已完成 v0.3 DDL 迁移（`pages_sites.current_version`、`pages_site_versions`、`pages_shares.access_code_hash`、`pages_share_daily_views` 均已存在）；site31 证书 29 SAN（含 `pages.finddatatech.cloud`，不再含由 EdgeOne 托管证书的 `www`）。
 - v0.2.0 生产验收：公网 `https://pages.finddatatech.cloud/` 与分享页 200；`/v1/publish` + 零依赖 SDK 发布、按 `owner/project_id/task_id/source` 过滤通过；举报创建与下架通知均投递到 `mattermost-alert-webhook`（pod 日志 `alert webhook delivered`）；`takedown` 后分享页 404、工单 `actioned`；`POST /v1/gc` 对回填过期分享与孤儿站点完成 DB + 磁盘清理（审计含 `gc.site.delete` / `admin.gc`）；验收数据已清理，`sites/shares/reports` 均回到 0。
+- v0.3.0 生产验收（2026-12-29）：管理 API 经集群 port-forward 调用、公网 `https://pages.finddatatech.cloud` 实测：① 新站点 `currentVersion=1`；② 访问口令分享未解锁返回 401，错误口令 401，正确口令经公网 `POST /p/<token>/unlock` 返回 303 + `HttpOnly; Secure; SameSite=Lax; Path=/p/<token>` Cookie，带 Cookie 访问 200 且保留 noindex 与 AI 标识，自定义 404 生效；③ `PATCH` 分享续期/改标签/换口令后旧 Cookie 与旧口令失效；④ 上传 v2（含 `spa=1`）立即生效且 SPA 路由回退 200，v3 上传后激活 v1 回滚生效，删除 v3 成功、删除当前版本返回 409，再激活 v2；⑤ `PATCH` 站点元数据生效；⑥ 日访问统计、按 action/subject_id 过滤审计、`/v1/stats`（含 versions/viewsToday/limits.maxSiteVersions）与公网 `/metrics`（sites/versions/shares/views/gc 时间戳）均有真实数据；⑦ `/v1/publish` + `access_code` 发布并解锁 200。验收后清理全部测试站点，生产 DB 计数 `sites/versions/shares/daily_views/reports` 均为 0、`/data/sites` 为空、`/v1/stats` 与 `/metrics` 归零，审计保留 68 条；应用部署清单后 ArgoCD 仅剩无关的 `Deployment/facet` OutOfSync。
