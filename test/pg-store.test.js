@@ -8,7 +8,7 @@ const url = process.env.TEST_DATABASE_URL;
 test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async () => {
   const store = new PgStore(url);
   await store.init();
-  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
+  await store.pool.query('DROP TABLE IF EXISTS pages_site_domains, pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
   await store.init();
   try {
     assert.equal(await store.health(), true);
@@ -663,7 +663,7 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     // v0.2 -> v0.5 schema migration: an existing v0.2 database (no
     // current_version / access_code_hash / max_views / slug / versions / daily
     // views) migrates in place and keeps legacy rows readable with currentVersion=0.
-    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
+    await store.pool.query('DROP TABLE IF EXISTS pages_site_domains, pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
     await store.pool.query(`
       CREATE TABLE pages_sites (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -1053,7 +1053,7 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
 test('PgStore v0.15: max downloads, daily downloads, scheduled activation and token rotation', { skip: !url }, async () => {
   const store = new PgStore(url);
   await store.init();
-  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
+  await store.pool.query('DROP TABLE IF EXISTS pages_site_domains, pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
   await store.init();
   try {
     const today = new Date().toISOString().slice(0, 10);
@@ -1154,6 +1154,142 @@ test('PgStore v0.15: max downloads, daily downloads, scheduled activation and to
     await store.deleteSite('sit_v15');
     assert.deepEqual(await store.getDailyDownloads(today), []);
   } finally {
+    await store.close();
+  }
+});
+
+
+test('PgStore v0.16: legacy schema migration, domains, scan fields and owner tokens', { skip: !url }, async () => {
+  const store = new PgStore(url);
+  await store.init();
+  await store.pool.query('DROP TABLE IF EXISTS pages_site_domains, pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
+  await store.init();
+  try {
+    // Simulate a v0.15 database: strip new columns/table, then re-run init().
+    await store.pool.query('ALTER TABLE pages_sites DROP COLUMN IF EXISTS allow_index, DROP COLUMN IF EXISTS scan_status, DROP COLUMN IF EXISTS scan_findings, DROP COLUMN IF EXISTS scan_at');
+    await store.pool.query('ALTER TABLE pages_site_versions DROP COLUMN IF EXISTS scan_status, DROP COLUMN IF EXISTS scan_findings, DROP COLUMN IF EXISTS scan_at');
+    await store.pool.query('ALTER TABLE pages_api_tokens DROP COLUMN IF EXISTS owner');
+    await store.pool.query('DROP TABLE IF EXISTS pages_site_domains');
+    await store.init();
+
+    const cols = await store.pool.query(
+      "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND ((table_name = 'pages_sites' AND column_name IN ('allow_index','scan_status','scan_findings','scan_at')) OR (table_name = 'pages_site_versions' AND column_name IN ('scan_status','scan_findings','scan_at')) OR (table_name = 'pages_api_tokens' AND column_name = 'owner') OR table_name = 'pages_site_domains')",
+    );
+    const colNames = new Set(cols.rows.map((r) => `${r.table_name}.${r.column_name}`));
+    for (const name of [
+      'pages_sites.allow_index', 'pages_sites.scan_status', 'pages_sites.scan_findings', 'pages_sites.scan_at',
+      'pages_site_versions.scan_status', 'pages_site_versions.scan_findings', 'pages_site_versions.scan_at',
+      'pages_api_tokens.owner', 'pages_site_domains.hostname', 'pages_site_domains.verification_token',
+    ]) {
+      assert.ok(colNames.has(name), `missing migrated column ${name}`);
+    }
+
+    const site = await store.createSite({
+      id: 'sit_v16a',
+      name: 'pg-v16-site',
+      sha256: 'a'.repeat(64),
+      fileCount: 1,
+      totalBytes: 10,
+      allowIndex: true,
+      scanStatus: 'flagged',
+      scanFindings: [{ rule: 'external_password_form', severity: 'block', message: 'bad form', file: 'index.html' }],
+      scannedAt: new Date(),
+    });
+    assert.equal(site.allowIndex, true);
+    assert.equal(site.scanStatus, 'flagged');
+    assert.equal(site.scanFindings.length, 1);
+    assert.equal(site.scanFindings[0].rule, 'external_password_form');
+    assert.ok(site.scannedAt instanceof Date);
+
+    const updated = await store.updateSite(site.id, {
+      allowIndex: false,
+      scanStatus: 'clean',
+      scanFindings: [],
+      scannedAt: new Date(),
+    });
+    assert.equal(updated.allowIndex, false);
+    assert.equal(updated.scanStatus, 'clean');
+    assert.deepEqual(updated.scanFindings, []);
+
+    const version = await store.createSiteVersion({
+      id: 'ver_v16a1',
+      siteId: site.id,
+      version: 1,
+      sha256: 'a'.repeat(64),
+      fileCount: 1,
+      totalBytes: 10,
+      note: 'v16',
+      spa: false,
+      scanStatus: 'flagged',
+      scanFindings: [{ rule: 'test_rule', severity: 'warn', message: 'warn', file: 'index.html' }],
+      scannedAt: new Date(),
+    });
+    assert.equal(version.scanStatus, 'flagged');
+    assert.equal(version.scanFindings[0].rule, 'test_rule');
+    assert.ok(version.scannedAt instanceof Date);
+
+    const domain = await store.createSiteDomain({
+      id: 'dom_v16a1',
+      siteId: site.id,
+      hostname: 'shop.example.test',
+      verificationToken: 'verifytoken123',
+    });
+    assert.equal(domain.status, 'pending');
+    assert.equal(domain.verificationToken, 'verifytoken123');
+    assert.equal((await store.listSiteDomains(site.id)).length, 1);
+    assert.equal((await store.listAllSiteDomains()).length, 1);
+    assert.equal((await store.getSiteDomainByHostname('shop.example.test')).id, 'dom_v16a1');
+    assert.equal(await store.getActiveSiteDomainByHostname('shop.example.test'), null);
+    const touched = await store.touchSiteDomainCheck(site.id, domain.id);
+    assert.ok(touched.lastCheckedAt instanceof Date);
+    const verified = await store.markSiteDomainVerified(site.id, domain.id);
+    assert.equal(verified.status, 'active');
+    assert.ok(verified.verifiedAt instanceof Date);
+    assert.equal((await store.getActiveSiteDomainByHostname('shop.example.test')).id, 'dom_v16a1');
+
+    const site2 = await store.createSite({
+      id: 'sit_v16b',
+      name: 'pg-v16-other',
+      sha256: 'b'.repeat(64),
+      fileCount: 1,
+      totalBytes: 10,
+    });
+    await assert.rejects(
+      () => store.createSiteDomain({ id: 'dom_v16b1', siteId: site2.id, hostname: 'shop.example.test', verificationToken: 'x' }),
+      (err) => err.code === 'domain_taken',
+    );
+    const domain2 = await store.createSiteDomain({ id: 'dom_v16b2', siteId: site2.id, hostname: 'other.example.test', verificationToken: 'y' });
+    assert.equal(domain2.hostname, 'other.example.test');
+    await store.deleteSite(site2.id);
+    assert.deepEqual(await store.listSiteDomains(site2.id), []);
+    assert.equal(await store.getSiteDomainByHostname('other.example.test'), null);
+
+    const removed = await store.deleteSiteDomain(site.id, domain.id);
+    assert.equal(removed.id, 'dom_v16a1');
+    assert.equal((await store.listSiteDomains(site.id)).length, 0);
+    assert.equal(await store.getActiveSiteDomainByHostname('shop.example.test'), null);
+
+    const token = await store.createApiToken({
+      id: 'tok_v16a',
+      name: 'owner-ci',
+      owner: 'alpha',
+      tokenHash: 'c'.repeat(64),
+      tokenHint: 'cccccc',
+      scopes: ['sites:read', 'sites:write'],
+      expiresAt: null,
+    });
+    assert.equal(token.owner, 'alpha');
+    const tokens = await store.listApiTokens();
+    assert.equal(tokens.find((t) => t.id === 'tok_v16a').owner, 'alpha');
+    const byHash = await store.getApiTokenByHash('c'.repeat(64));
+    assert.equal(byHash.owner, 'alpha');
+
+    // deleteSite cascades domains
+    await store.createSiteDomain({ id: 'dom_v16a2', siteId: site.id, hostname: 'cascade.example.test', verificationToken: 'z' });
+    await store.deleteSite(site.id);
+    assert.equal(await store.getSiteDomainByHostname('cascade.example.test'), null);
+  } finally {
+    await store.pool.query('DROP TABLE IF EXISTS pages_site_domains, pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE').catch(() => {});
     await store.close();
   }
 });

@@ -1,4 +1,4 @@
-export function adminConsoleHtml({ version = '0.15.0', publicBaseUrl = '' } = {}) {
+export function adminConsoleHtml({ version = '0.16.0', publicBaseUrl = '' } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -116,10 +116,11 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
           <input id="upload-name" placeholder="站点名称">
           <input id="upload-tags" placeholder="标签，逗号分隔（如 erp,demo）">
           <label class="small"><input id="upload-spa" type="checkbox"> SPA</label>
+          <label class="small"><input id="upload-allow-index" type="checkbox"> 允许搜索引擎收录</label>
           <input id="upload-file" type="file" accept=".zip,.html,.htm,application/zip,text/html">
           <button id="upload-btn" class="primary" type="button">上传</button>
         </div>
-        <div class="small muted">支持 zip 或单 HTML；标签最多 10 个，仅字母、数字、下划线、连字符（支持中文），自动转小写。</div>
+        <div class="small muted">支持 zip 或单 HTML；标签最多 10 个，仅字母、数字、下划线、连字符（支持中文），自动转小写。上传时自动执行内容安全扫描；若公网 WAF 拦截原始上传会自动改用 base64 编码重试。默认禁止搜索引擎收录（noindex）。</div>
         <div id="upload-result"></div>
       </div>
       <div class="card">
@@ -213,9 +214,10 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
           <input id="token-name" placeholder="令牌名称（如 ci-deploy）">
           <input id="token-scopes" value="sites:read" placeholder="作用域，逗号分隔" style="min-width:320px">
           <input id="token-ttl" type="number" min="1" placeholder="有效期小时（可选）" style="width:150px">
+          <input id="token-owner" placeholder="限定 owner（可选，租户隔离）" style="width:190px">
           <button id="token-create-btn" class="primary" type="button">创建令牌</button>
         </div>
-        <div class="small muted">可用作用域：sites:read、sites:write、shares:read、shares:write、analytics:read、audit:read、reports:manage、webhooks:manage、admin（全权）。令牌明文仅在创建或轮换时显示一次。</div>
+        <div class="small muted">可用作用域：sites:read、sites:write、shares:read、shares:write、analytics:read、audit:read、reports:manage、webhooks:manage、admin（全权）。填写 owner 后该令牌只能读写该 owner 的站点/分享。令牌明文仅在创建或轮换时显示一次。</div>
         <div id="token-result"></div>
       </div>
       <div class="card">
@@ -290,7 +292,10 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     if (!res.ok) {
       var parsed = null;
       try { parsed = await res.json(); } catch (e) { /* ignore */ }
-      throw new Error(errorText(parsed, 'HTTP ' + res.status + (parsed ? '' : ' ' + (await res.text().catch(function () { return ''; })))));
+      var apiErr = new Error(errorText(parsed, 'HTTP ' + res.status + (parsed ? '' : ' ' + (await res.text().catch(function () { return ''; })))));
+      apiErr.status = res.status;
+      if (parsed && parsed.error && parsed.error.code) apiErr.code = parsed.error.code;
+      throw apiErr;
     }
     if (ct.indexOf('application/json') !== -1) return res.json();
     return res.text();
@@ -415,11 +420,20 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     var scheduleText = scheduled
       ? ('定时发布：v' + esc(data.site.scheduledVersion) + ' @ ' + esc(fmtTime(data.site.scheduledActivateAt)) + ' <button class="small" data-action="site-unschedule" data-id="' + esc(data.site.id) + '">取消定时</button>')
       : '未设置定时发布';
+    var allowIndex = Boolean(data.site.allowIndex);
+    var scanFindings = data.site.scanFindings || [];
+    var scanStatus = data.site.scanStatus || 'pending';
+    var scanText = scanStatus + (scanFindings.length ? (' · ' + scanFindings.length + ' 项提示') : '');
+    var domains = (data.domains || []).map(function (d) {
+      var verifyText = d.verification ? ('TXT ' + d.verification.txtName + ' = ' + d.verification.txtValue + ' · CNAME ' + d.verification.cnameTarget) : '';
+      return '<li>' + esc(d.hostname) + ' · ' + esc(d.status) + ' · TLS ' + esc(d.tls ? d.tls.status : '-') + (verifyText ? ' · ' + esc(verifyText) : '') + ' <button class="small" data-action="domain-verify" data-site-id="' + esc(data.site.id) + '" data-id="' + esc(d.id) + '">验证域名</button> <button class="small" data-action="domain-delete" data-site-id="' + esc(data.site.id) + '" data-id="' + esc(d.id) + '">删除域名</button></li>';
+    }).join('');
     $('site-detail').innerHTML = '<div class="card" style="margin-top:12px"><h3>站点详情 ' + esc(data.site.name) + '</h3>' +
       '<div class="small muted">ID: <code>' + esc(data.site.id) + '</code> · 状态：' + (data.site.suspended ? ('已暂停（' + esc(data.site.suspendReason || '无原因') + '）') : '正常') + ' · 版本保留：' + esc(retentionText) + ' <button class="small" data-action="site-version-limit" data-id="' + esc(data.site.id) + '" data-max="' + esc(maxVersions === null || maxVersions === undefined ? '' : maxVersions) + '">设置版本保留</button> · 规则：重定向 ' + esc((data.site.redirects || []).length) + ' 条，自定义头 ' + esc((data.site.headers || []).length) + ' 组</div>' +
       '<div class="small muted" style="margin-top:6px">' + scheduleText + ' <button class="small" data-action="site-schedule" data-id="' + esc(data.site.id) + '" data-max-version="' + esc(maxVersionNum) + '">设置定时发布</button></div>' +
-      '<h3>版本</h3><ul class="small">' + (versions || '<li>无版本记录</li>') + '</ul>' +
-      '<h3>分享</h3><ul class="small">' + (shares || '<li>暂无分享</li>') + '</ul>' +
+      '<div class="small muted" style="margin-top:6px">搜索引擎收录：' + (allowIndex ? '允许（allow-index）' : '禁止（noindex）') + ' <button class="small" data-action="site-toggle-index" data-id="' + esc(data.site.id) + '" data-allow="' + (allowIndex ? '0' : '1') + '">' + (allowIndex ? '关闭收录' : '允许收录') + '</button> · 内容扫描：' + esc(scanText) + ' <button class="small" data-action="site-rescan" data-id="' + esc(data.site.id) + '">重新扫描</button></div>' +
+      '<h3>自定义域名</h3><div class="small muted">配置 TXT 验证所有权；域名变为 active 后由平台边缘提供 HTTPS（当前 TLS 状态会如实显示 edge_activation_required 或 pending_domain_verification）。</div><ul class="small">' + (domains || '<li>暂无自定义域名</li>') + '</ul><button class="small" data-action="domain-add" data-id="' + esc(data.site.id) + '">添加域名</button>' +
+      '<h3>版本</h3><ul class="small">' + (versions || '<li>无版本记录</li>') + '</ul>' +      '<h3>分享</h3><ul class="small">' + (shares || '<li>暂无分享</li>') + '</ul>' +
       '<button class="small" data-action="site-detail-close">关闭详情</button></div>';
   }
 
@@ -601,7 +615,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     var rows = tokens.map(function (t) {
       var status = t.revokedAt ? { text: '已撤销', cls: 'failed' }
         : (t.expiresAt && new Date(t.expiresAt).getTime() <= Date.now() ? { text: '已过期', cls: 'pending' } : { text: '有效', cls: 'ok' });
-      var scopes = (t.scopes || []).map(function (s) { return '<span class="tag">' + esc(s) + '</span>'; }).join('');
+      var scopes = (t.scopes || []).map(function (s) { return '<span class="tag">' + esc(s) + '</span>'; }).join('') + (t.owner ? ' <span class="tag">owner:' + esc(t.owner) + '</span>' : '');
       return '<tr>' +
         '<td><div style="font-weight:600">' + esc(t.name) + '</div><div class="small muted"><code>' + esc(t.id) + '</code> · 尾号 ' + esc(t.hint || '-') + '</div></td>' +
         '<td>' + scopes + '</td>' +
@@ -706,14 +720,31 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     var tags = $('upload-tags').value.trim();
     if (tags) qs.set('tags', tags);
     if ($('upload-spa').checked) qs.set('spa', '1');
+    if ($('upload-allow-index') && $('upload-allow-index').checked) qs.set('allow_index', '1');
     try {
       var buffer = await file.arrayBuffer();
-      var data = await api('/v1/sites?' + qs.toString(), {
-        method: 'POST',
-        headers: { 'Content-Type': isHtml ? 'text/html' : 'application/zip' },
-        body: buffer,
-      });
-      notice('upload-result', '上传成功：' + data.site.name + '（' + data.site.id + '），标签：' + ((data.site.tags || []).join(', ') || '-'), 'ok');
+      var contentType = isHtml ? 'text/html' : 'application/zip';
+      var data;
+      try {
+        data = await api('/v1/sites?' + qs.toString(), {
+          method: 'POST',
+          headers: { 'Content-Type': contentType },
+          body: buffer,
+        });
+      } catch (firstErr) {
+        if (!(firstErr && firstErr.status === 403 && !firstErr.code)) throw firstErr;
+        var bytes = new Uint8Array(buffer);
+        var binary = '';
+        for (var off = 0; off < bytes.length; off += 8192) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(off, off + 8192));
+        }
+        data = await api('/v1/sites?' + qs.toString(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-FD-Pages-Encoding': 'base64', 'X-FD-Pages-Content-Type': contentType },
+          body: btoa(binary),
+        });
+      }
+      notice('upload-result', '上传成功：' + data.site.name + '（' + data.site.id + '），标签：' + ((data.site.tags || []).join(', ') || '-') + '，扫描：' + (data.site.scanStatus || 'clean'), 'ok');
       $('upload-file').value = '';
       await loadSites();
     } catch (err) { notice('upload-result', '上传失败：' + err.message, 'error'); }
@@ -742,6 +773,8 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     };
     var ttl = $('token-ttl').value.trim();
     if (ttl) payload.ttl_hours = Number(ttl);
+    var tokenOwner = $('token-owner') ? $('token-owner').value.trim() : '';
+    if (tokenOwner) payload.owner = tokenOwner;
     try {
       var data = await api('/v1/tokens', { method: 'POST', body: payload });
       notice('token-result', '创建成功：' + data.token.id + '\\nToken（仅显示一次，请立即保存）：' + data.token.token, 'ok');
@@ -901,6 +934,47 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         var maxRes = await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-site-id')) + '/shares/' + encodeURIComponent(btn.getAttribute('data-id')), { method: 'PATCH', body: { max_downloads: maxVal } });
         notice('global-notice', '下载上限已更新：' + (maxRes.share.maxDownloads === null || maxRes.share.maxDownloads === undefined ? '不限制' : '最多 ' + maxRes.share.maxDownloads + ' 次（剩余 ' + maxRes.share.remainingDownloads + ' 次）'), 'ok');
         await loadShares();
+      }
+      else if (action === 'site-toggle-index') {
+        var indexSiteId = btn.getAttribute('data-id');
+        var allowIndexVal = btn.getAttribute('data-allow') === '1';
+        if (allowIndexVal && !confirm('允许搜索引擎收录该站点？（站点必须可公开访问，且 robots.txt 会切换为 Allow）')) return;
+        await api('/v1/sites/' + encodeURIComponent(indexSiteId), { method: 'PATCH', body: { allow_index: allowIndexVal } });
+        notice('global-notice', allowIndexVal ? '已允许搜索引擎收录' : '已切换为禁止搜索引擎收录（noindex）', 'ok');
+        await siteDetail(indexSiteId);
+        await loadSites();
+      }
+      else if (action === 'site-rescan') {
+        var scanSiteId = btn.getAttribute('data-id');
+        var scanRes = await api('/v1/sites/' + encodeURIComponent(scanSiteId) + '/scan', { method: 'POST', body: {} });
+        notice('global-notice', '重新扫描完成：' + ((scanRes.scan && scanRes.scan.status) || 'unknown'), 'ok');
+        await siteDetail(scanSiteId);
+      }
+      else if (action === 'domain-add') {
+        var domainSiteId = btn.getAttribute('data-id');
+        var hostnameInput = prompt('输入要绑定的自定义域名（如 shop.example.com，不含协议和路径）', '');
+        if (hostnameInput === null) return;
+        hostnameInput = hostnameInput.trim();
+        if (!hostnameInput) return;
+        var domRes = await api('/v1/sites/' + encodeURIComponent(domainSiteId) + '/domains', { method: 'POST', body: { hostname: hostnameInput } });
+        var dom = domRes.domain || {};
+        notice('global-notice', '域名已添加：' + dom.hostname + '（' + dom.status + '）。验证 TXT：' + ((dom.verification && (dom.verification.txtName + ' = ' + dom.verification.txtValue)) || '-'), 'ok');
+        await siteDetail(domainSiteId);
+      }
+      else if (action === 'domain-verify') {
+        var verifySiteId = btn.getAttribute('data-site-id');
+        var domainId = btn.getAttribute('data-id');
+        var vRes = await api('/v1/sites/' + encodeURIComponent(verifySiteId) + '/domains/' + encodeURIComponent(domainId) + '/verify', { method: 'POST', body: {} });
+        notice('global-notice', '域名验证结果：' + ((vRes.domain && vRes.domain.hostname) || '') + ' · ' + ((vRes.domain && vRes.domain.status) || ''), 'ok');
+        await siteDetail(verifySiteId);
+      }
+      else if (action === 'domain-delete') {
+        var delSiteId = btn.getAttribute('data-site-id');
+        var delDomainId = btn.getAttribute('data-id');
+        if (!confirm('确认删除该自定义域名绑定？')) return;
+        await api('/v1/sites/' + encodeURIComponent(delSiteId) + '/domains/' + encodeURIComponent(delDomainId), { method: 'DELETE' });
+        notice('global-notice', '自定义域名已删除', 'ok');
+        await siteDetail(delSiteId);
       }
       else if (action === 'site-schedule') {
         var siteId = btn.getAttribute('data-id');

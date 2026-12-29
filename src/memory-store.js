@@ -15,6 +15,8 @@ export class MemoryStore {
     this.sharesByToken = new Map();
     this.sharesBySlug = new Map();
     this.deployTokens = new Map();
+    this.siteDomains = new Map(); // domainId -> row
+    this.siteDomainsByHostname = new Map(); // hostname -> domainId
     this.deployTokensByHash = new Map();
     this.apiTokens = new Map();
     this.apiTokensByHash = new Map();
@@ -53,6 +55,10 @@ export class MemoryStore {
       taskId: site.taskId || '',
       source: site.source || '',
       tags: Array.isArray(site.tags) ? site.tags.map((tag) => String(tag)) : [],
+      allowIndex: Boolean(site.allowIndex),
+      scanStatus: site.scanStatus || 'clean',
+      scanFindings: Array.isArray(site.scanFindings) ? site.scanFindings.map((f) => ({ ...f })) : [],
+      scannedAt: site.scannedAt ? new Date(site.scannedAt) : null,
       expiresAt: site.expiresAt ? new Date(site.expiresAt) : null,
       suspendedAt: site.suspendedAt ? new Date(site.suspendedAt) : null,
       suspendReason: site.suspendReason || '',
@@ -120,6 +126,15 @@ export class MemoryStore {
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'scheduledActivateAt')) {
       row.scheduledActivateAt = patch.scheduledActivateAt ? new Date(patch.scheduledActivateAt) : null;
+    }
+    for (const key of ['allowIndex', 'scanStatus']) {
+      if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = key === 'allowIndex' ? Boolean(patch[key]) : patch[key];
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'scanFindings')) {
+      row.scanFindings = Array.isArray(patch.scanFindings) ? patch.scanFindings.map((f) => ({ ...f })) : [];
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'scannedAt')) {
+      row.scannedAt = patch.scannedAt ? new Date(patch.scannedAt) : null;
     }
     return { ...row };
   }
@@ -306,6 +321,12 @@ export class MemoryStore {
         this.deployTokensByHash.delete(token.tokenHash);
       }
     }
+    for (const [domainId, domain] of [...this.siteDomains.entries()]) {
+      if (domain.siteId === id) {
+        this.siteDomains.delete(domainId);
+        this.siteDomainsByHostname.delete(domain.hostname);
+      }
+    }
     return { id };
   }
 
@@ -337,6 +358,9 @@ export class MemoryStore {
       totalBytes: v.totalBytes,
       note: v.note || '',
       spa: v.spa === undefined || v.spa === null ? null : Boolean(v.spa),
+      scanStatus: v.scanStatus || 'clean',
+      scanFindings: Array.isArray(v.scanFindings) ? v.scanFindings.map((f) => ({ ...f })) : [],
+      scannedAt: v.scannedAt ? new Date(v.scannedAt) : null,
       createdAt: new Date(),
     };
     if (!this.siteVersions.has(row.siteId)) this.siteVersions.set(row.siteId, new Map());
@@ -363,6 +387,86 @@ export class MemoryStore {
     if (!row) return null;
     map.delete(Number(version));
     return { id: row.id, siteId, version: row.version };
+  }
+
+  // --- site custom domains ------------------------------------------------
+  async createSiteDomain(row) {
+    if (this.siteDomainsByHostname.has(row.hostname)) {
+      const err = new Error('hostname is already bound to another site');
+      err.code = 'domain_taken';
+      throw err;
+    }
+    const record = {
+      id: row.id,
+      siteId: row.siteId,
+      hostname: row.hostname,
+      verificationToken: row.verificationToken,
+      status: 'pending',
+      verifiedAt: null,
+      lastCheckedAt: null,
+      createdAt: new Date(),
+    };
+    this.siteDomains.set(record.id, record);
+    this.siteDomainsByHostname.set(record.hostname, record.id);
+    return { ...record };
+  }
+
+  async listSiteDomains(siteId) {
+    return [...this.siteDomains.values()]
+      .filter((row) => row.siteId === siteId)
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      .map((row) => ({ ...row }));
+  }
+
+  async listAllSiteDomains() {
+    return [...this.siteDomains.values()]
+      .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
+      .map((row) => ({ ...row }));
+  }
+
+  async getSiteDomain(siteId, domainId) {
+    const row = this.siteDomains.get(domainId);
+    return row && row.siteId === siteId ? { ...row } : null;
+  }
+
+  async getSiteDomainById(domainId) {
+    const row = this.siteDomains.get(domainId);
+    return row ? { ...row } : null;
+  }
+
+  async getSiteDomainByHostname(hostname) {
+    const id = this.siteDomainsByHostname.get(hostname);
+    const row = id ? this.siteDomains.get(id) : null;
+    return row ? { ...row } : null;
+  }
+
+  async getActiveSiteDomainByHostname(hostname) {
+    const row = await this.getSiteDomainByHostname(hostname);
+    return row && row.status === 'active' && row.verifiedAt ? row : null;
+  }
+
+  async markSiteDomainVerified(siteId, domainId) {
+    const row = this.siteDomains.get(domainId);
+    if (!row || row.siteId !== siteId) return null;
+    row.status = 'active';
+    if (!row.verifiedAt) row.verifiedAt = new Date();
+    row.lastCheckedAt = new Date();
+    return { ...row };
+  }
+
+  async touchSiteDomainCheck(siteId, domainId) {
+    const row = this.siteDomains.get(domainId);
+    if (!row || row.siteId !== siteId) return null;
+    row.lastCheckedAt = new Date();
+    return { ...row };
+  }
+
+  async deleteSiteDomain(siteId, domainId) {
+    const row = this.siteDomains.get(domainId);
+    if (!row || row.siteId !== siteId) return null;
+    this.siteDomains.delete(domainId);
+    this.siteDomainsByHostname.delete(row.hostname);
+    return { ...row };
   }
 
   // --- shares ------------------------------------------------------------
@@ -919,6 +1023,7 @@ export class MemoryStore {
     const record = {
       id: row.id,
       name: row.name || '',
+      owner: row.owner || '',
       tokenHash: row.tokenHash,
       tokenHint: row.tokenHint || '',
       scopes: Array.isArray(row.scopes) ? [...row.scopes] : [],

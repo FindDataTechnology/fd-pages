@@ -43,7 +43,7 @@ export function normalizeApiTokenScopes(input) {
 // this check. Unknown admin routes fail closed with the admin scope.
 export function requiredScopesFor(method, pathname) {
   const m = String(method || 'GET').toUpperCase();
-  if (pathname === '/v1/meta' || pathname === '/v1/stats') return [];
+  if (pathname === '/v1/meta' || pathname === '/v1/stats' || pathname === '/v1/auth/whoami') return [];
   if (pathname === '/v1/tokens' || pathname.startsWith('/v1/tokens/')) return ['admin'];
   if (pathname === '/v1/quotas' || pathname.startsWith('/v1/quotas/')) return ['admin'];
   if (pathname === '/v1/gc') return ['admin'];
@@ -68,6 +68,11 @@ export function requiredScopesFor(method, pathname) {
       return m === 'GET' ? ['sites:read'] : ['sites:write'];
     }
     if (rest.startsWith('/deploy-tokens')) return ['sites:write'];
+    if (rest === '/domains' || /^\/domains\/[A-Za-z0-9_]+(?:\/verify)?$/.test(rest)) {
+      if (m === 'GET') return ['sites:read'];
+      return ['sites:write'];
+    }
+    if (rest === '/scan' || rest === '/rescan') return ['sites:write'];
     if (rest.startsWith('/versions/')) {
       return m === 'GET' ? ['sites:read'] : ['sites:write'];
     }

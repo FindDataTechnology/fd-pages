@@ -117,8 +117,8 @@ export function rewriteHtmlUrls(html, token) {
   return rewriteCssUrls(out, token);
 }
 
-export function badgeHtml(token) {
-  const href = `/report?token=${encodeURIComponent(token)}`;
+export function badgeHtml(token, { reportUrl = '/report' } = {}) {
+  const href = `${reportUrl}?token=${encodeURIComponent(token)}`;
   return (
     '<div id="fd-pages-badge" style="position:fixed;right:12px;bottom:12px;z-index:2147483647;' +
     "font:12px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;" +
@@ -128,8 +128,8 @@ export function badgeHtml(token) {
   );
 }
 
-export function injectBadge(html, token) {
-  const badge = badgeHtml(token);
+export function injectBadge(html, token, options = {}) {
+  const badge = badgeHtml(token, options);
   const idx = html.toLowerCase().lastIndexOf('</body>');
   if (idx === -1) return html + badge;
   return html.slice(0, idx) + badge + html.slice(idx);

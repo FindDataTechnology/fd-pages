@@ -64,10 +64,28 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
     return data;
   }
 
-  function siteQuery({ name, spa, ttlHours, label, accessCode, maxViews, slug, title, description, owner, projectId, taskId, source, expiresAt, tags, allowDownload, maxDownloads } = {}) {
+  function sendUpload(pathname, body, contentType, { base64 = false, auth = true } = {}) {
+    if (base64) {
+      const encoded = Buffer.isBuffer(body) ? body.toString('base64') : Buffer.from(String(body ?? ''), 'utf8').toString('base64');
+      return request(pathname, {
+        method: 'POST',
+        body: encoded,
+        contentType: 'text/plain; charset=utf-8',
+        auth,
+        headers: {
+          'X-FD-Pages-Encoding': 'base64',
+          'X-FD-Pages-Content-Type': contentType,
+        },
+      });
+    }
+    return request(pathname, { method: 'POST', body, contentType, auth });
+  }
+
+  function siteQuery({ name, spa, allowIndex, ttlHours, label, accessCode, maxViews, slug, title, description, owner, projectId, taskId, source, expiresAt, tags, allowDownload, maxDownloads } = {}) {
     return buildQuery({
       name,
       spa: spa ? '1' : undefined,
+      allow_index: allowIndex ? '1' : undefined,
       ttl_hours: ttlHours,
       label,
       access_code: accessCode,
@@ -88,35 +106,23 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
 
   return {
     uploadSite(zip, options = {}) {
-      return request(`/v1/sites${siteQuery(options)}`, {
-        method: 'POST',
-        body: zip,
-        contentType: 'application/zip',
-      });
+      const { base64 = false, ...queryOptions } = options;
+      return sendUpload(`/v1/sites${siteQuery(queryOptions)}`, zip, 'application/zip', { base64 });
     },
 
     publish(zip, options = {}) {
-      return request(`/v1/publish${siteQuery(options)}`, {
-        method: 'POST',
-        body: zip,
-        contentType: 'application/zip',
-      });
+      const { base64 = false, ...queryOptions } = options;
+      return sendUpload(`/v1/publish${siteQuery(queryOptions)}`, zip, 'application/zip', { base64 });
     },
 
     uploadHtmlSite(html, options = {}) {
-      return request(`/v1/sites${siteQuery(options)}`, {
-        method: 'POST',
-        body: html,
-        contentType: 'text/html; charset=utf-8',
-      });
+      const { base64 = false, ...queryOptions } = options;
+      return sendUpload(`/v1/sites${siteQuery(queryOptions)}`, html, 'text/html; charset=utf-8', { base64 });
     },
 
     publishHtml(html, options = {}) {
-      return request(`/v1/publish${siteQuery(options)}`, {
-        method: 'POST',
-        body: html,
-        contentType: 'text/html; charset=utf-8',
-      });
+      const { base64 = false, ...queryOptions } = options;
+      return sendUpload(`/v1/publish${siteQuery(queryOptions)}`, html, 'text/html; charset=utf-8', { base64 });
     },
 
     preflightZip(zip, { strict } = {}) {
@@ -156,7 +162,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
 
     updateSite(siteId, patch = {}) {
       const body = {};
-      for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source', 'tags', 'redirects', 'headers', 'suspended']) {
+      for (const key of ['name', 'spa', 'allowIndex', 'owner', 'projectId', 'taskId', 'source', 'tags', 'redirects', 'headers', 'suspended']) {
         if (patch[key] !== undefined) body[key] = patch[key];
       }
       if (patch.suspendReason !== undefined) body.suspend_reason = patch.suspendReason;
@@ -195,28 +201,56 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    uploadVersion(siteId, zip, { note, spa, activate } = {}) {
-      return request(`/v1/sites/${encodeURIComponent(siteId)}/versions${buildQuery({
+    uploadVersion(siteId, zip, { note, spa, activate, base64 = false } = {}) {
+      return sendUpload(`/v1/sites/${encodeURIComponent(siteId)}/versions${buildQuery({
         note,
         spa: spa === undefined ? undefined : (spa ? '1' : '0'),
         activate: activate === undefined ? undefined : (activate ? '1' : '0'),
-      })}`, {
+      })}`, zip, 'application/zip', { base64 });
+    },
+
+    uploadHtmlVersion(siteId, html, { note, spa, activate, base64 = false } = {}) {
+      return sendUpload(`/v1/sites/${encodeURIComponent(siteId)}/versions${buildQuery({
+        note,
+        spa: spa === undefined ? undefined : (spa ? '1' : '0'),
+        activate: activate === undefined ? undefined : (activate ? '1' : '0'),
+      })}`, html, 'text/html; charset=utf-8', { base64 });
+    },
+
+    listDomains(siteId) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/domains`);
+    },
+
+    addDomain(siteId, hostname) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/domains`, {
         method: 'POST',
-        body: zip,
-        contentType: 'application/zip',
+        body: JSON.stringify({ hostname }),
+        contentType: 'application/json',
       });
     },
 
-    uploadHtmlVersion(siteId, html, { note, spa, activate } = {}) {
-      return request(`/v1/sites/${encodeURIComponent(siteId)}/versions${buildQuery({
-        note,
-        spa: spa === undefined ? undefined : (spa ? '1' : '0'),
-        activate: activate === undefined ? undefined : (activate ? '1' : '0'),
-      })}`, {
+    verifyDomain(siteId, domainId) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/domains/${encodeURIComponent(domainId)}/verify`, {
         method: 'POST',
-        body: html,
-        contentType: 'text/html; charset=utf-8',
+        body: '{}',
+        contentType: 'application/json',
       });
+    },
+
+    deleteDomain(siteId, domainId) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/domains/${encodeURIComponent(domainId)}`, { method: 'DELETE' });
+    },
+
+    listAllDomains() {
+      return request('/v1/domains');
+    },
+
+    scanSite(siteId) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/scan`, { method: 'POST', body: '{}', contentType: 'application/json' });
+    },
+
+    whoami() {
+      return request('/v1/auth/whoami');
     },
 
     getSiteManifest(siteId, { version } = {}) {
@@ -397,30 +431,31 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       );
     },
 
-    deployZip(token, zip, { note, spa, activate } = {}) {
+    deployZip(token, zip, { note, spa, activate, base64 = false } = {}) {
       const query = buildQuery({
         note,
         spa: spa === undefined ? undefined : (spa ? '1' : '0'),
         activate: activate === undefined ? undefined : (activate ? '1' : '0'),
       });
-      return request(`/deploy/${encodeURIComponent(token)}${query}`, {
-        method: 'POST',
-        body: zip,
-        contentType: 'application/zip',
-        auth: false,
-      });
+      return sendUpload(`/deploy/${encodeURIComponent(token)}${query}`, zip, 'application/zip', { base64, auth: false });
     },
 
-    deployHtml(token, html, { note, spa, activate } = {}) {
+    deployHtml(token, html, { note, spa, activate, base64 = false } = {}) {
       const query = buildQuery({
         note,
         spa: spa === undefined ? undefined : (spa ? '1' : '0'),
         activate: activate === undefined ? undefined : (activate ? '1' : '0'),
       });
-      return request(`/deploy/${encodeURIComponent(token)}${query}`, {
+      return sendUpload(`/deploy/${encodeURIComponent(token)}${query}`, html, 'text/html; charset=utf-8', { base64, auth: false });
+    },
+
+    deployGit(token, { provider, repo, ref, subdir, note, spa, activate } = {}) {
+      const body = { provider, repo, ref, subdir, note, spa, activate };
+      for (const key of Object.keys(body)) if (body[key] === undefined) delete body[key];
+      return request(`/deploy/${encodeURIComponent(token)}/git`, {
         method: 'POST',
-        body: html,
-        contentType: 'text/html; charset=utf-8',
+        body: JSON.stringify(body),
+        contentType: 'application/json',
         auth: false,
       });
     },
@@ -681,9 +716,10 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return request('/v1/tokens');
     },
 
-    createApiToken({ name, scopes, ttlHours } = {}) {
+    createApiToken({ name, scopes, ttlHours, owner } = {}) {
       const body = { name, scopes };
       if (ttlHours !== undefined) body.ttl_hours = ttlHours;
+      if (owner !== undefined) body.owner = owner;
       return request('/v1/tokens', {
         method: 'POST',
         body: JSON.stringify(body),

@@ -86,7 +86,7 @@ export function makeZip(entries) {
 
 export const TEST_TOKEN = 'test-api-token';
 
-export async function startTestServer(t, configOverrides = {}) {
+export async function startTestServer(t, configOverrides = {}, deps = {}) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'fd-pages-test-'));
   const config = {
     ...loadConfig({
@@ -98,7 +98,7 @@ export async function startTestServer(t, configOverrides = {}) {
     dataDir: dir,
   };
   const store = new MemoryStore();
-  const app = createApp({ store, config, logger: { log() {}, error() {} } });
+  const app = createApp({ store, config, logger: { log() {}, error() {} }, ...deps });
   const server = http.createServer(app.handler);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();

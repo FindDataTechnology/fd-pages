@@ -89,8 +89,8 @@ test('scheduled shares: starts_at visibility, banner injection, validation, batc
   const { baseUrl, store } = await startTestServer(t, { trustProxy: true });
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
-  assert.equal(meta.version, '0.15.0');
-  assert.equal(meta.capabilities.length, 55);
+  assert.equal(meta.version, '0.16.0');
+  assert.equal(meta.capabilities.length, 64);
   for (const cap of ['shares.schedule', 'shares.review_banner', 'webhooks.site_filter', 'sites.version_retention', 'audit.time_range', 'audit.pagination']) {
     assert.ok(meta.capabilities.includes(cap), `missing ${cap}`);
   }
@@ -254,7 +254,7 @@ test('scheduled shares: starts_at visibility, banner injection, validation, batc
   const adminRes = await fetch(`${baseUrl}/admin`);
   assert.equal(adminRes.status, 200);
   const adminHtml = await adminRes.text();
-  assert.ok(adminHtml.includes('v0.15.0'));
+  assert.ok(adminHtml.includes('v0.16.0'));
   assert.ok(adminHtml.includes('<option value="scheduled">待生效</option>'));
   assert.ok(adminHtml.includes('data-action="share-edit"'));
   assert.ok(adminHtml.includes('定时'));

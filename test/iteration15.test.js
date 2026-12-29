@@ -53,8 +53,8 @@ test('v0.15 share max downloads, clone/batch/publish/CSV and download analytics'
   const { baseUrl, store } = await startTestServer(t);
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
-  assert.equal(meta.version, '0.15.0');
-  assert.equal(meta.capabilities.length, 55);
+  assert.equal(meta.version, '0.16.0');
+  assert.equal(meta.capabilities.length, 64);
   for (const cap of ['shares.max_downloads', 'analytics.downloads', 'sites.version_schedule', 'sites.deploy_token_rotate', 'sites.deploy_draft']) {
     assert.ok(meta.capabilities.includes(cap), `missing capability ${cap}`);
   }
@@ -222,7 +222,7 @@ test('v0.15 share max downloads, clone/batch/publish/CSV and download analytics'
 
   // Admin console exposes the new controls/labels and its inline script parses.
   const adminHtml = await (await fetch(`${baseUrl}/admin`)).text();
-  for (const text of ['0.15.0', 'share-max-downloads', '下载上限', '剩余下载', '交付包下载', 'site-schedule', '设置定时发布', '取消定时']) {
+  for (const text of ['0.16.0', 'share-max-downloads', '下载上限', '剩余下载', '交付包下载', 'site-schedule', '设置定时发布', '取消定时']) {
     assert.ok(adminHtml.includes(text), `admin console missing ${text}`);
   }
   const scriptMatch = adminHtml.match(/<script>([\s\S]*?)<\/script>/);
@@ -441,14 +441,14 @@ test('v0.15 config env, meta and admin console v0.15 markers', async (t) => {
   assert.equal(cfg.scheduleIntervalMs, 1234);
   const defaults = loadConfig({ DATABASE_URL: 'postgres://unused', PAGES_API_TOKEN: TEST_TOKEN });
   assert.equal(defaults.scheduleIntervalMs, 5000);
-  assert.equal(defaults.version, '0.15.0');
+  assert.equal(defaults.version, '0.16.0');
   const { baseUrl } = await startTestServer(t);
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
-  assert.equal(meta.version, '0.15.0');
-  assert.equal(meta.capabilities.length, 55);
+  assert.equal(meta.version, '0.16.0');
+  assert.equal(meta.capabilities.length, 64);
   const admin = await (await fetch(`${baseUrl}/admin`)).text();
-  assert.ok(admin.includes('0.15.0'));
+  assert.ok(admin.includes('0.16.0'));
   for (const text of ['share-max-downloads', '下载上限', '剩余下载', '交付包下载', 'site-schedule', '设置定时发布', '取消定时', '定时发布']) {
     assert.ok(admin.includes(text), `missing ${text}`);
   }
@@ -479,10 +479,10 @@ test('CLI v0.15: max-downloads, scheduled version, deploy rotate, draft deploy a
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.15.0');
+  assert.equal(r.stdout.trim(), '0.16.0');
   r = await runCli(['meta', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(JSON.parse(r.stdout).capabilities.length, 55);
+  assert.equal(JSON.parse(r.stdout).capabilities.length, 64);
 
   // Publish with download flags and hit the cap over public HTTP.
   r = await runCli(['publish', htmlPath, '--name', 'cli-v15-pub', '--allow-download', 'on', '--max-downloads', '2', '--json'], env, tmp);

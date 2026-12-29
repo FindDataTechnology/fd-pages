@@ -59,7 +59,7 @@ test('deploy tokens: create/list/revoke, public HTML+zip deploy, expiry, audit a
   const client = createPagesClient({ baseUrl, token: TEST_TOKEN });
 
   const meta = await client.meta();
-  assert.equal(meta.version, '0.15.0');
+  assert.equal(meta.version, '0.16.0');
   for (const cap of ['sites.expire', 'sites.batch', 'sites.deploy_tokens', 'shares.preview', 'shares.qr_png']) {
     assert.ok(meta.capabilities.includes(cap), `meta capabilities include ${cap}`);
   }

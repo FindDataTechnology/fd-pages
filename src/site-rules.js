@@ -177,7 +177,7 @@ function replaceSplat(target, splat) {
   return target.split(':splat').join(encoded);
 }
 
-export function resolveRedirect(rules, requestPath, { ident, search = '' } = {}) {
+export function resolveRedirect(rules, requestPath, { ident, search = '', rootRelative = false } = {}) {
   const pathValue = normalizeRequestPath(requestPath);
   for (const rule of rules || []) {
     const match = matchPattern(rule.from, pathValue);
@@ -185,7 +185,7 @@ export function resolveRedirect(rules, requestPath, { ident, search = '' } = {})
     let destination = rule.to;
     if (match.wildcard) destination = replaceSplat(destination, match.splat);
     let location = destination;
-    if (location.startsWith('/')) {
+    if (location.startsWith('/') && !rootRelative) {
       location = `/p/${ident}${location === '/' ? '/' : location}`;
     }
     if (search && !location.includes('?')) location += search;

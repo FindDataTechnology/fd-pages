@@ -75,6 +75,20 @@ export function loadConfig(env = process.env) {
     scheduleIntervalMs: nonNegativeIntEnv(env.PAGES_SCHEDULE_INTERVAL_MS, 5000),
     trustProxy: env.PAGES_TRUST_PROXY !== '0',
     maxAllowedCidrs: intEnv(env.PAGES_MAX_ALLOWED_CIDRS, 20),
-    version: '0.15.0',
+    // v0.16: custom domains, SEO, content safety scan, large/encoded uploads, git deploys.
+    maxDomainsPerSite: intEnv(env.PAGES_MAX_DOMAINS_PER_SITE, 10),
+    customDomainCnameTarget: String(env.PAGES_CUSTOM_DOMAIN_CNAME_TARGET || 'pages.finddatatech.cloud').trim(),
+    reservedDomainSuffixes: String(env.PAGES_RESERVED_DOMAIN_SUFFIXES || 'finddatatech.cloud')
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean),
+    scanMode: ['off', 'warn', 'block'].includes(String(env.PAGES_SCAN_MODE || 'block').toLowerCase())
+      ? String(env.PAGES_SCAN_MODE || 'block').toLowerCase()
+      : 'block',
+    scanMaxFiles: intEnv(env.PAGES_SCAN_MAX_FILES, 500),
+    scanMaxFileBytes: intEnv(env.PAGES_SCAN_MAX_FILE_BYTES, 1024 * 1024),
+    base64UploadMaxBytes: intEnv(env.PAGES_BASE64_UPLOAD_MAX_BYTES, 25 * 1024 * 1024),
+    gitFetchTimeoutMs: intEnv(env.PAGES_GIT_FETCH_TIMEOUT_MS, 30000),
+    version: '0.16.0',
   };
 }

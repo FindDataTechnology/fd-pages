@@ -72,6 +72,13 @@ export function createScheduleRunner({
           spa: versionRow.spa === null || versionRow.spa === undefined ? null : Boolean(versionRow.spa),
         });
         if (!updated) continue; // cancelled or replaced before this worker claimed it
+        try {
+          await store.updateSite(item.id, {
+            scanStatus: versionRow.scanStatus || 'clean',
+            scanFindings: versionRow.scanFindings || [],
+            scannedAt: versionRow.scannedAt || null,
+          });
+        } catch { /* scan metadata is best-effort; activation already succeeded */ }
         const effectiveSpa = versionRow.spa === null || versionRow.spa === undefined
           ? Boolean(updated.spa)
           : Boolean(versionRow.spa);

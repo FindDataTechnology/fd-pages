@@ -5,6 +5,7 @@ export const newShareId = () => `sh_${crypto.randomBytes(8).toString('hex')}`;
 export const newReportId = () => `rep_${crypto.randomBytes(8).toString('hex')}`;
 export const newVersionId = () => `ver_${crypto.randomBytes(8).toString('hex')}`;
 export const newDeployTokenId = () => `dpt_${crypto.randomBytes(8).toString('hex')}`;
+export const newSiteDomainId = () => `dom_${crypto.randomBytes(8).toString('hex')}`;
 export const newApiTokenId = () => `tok_${crypto.randomBytes(8).toString('hex')}`;
 export const newApiToken = () => `fda_${crypto.randomBytes(24).toString('base64url')}`;
 export const newWebhookId = () => `wh_${crypto.randomBytes(8).toString('hex')}`;
@@ -38,6 +39,10 @@ export function serializeSite(row) {
     taskId: row.taskId || '',
     source: row.source || '',
     tags: Array.isArray(row.tags) ? row.tags.map((tag) => String(tag)) : [],
+    allowIndex: Boolean(row.allowIndex),
+    scanStatus: row.scanStatus || 'clean',
+    scanFindings: Array.isArray(row.scanFindings) ? row.scanFindings : [],
+    scannedAt: iso(row.scannedAt),
     expiresAt: iso(row.expiresAt),
     expired: Boolean(row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()),
     suspended: Boolean(row.suspendedAt),
@@ -64,6 +69,9 @@ export function serializeSiteVersion(row, currentVersion) {
     totalBytes: Number(row.totalBytes ?? 0),
     note: row.note || '',
     spa: row.spa === null || row.spa === undefined ? null : Boolean(row.spa),
+    scanStatus: row.scanStatus || 'clean',
+    scanFindings: Array.isArray(row.scanFindings) ? row.scanFindings : [],
+    scannedAt: iso(row.scannedAt),
     isCurrent: Number(row.version ?? 0) === Number(currentVersion ?? 0),
     createdAt: iso(row.createdAt),
   };
@@ -154,6 +162,7 @@ export function serializeApiToken(row, { includeToken = false, token = null } = 
   const out = {
     id: row.id,
     name: row.name || '',
+    owner: row.owner || '',
     hint: row.tokenHint || '',
     scopes: Array.isArray(row.scopes) ? row.scopes.map((scope) => String(scope)) : [],
     active,
@@ -210,5 +219,19 @@ export function serializeWebhookDelivery(row) {
     updatedAt: iso(row.updatedAt),
     deliveredAt: iso(row.deliveredAt),
     payload: row.payload ?? null,
+  };
+}
+
+export function serializeSiteDomain(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    siteId: row.siteId,
+    hostname: row.hostname,
+    status: row.status || 'pending',
+    verified: Boolean(row.verifiedAt),
+    verifiedAt: iso(row.verifiedAt),
+    lastCheckedAt: iso(row.lastCheckedAt),
+    createdAt: iso(row.createdAt),
   };
 }

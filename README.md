@@ -1,15 +1,18 @@
-# fd-pages — 受控页面分享服务
+# fd-pages — 受控页面分享与静态站点托管服务
 
 `https://pages.finddatatech.cloud/p/<token>/`
 
-用户把自己 / AI harness 做好的静态页面（zip 包）上传后，平台生成一个不可猜测的路径型分享链接。
-链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
+用户把自己 / AI harness 做好的静态页面（zip 包）上传后，平台生成一个不可猜测的路径型分享链接；
+也可以绑定自定义域名（v0.16，DNS TXT 验证 + Host 路由，HTTPS 需边缘激活）作为站点入口。
+分享链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
 页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
-## 能力边界（v0.15）
+## 能力边界（v0.16）
 
 - 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
-- 只支持**平台自有域名下的路径型链接**，不提供用户自绑域名。
+- 支持**平台自有域名下的路径型链接**，并支持**自定义域名绑定**（v0.16）：DNS TXT 归属验证、Host 路由、每站点最多 10 个；公网 HTTPS 证书仍由平台边缘人工激活（API 如实返回 `tls.status=edge_activation_required`，详见 `docs/CUSTOM_DOMAINS.md`）。
+- 搜索引擎收录开关 `allow_index` 仅对已验证自定义域名生效；平台 `/p/<ident>/` 分享链接保持强制 `noindex` 且根 `robots.txt` 禁止抓取。
+- 稳定性、CDN/HA/备份边界见 `docs/STABILITY.md`；动态 ERP / 店铺运行时不在本服务范围，见 `docs/RUNTIME_BOUNDARY.md`。
 - 分享支持下载次数上限 `max_downloads`（独立于 `max_views`，按日记录下载量）；站点版本支持定时发布（后台 worker 自动激活）；部署令牌支持轮换与草稿部署。
 - 单机存储：数据目录 `PAGES_DATA_DIR`（生产为 PVC），状态在共享 PostgreSQL 的 `fd_pages` 库（role `fd_pages`，与平台其他组件共用同一 PG 实例，逻辑隔离）。
 - 管理 API 认证：根令牌 `Authorization: Bearer $PAGES_API_TOKEN`（全权），以及数据库持久化的作用域 API 令牌（`fda_` 前缀，默认管理作用域、可选 TTL、可轮换/撤销，库里只存 SHA-256 哈希与末 6 位 `hint`）；受访问口令保护的分享在解锁后下发限定到 `/p/<token>` 路径的 `HttpOnly` + `SameSite=Lax` Cookie（不用于任何管理操作）。
@@ -81,6 +84,13 @@
 - v0.15 部署令牌轮换与草稿部署：`POST /v1/sites/<siteId>/deploy-tokens/<tokenId>/rotate` 生成新明文 `fdp_` token 与 hint，旧 token 立即失效，审计 `deploy_token.rotate`（仅记录 previousHint/hint，不记录明文；不存在 404 `deploy_token_not_found`、已撤销 409 `deploy_token_revoked`、hash 冲突 409 `token_taken`）；`POST /deploy/<token>` 新增 `activate=0`（默认激活；非法 400 `invalid_activate`），响应与 `deploy_token.use` 审计带 `activated`，草稿部署不切换当前版本。
 - v0.15 管理控制台与工具：管理台站点列表显示 `定时 vN @ ...`，站点详情新增「设置定时发布」/「取消定时」按钮（`site-schedule`/`site-unschedule`），分享行与详情展示下载上限/剩余下载并提供「下载上限」按钮（`share-max-downloads`），分析面板新增「交付包下载」总计/每日下载列；SDK 新增 `scheduleVersion` / `cancelScheduledVersion` / `rotateDeployToken`，`createShare`/`updateShare`/`batchShares`/`cloneShare` 支持 `maxDownloads`，`deployHtml`/`deployZip` 支持 `activate:false`；CLI 新增 `version schedule <siteId> <version> <activateAt> [--json]`、`version unschedule <siteId> [--json]`、`deploy-token rotate <siteId> <tokenId> [--json]`，`deploy --no-activate`，`publish --max-downloads`、`share create|update --max-downloads N|none`、`share clone` 与 `analytics` 展示下载数据；`/v1/meta` 版本 `0.15.0`，capabilities 增补 `shares.max_downloads` / `analytics.downloads` / `sites.version_schedule` / `sites.deploy_token_rotate` / `sites.deploy_draft` 共 55 项，limits 新增 `maxShareMaxDownloads:1000000`。
 
+- v0.16 自定义域名与 SEO：新增 `pages_site_domains` 表与 `GET /v1/domains`、`GET/POST /v1/sites/<siteId>/domains`、`POST /v1/sites/<siteId>/domains/<domainId>/verify`、`DELETE /v1/sites/<siteId>/domains/<domainId>`；hostname 规范化小写去端口/IDNA，每站点上限 `PAGES_MAX_DOMAINS_PER_SITE`（默认 10），拒绝保留后缀 `finddatatech.cloud`（`400 reserved_hostname`），全局唯一（`409 domain_taken`）；创建返回 TXT 记录 `_fd-pages-verify.<hostname>` = `fd-pages-verify=<token>` 与 CNAME 目标 `pages.finddatatech.cloud`（`PAGES_CUSTOM_DOMAIN_CNAME_TARGET` 可覆盖）；验证通过 DNS TXT，未验证 409 `domain_not_verified`；`status=active`（已验证）且 Host 命中时根路径直接服务站点当前版本（SPA、根相对 redirect、自定义 404、ETag、Range、HEAD；非 GET/HEAD 405；暂停站点 410），HTML 注入绝对地址举报 badge（`token=site:<siteId>`）；站点 `allow_index=true` 时自定义域名响应移除 `X-Robots-Tag` 且无自定义 `robots.txt` 时输出允许抓取规则，默认仍 `noindex`；域名响应 `tls:{mode:'platform_edge',status:'pending_domain_verification'|'edge_activation_required',note}` 如实提示边缘激活；Webhook 事件新增 `site.domain.created/verified/deleted`（共 15 项）；详见 `docs/CUSTOM_DOMAINS.md`。
+- v0.16 内容安全扫描：新增 `src/content-scan.js` 与 `PAGES_SCAN_MODE`（`off|warn|block`，默认 `block`）、`PAGES_SCAN_MAX_FILES`（500）、`PAGES_SCAN_MAX_FILE_BYTES`（1MB）；上传/版本上传/发布/Git 部署时扫描危险扩展名、外部 action 密码表单、`data:text/html;base64`、`eval(atob/unescape(...))`、`document.write(unescape(...))`、钱包助记词/私钥采集组合；命中在 `block` 模式返回 `422 content_blocked` 并写审计 `site.scan_blocked`（不产生站点/版本），`warn` 模式允许但标记 `scanStatus=flagged`；preflight 返回 `securityScan`，`strict=1` 且 flagged 时 `ok=false` 并追加 `content_blocked`；支持 `POST /v1/sites/<siteId>/scan` / `rescan` 重扫当前版本并更新 `scanStatus/scanFindings/scannedAt`；站点/版本响应含 `scanStatus/scanFindings/scannedAt`。
+- v0.16 租户/owner 作用域：`pages_api_tokens.owner`、`POST /v1/tokens` 支持 `owner`；新增 `GET /v1/auth/whoami` 返回 `{auth:{root,id,name,owner,scopes}}`；owner-bound 令牌访问全局端点（stats/tokens/quotas/webhooks/audit/reports/domains 等）返回 403 `forbidden_owner_scope`，列表/创建/发布强制注入 owner，参数指定其他 owner 返回 403 `forbidden_owner`，跨 owner 站点/分享/域名返回 404，analytics 必须带自有 `site_id`（否则 403 `owner_scope_required`），禁止将站点转移给其他 owner。
+- v0.16 WAF 兼容 base64 上传：`Content-Type: text/plain` + `X-FD-Pages-Encoding: base64` + `X-FD-Pages-Content-Type: application/zip|text/html` 接收任意上传端点（含 deploy 令牌部署），上限 `PAGES_BASE64_UPLOAD_MAX_BYTES`（默认 25MB，取站点上限较小值），流式解码校验，非法 `400 invalid_base64`、缺少内容类型 `400 invalid_upload`、超限 `413 too_large`；管理台与 CLI 遇公网 WAF 无 JSON 的 403 自动改走 base64 重试。
+- v0.16 Git 部署：`POST /deploy/<token>/git`，JSON `{provider:'github'|'gitee', repo:'owner/name', ref?, branch?, subdir?, spa?, activate?, note?}`，服务端拉取对应仓库 archive zip（超时 `PAGES_GIT_FETCH_TIMEOUT_MS` 默认 30s，可注入 `fetchImpl`），解压/子目录抽取/内容扫描后创建版本（`activate` 默认 true），写审计 `deploy_token.use`（via=git）；错误码 `invalid_provider/invalid_repo/invalid_ref/invalid_subdir/subdir_not_found`(400)、`git_fetch_failed`(502)、`content_blocked`(422)。
+- v0.16 管理控制台与工具：管理台 v0.16 上传增加「允许搜索引擎收录」、收录开关、重新扫描、自定义域名列表/TXT 指引/TLS 状态/添加验证删除、令牌 owner 输入；SDK 新增 `listDomains/addDomain/verifyDomain/deleteDomain/listAllDomains/scanSite/whoami/deployGit` 并支持 base64 上传与 `allowIndex`；CLI v0.16 新增 `whoami`、`scan`、`domain list [--all]` / `add` / `verify` / `delete`、`deploy-git`、`--allow-index/--no-index`、`--base64`、`tokens create --owner`；`/v1/meta` 版本 `0.16.0`，capabilities 增补 `sites.custom_domains` / `sites.domain_verify` / `sites.allow_index` / `content.safety_scan` / `sites.rescan` / `sites.git_deploy` / `uploads.base64` / `api_tokens.owner_scope` / `auth.whoami` 共 64 项，limits 增补 `maxDomainsPerSite:10` / `scanMode` / `scanMaxFiles:500` / `scanMaxFileBytes:1048576` / `base64UploadMaxBytes:26214400` / `gitFetchTimeoutMs:30000`。
+
 ## 环境变量
 
 | 变量 | 必填 | 默认 | 说明 |
@@ -122,6 +132,14 @@
 | `PAGES_MAX_API_TOKENS` | 否 | `50` | 活跃（未撤销且未过期）作用域 API 令牌数量上限 |
 | `PAGES_API_TOKEN_MAX_TTL_HOURS` | 否 | `8760` | 创建 API 令牌时可选 `ttl_hours` 的最大值（默认 365 天） |
 | `PAGES_MAX_ALLOWED_CIDRS` | 否 | `20` | 单个分享可配置的 IP/CIDR 白名单条数上限 |
+
+| `PAGES_MAX_DOMAINS_PER_SITE` | 否 | `10` | 单站点自定义域名数量上限 |
+| `PAGES_CUSTOM_DOMAIN_CNAME_TARGET` | 否 | `pages.finddatatech.cloud` | 自定义域名 CNAME 建议目标 |
+| `PAGES_SCAN_MODE` | 否 | `block` | 上传内容安全扫描模式 `off`/`warn`/`block` |
+| `PAGES_SCAN_MAX_FILES` | 否 | `500` | 内容安全扫描最多检查文件数 |
+| `PAGES_SCAN_MAX_FILE_BYTES` | 否 | `1048576` | 内容安全扫描单文件上限（1MB） |
+| `PAGES_BASE64_UPLOAD_MAX_BYTES` | 否 | `26214400` | base64 上传解码后大小上限（25MB） |
+| `PAGES_GIT_FETCH_TIMEOUT_MS` | 否 | `30000` | Git archive 拉取超时（毫秒） |
 
 ## API
 
@@ -775,6 +793,7 @@ v0.5.0 本地验证：`npm test` 35 pass + 1 skip（含新增 `test/iteration5.t
 - 部署清单：`fd-infra-deploy/all-services/prod/fd-pages.yaml`（ns `fd-prod`，NodePort 31924，PVC `fd-pages-data`，Secret `fd-pages-env` 在集群内单独维护；`PAGES_ALERT_WEBHOOK_URL` 引用 `mattermost-alert-webhook` 的 `url` 键）。
 - 边缘：`pages.finddatatech.cloud` A → 103.236.89.212，雷池 site 31 加域并重签 SAN 证书，cheap1 Caddy 增加 `pages.finddatatech.cloud:8080` → 各节点 `:31924`。
 - 健康检查：`GET /healthz`。
+- v0.16 文档：自定义域名与边缘激活见 `docs/CUSTOM_DOMAINS.md`；全球访问/HA/备份边界见 `docs/STABILITY.md`；动态 ERP/店铺运行时边界见 `docs/RUNTIME_BOUNDARY.md`。
 - v0.15.0 本地验证：`npm test` 89 pass + 2 skip（共 91 tests；新增 `test/iteration15.test.js` 5 项覆盖最大下载次数与 410/HEAD/清算/克隆/批量/CSV 26 列/发布 query/分析 downloads/GC 日下载清理、版本定时发布校验与自动激活/覆盖/取消/删除/保留/失败审计、部署令牌轮换旧 token 失效与草稿部署、配置 env 与管理台 v0.15 文案/脚本语法（含 served HTML 保留 /^\d+$/ 版本号正则转义回归断言）、CLI 全部 v0.15 子命令；`test/pg-store.test.js` 扩展旧库迁移与新增 1 项 v0.15 PG 专测：最大下载原子计数与按日下载 upsert、定时激活条件更新与旧库迁移、部署令牌轮换及 `token_taken`），真实 PG 临时库 `fd_pages_test` 跑通 2 pass，临时库已删除。
 - v0.14.0 本地验证：`npm test` 84 pass + 1 skip（PG，85 tests），新增 `test/iteration14.test.js` 4 项覆盖交付包下载（开关/非法值/当前版本与固定版本 ZIP/HEAD 不计数/不消耗访问次数/口令解锁保留 next=download/CIDR/定时 404/暂停 410/CSV 24 列/stats 与 metrics/管理台文案）、分享克隆（策略复制/默认与覆盖 label/slug/ttl_hours/默认剩余有效期/固定版本与 banner 生效/定时克隆/撤销与参数校验/审计 share.clone/Webhook share.created clonedFrom）、批量 `set_access` 支持 `banner_text`+`allow_download`（校验前置/逐项失败/清空/组合定时/审计最终值）、CLI `--allow-download` 与 `share clone`；`test/pg-store.test.js` 对 v0.14 新列 `pages_shares.allow_download/download_count`、`recordDownload`、`listAllShares` 字段与旧表原地迁移验证在真实 PG 临时库 `fd_pages_test` 跑通（1 pass），临时库已删除。
 - 生产状态（2026-12-29，v0.15.0）：已部署 `fd-prod/fd-pages` v0.15.0（最终代码 `50be6b8`，镜像 `sha-50be6b8`，部署仓 gitee/main 与 GitHub origin/main 提交 `82a63e78`），`https://pages.finddatatech.cloud/healthz` 与 `/v1/meta` 返回 `0.15.0`，capabilities 55 项、limits `maxShareMaxDownloads=1000000`/`maxShareMaxViews=1000000`；首发镜像 `sha-63c80c8`（部署提交 `076ed8d5`）上线后管理台验收发现服务端 HTML 中定时发布版本号正则被模板转义为 `/^d+$/`，修复提交 `50be6b8` 重新出片/同步并部署（部署提交 `82a63e78`），`ci`/`image` 成功；ArgoCD `all-services-prod` 最终为 `Synced Healthy`（revision `82a63e78`，operationState `Succeeded`，finishedAt `2026-12-29T13:46:49Z`），`fd-pages` Deployment 1/1 Running（Pod `fd-pages-89f4c59b9-9jp7s`，镜像 `sha-50be6b8`，0 重启）；`PgStore.init()` 已自动应用 v0.15 DDL：`pages_shares.max_downloads INTEGER`、`pages_sites.scheduled_version INTEGER`、`pages_sites.scheduled_activate_at TIMESTAMPTZ`、新表 `pages_share_daily_downloads`（`share_id,day,downloads`，PK(share_id,day) 与 `pages_share_daily_downloads_day_idx` 索引），生产库 `public` 共 15 张表。

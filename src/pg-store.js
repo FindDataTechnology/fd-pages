@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS pages_sites (
   tags JSONB NOT NULL DEFAULT '[]'::jsonb,
   suspended_at TIMESTAMPTZ,
   suspend_reason TEXT NOT NULL DEFAULT '',
+  allow_index BOOLEAN NOT NULL DEFAULT false,
+  scan_status TEXT NOT NULL DEFAULT 'clean',
+  scan_findings JSONB NOT NULL DEFAULT '[]'::jsonb,
+  scan_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
@@ -41,6 +45,10 @@ ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS headers JSONB NOT NULL DEFAULT 
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS suspend_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS allow_index BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS scan_status TEXT NOT NULL DEFAULT 'clean';
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS scan_findings JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS scan_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS pages_sites_tags_idx ON pages_sites USING GIN (tags);
 CREATE INDEX IF NOT EXISTS pages_sites_created_idx ON pages_sites (created_at DESC);
 CREATE INDEX IF NOT EXISTS pages_sites_owner_idx ON pages_sites (owner);
@@ -58,10 +66,16 @@ CREATE TABLE IF NOT EXISTS pages_site_versions (
   total_bytes BIGINT NOT NULL DEFAULT 0,
   note TEXT NOT NULL DEFAULT '',
   spa BOOLEAN,
+  scan_status TEXT NOT NULL DEFAULT 'clean',
+  scan_findings JSONB NOT NULL DEFAULT '[]'::jsonb,
+  scan_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (site_id, version)
 );
 ALTER TABLE pages_site_versions ADD COLUMN IF NOT EXISTS spa BOOLEAN;
+ALTER TABLE pages_site_versions ADD COLUMN IF NOT EXISTS scan_status TEXT NOT NULL DEFAULT 'clean';
+ALTER TABLE pages_site_versions ADD COLUMN IF NOT EXISTS scan_findings JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE pages_site_versions ADD COLUMN IF NOT EXISTS scan_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS pages_site_versions_site_idx ON pages_site_versions (site_id, version DESC);
 
 CREATE TABLE IF NOT EXISTS pages_shares (
@@ -117,6 +131,18 @@ CREATE TABLE IF NOT EXISTS pages_deploy_tokens (
   revoked_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS pages_deploy_tokens_site_idx ON pages_deploy_tokens (site_id);
+
+CREATE TABLE IF NOT EXISTS pages_site_domains (
+  id TEXT PRIMARY KEY,
+  site_id TEXT NOT NULL REFERENCES pages_sites(id) ON DELETE CASCADE,
+  hostname TEXT NOT NULL UNIQUE,
+  verification_token TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  verified_at TIMESTAMPTZ,
+  last_checked_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS pages_site_domains_site_idx ON pages_site_domains (site_id);
 
 CREATE TABLE IF NOT EXISTS pages_share_daily_views (
   share_id TEXT NOT NULL REFERENCES pages_shares(id) ON DELETE CASCADE,
@@ -221,11 +247,13 @@ CREATE TABLE IF NOT EXISTS pages_api_tokens (
   token_hash TEXT NOT NULL UNIQUE,
   token_hint TEXT NOT NULL DEFAULT '',
   scopes JSONB NOT NULL DEFAULT '[]'::jsonb,
+  owner TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   expires_at TIMESTAMPTZ,
   last_used_at TIMESTAMPTZ,
   revoked_at TIMESTAMPTZ
 );
+ALTER TABLE pages_api_tokens ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS pages_api_tokens_hash_idx ON pages_api_tokens (token_hash);
 CREATE INDEX IF NOT EXISTS pages_api_tokens_created_idx ON pages_api_tokens (created_at DESC);
 
@@ -240,15 +268,16 @@ CREATE TABLE IF NOT EXISTS pages_owner_quotas (
 
 const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa,
   current_version AS "currentVersion", max_versions AS "maxVersions", scheduled_version AS "scheduledVersion", scheduled_activate_at AS "scheduledActivateAt", owner, project_id AS "projectId", task_id AS "taskId", source,
-  expires_at AS "expiresAt", redirects, headers, tags, suspended_at AS "suspendedAt", suspend_reason AS "suspendReason", created_at AS "createdAt"`;
-const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, spa, created_at AS "createdAt"`;
+  expires_at AS "expiresAt", redirects, headers, tags, suspended_at AS "suspendedAt", suspend_reason AS "suspendReason", allow_index AS "allowIndex", scan_status AS "scanStatus", scan_findings AS "scanFindings", scan_at AS "scannedAt", created_at AS "createdAt"`;
+const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, spa, scan_status AS "scanStatus", scan_findings AS "scanFindings", scan_at AS "scannedAt", created_at AS "createdAt"`;
 const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, title, description, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt", allowed_cidrs AS "allowedCidrs", pinned_version AS "pinnedVersion", starts_at AS "startsAt", banner_text AS "bannerText", allow_download AS "allowDownload", download_count AS "downloadCount", max_downloads AS "maxDownloads"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
 const DEPLOY_TOKEN_COLS = `id, site_id AS "siteId", token_hint AS "tokenHint", label, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
 const AUDIT_COLS = `id, at, action, subject_type AS "subjectType", subject_id AS "subjectId", detail`;
 const WEBHOOK_COLS = `id, url, description, events, secret, enabled, site_ids AS "siteIds", created_at AS "createdAt", updated_at AS "updatedAt"`;
 const WEBHOOK_DELIVERY_COLS = `id, webhook_id AS "webhookId", event, payload, status, attempts, last_status_code AS "lastStatusCode", last_error AS "lastError", next_attempt_at AS "nextAttemptAt", created_at AS "createdAt", updated_at AS "updatedAt", delivered_at AS "deliveredAt"`;
-const API_TOKEN_COLS = `id, name, token_hint AS "tokenHint", scopes, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
+const API_TOKEN_COLS = `id, name, owner, token_hint AS "tokenHint", scopes, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
+const DOMAIN_COLS = `id, site_id AS "siteId", hostname, verification_token AS "verificationToken", status, verified_at AS "verifiedAt", last_checked_at AS "lastCheckedAt", created_at AS "createdAt"`;
 const OWNER_QUOTA_COLS = `owner, max_sites AS "maxSites", max_total_bytes AS "maxTotalBytes", max_shares AS "maxShares", updated_at AS "updatedAt"`;
 
 const USAGE_BYTES_SQL = `(
@@ -300,8 +329,8 @@ export class PgStore {
   // --- sites -------------------------------------------------------------
   async createSite(site) {
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, current_version, max_versions, owner, project_id, task_id, source, expires_at, redirects, headers, tags)
-       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING ${SITE_COLS}`,
+      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, current_version, max_versions, owner, project_id, task_id, source, expires_at, redirects, headers, tags, allow_index, scan_status, scan_findings, scan_at)
+       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20) RETURNING ${SITE_COLS}`,
       [
         site.id,
         site.name,
@@ -319,6 +348,10 @@ export class PgStore {
         JSON.stringify(Array.isArray(site.redirects) ? site.redirects : []),
         JSON.stringify(Array.isArray(site.headers) ? site.headers : []),
         JSON.stringify(Array.isArray(site.tags) ? site.tags : []),
+        Boolean(site.allowIndex),
+        site.scanStatus || 'clean',
+        JSON.stringify(Array.isArray(site.scanFindings) ? site.scanFindings : []),
+        site.scannedAt || null,
       ],
     );
     return rows[0];
@@ -386,12 +419,16 @@ export class PgStore {
       tags: 'tags',
       suspendedAt: 'suspended_at',
       suspendReason: 'suspend_reason',
+      allowIndex: 'allow_index',
+      scanStatus: 'scan_status',
+      scanFindings: 'scan_findings',
+      scannedAt: 'scan_at',
     };
     const sets = [];
     const params = [];
     for (const [key, col] of Object.entries(cols)) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) {
-        const value = ['redirects', 'headers', 'tags'].includes(key)
+        const value = ['redirects', 'headers', 'tags', 'scanFindings'].includes(key)
           ? JSON.stringify(Array.isArray(patch[key]) ? patch[key] : [])
           : patch[key];
         params.push(value);
@@ -535,9 +572,9 @@ export class PgStore {
   async createSiteVersion(v) {
     const spa = v.spa === undefined || v.spa === null ? null : Boolean(v.spa);
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_site_versions (id, site_id, version, sha256, file_count, total_bytes, note, spa)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ${VERSION_COLS}`,
-      [v.id, v.siteId, Number(v.version), v.sha256, v.fileCount, v.totalBytes, v.note || '', spa],
+      `INSERT INTO pages_site_versions (id, site_id, version, sha256, file_count, total_bytes, note, spa, scan_status, scan_findings, scan_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11) RETURNING ${VERSION_COLS}`,
+      [v.id, v.siteId, Number(v.version), v.sha256, v.fileCount, v.totalBytes, v.note || '', spa, v.scanStatus || 'clean', JSON.stringify(Array.isArray(v.scanFindings) ? v.scanFindings : []), v.scannedAt || null],
     );
     return rows[0];
   }
@@ -562,6 +599,99 @@ export class PgStore {
     const { rows } = await this.pool.query(
       `DELETE FROM pages_site_versions WHERE site_id = $1 AND version = $2 RETURNING id, site_id AS "siteId", version`,
       [siteId, Number(version)],
+    );
+    return rows[0] || null;
+  }
+
+  // --- site custom domains ------------------------------------------------
+  async createSiteDomain(row) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO pages_site_domains (id, site_id, hostname, verification_token, status)
+         VALUES ($1, $2, $3, $4, 'pending') RETURNING ${DOMAIN_COLS}`,
+        [row.id, row.siteId, row.hostname, row.verificationToken],
+      );
+      return rows[0];
+    } catch (err) {
+      if (err && err.code === '23505') {
+        const out = new Error('hostname is already bound to another site');
+        out.code = 'domain_taken';
+        throw out;
+      }
+      throw err;
+    }
+  }
+
+  async listSiteDomains(siteId) {
+    const { rows } = await this.pool.query(
+      `SELECT ${DOMAIN_COLS} FROM pages_site_domains WHERE site_id = $1 ORDER BY created_at ASC, id ASC`,
+      [siteId],
+    );
+    return rows;
+  }
+
+  async listAllSiteDomains() {
+    const { rows } = await this.pool.query(
+      `SELECT ${DOMAIN_COLS} FROM pages_site_domains ORDER BY created_at DESC, id DESC`,
+    );
+    return rows;
+  }
+
+  async getSiteDomain(siteId, domainId) {
+    const { rows } = await this.pool.query(
+      `SELECT ${DOMAIN_COLS} FROM pages_site_domains WHERE site_id = $1 AND id = $2`,
+      [siteId, domainId],
+    );
+    return rows[0] || null;
+  }
+
+  async getSiteDomainById(domainId) {
+    const { rows } = await this.pool.query(
+      `SELECT ${DOMAIN_COLS} FROM pages_site_domains WHERE id = $1`,
+      [domainId],
+    );
+    return rows[0] || null;
+  }
+
+  async getSiteDomainByHostname(hostname) {
+    const { rows } = await this.pool.query(
+      `SELECT ${DOMAIN_COLS} FROM pages_site_domains WHERE hostname = $1`,
+      [hostname],
+    );
+    return rows[0] || null;
+  }
+
+  async getActiveSiteDomainByHostname(hostname) {
+    const { rows } = await this.pool.query(
+      `SELECT ${DOMAIN_COLS} FROM pages_site_domains WHERE hostname = $1 AND status = 'active' AND verified_at IS NOT NULL`,
+      [hostname],
+    );
+    return rows[0] || null;
+  }
+
+  async markSiteDomainVerified(siteId, domainId) {
+    const { rows } = await this.pool.query(
+      `UPDATE pages_site_domains
+       SET status = 'active', verified_at = COALESCE(verified_at, now()), last_checked_at = now()
+       WHERE site_id = $1 AND id = $2 RETURNING ${DOMAIN_COLS}`,
+      [siteId, domainId],
+    );
+    return rows[0] || null;
+  }
+
+  async touchSiteDomainCheck(siteId, domainId) {
+    const { rows } = await this.pool.query(
+      `UPDATE pages_site_domains SET last_checked_at = now()
+       WHERE site_id = $1 AND id = $2 RETURNING ${DOMAIN_COLS}`,
+      [siteId, domainId],
+    );
+    return rows[0] || null;
+  }
+
+  async deleteSiteDomain(siteId, domainId) {
+    const { rows } = await this.pool.query(
+      `DELETE FROM pages_site_domains WHERE site_id = $1 AND id = $2 RETURNING ${DOMAIN_COLS}`,
+      [siteId, domainId],
     );
     return rows[0] || null;
   }
@@ -1261,11 +1391,12 @@ export class PgStore {
   // --- scoped API tokens -------------------------------------------------
   async createApiToken(row) {
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_api_tokens (id, name, token_hash, token_hint, scopes, expires_at)
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6) RETURNING ${API_TOKEN_COLS}`,
+      `INSERT INTO pages_api_tokens (id, name, owner, token_hash, token_hint, scopes, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7) RETURNING ${API_TOKEN_COLS}`,
       [
         row.id,
         row.name || '',
+        row.owner || '',
         row.tokenHash,
         row.tokenHint || '',
         JSON.stringify(Array.isArray(row.scopes) ? row.scopes : []),

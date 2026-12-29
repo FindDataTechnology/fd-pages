@@ -1,8 +1,12 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import net from 'node:net';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+
 import { pipeline } from 'node:stream/promises';
+import { domainToASCII } from 'node:url';
 
 import {
   newApiToken,
@@ -12,6 +16,7 @@ import {
   newReportId,
   newShareId,
   newShareToken,
+  newSiteDomainId,
   newSiteId,
   newVersionId,
   newWebhookId,
@@ -22,6 +27,7 @@ import {
   serializeReport,
   serializeShare,
   serializeSite,
+  serializeSiteDomain,
   serializeSiteVersion,
   serializeWebhook,
   serializeWebhookDelivery,
@@ -73,6 +79,7 @@ import {
 import { analyzeSiteDir } from './preflight.js';
 import { diffVersionDirs } from './version-diff.js';
 import { buildSiteManifest } from './site-manifest.js';
+import { scanSiteDir, summarizeScanFindings } from './content-scan.js';
 import QRCode from 'qrcode';
 import {
   contentTypeFor,
@@ -307,6 +314,94 @@ async function saveBodyToFile(req, filePath, maxBytes) {
   return { size, sha256: hash.digest('hex') };
 }
 
+async function saveStreamToFile(stream, filePath, maxBytes, { base64 = false } = {}) {
+  let size = 0;
+  const hash = crypto.createHash('sha256');
+  function decodePart(text) {
+    if (!text) return null;
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text) || (text.length % 4 !== 0)) {
+      throw new HttpError(400, 'invalid_base64', 'request body is not valid base64');
+    }
+    const buf = Buffer.from(text, 'base64');
+    size += buf.length;
+    if (size > maxBytes) throw new HttpError(413, 'too_large', 'decoded upload exceeds size limit');
+    hash.update(buf);
+    return buf;
+  }
+  await pipeline(
+    stream,
+    async function* (source) {
+      if (!base64) {
+        for await (const chunk of source) {
+          size += chunk.length;
+          if (size > maxBytes) throw new HttpError(413, 'too_large', 'site bundle exceeds size limit');
+          hash.update(chunk);
+          yield chunk;
+        }
+        return;
+      }
+      let pending = '';
+      for await (const chunk of source) {
+        pending += chunk.toString('ascii').replace(/\s+/g, '');
+        if (!/^[A-Za-z0-9+/=]*$/.test(pending)) {
+          throw new HttpError(400, 'invalid_base64', 'request body is not valid base64');
+        }
+        const take = pending.length - (pending.length % 4);
+        if (take >= 4) {
+          const part = pending.slice(0, take);
+          pending = pending.slice(take);
+          const buf = decodePart(part);
+          if (buf) yield buf;
+        }
+      }
+      if (pending) {
+        const buf = decodePart(pending);
+        if (buf) yield buf;
+      }
+    },
+    fs.createWriteStream(filePath, { flags: 'wx', mode: 0o600 }),
+  );
+  return { size, sha256: hash.digest('hex') };
+}
+
+function normalizeHostnameInput(raw) {
+  let value = String(raw || '').trim().toLowerCase();
+  if (!value) return null;
+  if (value.includes('://') || value.includes('/') || value.includes('?') || value.includes('#') || value.includes('@')) return null;
+  if (value.includes(':')) {
+    // Allow a trailing :port only for convenience; stored hostnames never include it.
+    const idx = value.lastIndexOf(':');
+    const port = value.slice(idx + 1);
+    if (/^\d+$/.test(port)) value = value.slice(0, idx);
+    else return null;
+  }
+  if (value.endsWith('.')) value = value.slice(0, -1);
+  const ascii = domainToASCII(value);
+  if (!ascii || ascii.length > 253) return null;
+  const labels = ascii.split('.');
+  if (labels.length < 2) return null;
+  for (const label of labels) {
+    if (!label || label.length > 63) return null;
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return null;
+  }
+  if (net.isIP(ascii)) return null;
+  if (ascii === 'localhost' || ascii.endsWith('.localhost')) return null;
+  return ascii;
+}
+
+function hostnameFromHostHeader(rawHeader) {
+  const first = String(rawHeader || '').split(',')[0].trim().toLowerCase();
+  if (!first) return '';
+  // IPv6 literals in Host headers are bracketed: [::1]:8080
+  if (first.startsWith('[')) {
+    const end = first.indexOf(']');
+    return end === -1 ? '' : first.slice(1, end);
+  }
+  const idx = first.lastIndexOf(':');
+  if (idx !== -1 && /^\d+$/.test(first.slice(idx + 1))) return first.slice(0, idx);
+  return first;
+}
+
 function shareUrl(config, token, slug = null) {
   return `${config.publicBaseUrl}/p/${slug || token}/`;
 }
@@ -325,6 +420,25 @@ function shareView(config, row, nowMs = Date.now()) {
 function deployTokenView(config, row, { token = null } = {}) {
   const out = serializeDeployToken(row, { includeToken: Boolean(token), token });
   if (token) out.deployUrl = `${config.publicBaseUrl}/deploy/${token}`;
+  return out;
+}
+
+function siteDomainView(config, row) {
+  const out = serializeSiteDomain(row);
+  out.verification = {
+    txtName: `_fd-pages-verify.${row.hostname}`,
+    txtValue: `fd-pages-verify=${row.verificationToken}`,
+    cnameName: row.hostname,
+    cnameTarget: config.customDomainCnameTarget,
+  };
+  out.url = row.status === 'active' ? `https://${row.hostname}/` : null;
+  out.tls = {
+    mode: 'platform_edge',
+    status: row.status === 'active' ? 'edge_activation_required' : 'pending_domain_verification',
+    note: row.status === 'active'
+      ? 'DNS ownership verified. Before public HTTPS traffic can reach this hostname, point its CNAME at the target above and ensure the platform edge has a certificate/SAN for it.'
+      : 'Verify DNS ownership first; TLS activation happens after the domain becomes active.',
+  };
   return out;
 }
 
@@ -947,7 +1061,7 @@ function unlockHtml(token, error = '', bannerText = '', next = '') {
 
 // ---------------------------------------------------------------------------
 
-export function createApp({ store, config, logger = console }) {
+export function createApp({ store, config, logger = console, dnsResolver = dns, fetchImpl = globalThis.fetch }) {
   const processStartedAt = Date.now();
   const dataDir = path.resolve(config.dataDir);
   const sitesDir = path.join(dataDir, 'sites');
@@ -1083,6 +1197,13 @@ export function createApp({ store, config, logger = console }) {
     } else if (scopesRequired) {
       throw new HttpError(400, 'invalid_scopes', 'scopes is required');
     }
+    let owner = '';
+    if (Object.prototype.hasOwnProperty.call(body, 'owner') && body.owner !== null && body.owner !== '') {
+      if (typeof body.owner !== 'string' || !body.owner.trim() || body.owner.trim().length > 120) {
+        throw new HttpError(400, 'invalid_owner', 'owner must be 1-120 characters');
+      }
+      owner = body.owner.trim();
+    }
     let expiresAt = null;
     if (Object.prototype.hasOwnProperty.call(body, 'ttl_hours') && body.ttl_hours !== null) {
       const raw = body.ttl_hours;
@@ -1092,13 +1213,13 @@ export function createApp({ store, config, logger = console }) {
       }
       expiresAt = new Date(Date.now() + hours * 3600 * 1000);
     }
-    return { name, scopes, expiresAt };
+    return { name, owner, scopes, expiresAt };
   }
 
   async function authenticateAdmin(req, method, pathname) {
     const authHeader = req.headers.authorization;
     if (tokenMatches(authHeader, config.apiToken)) {
-      return { root: true, id: 'root', name: 'root', scopes: ['admin'] };
+      return { root: true, id: 'root', name: 'root', owner: '', scopes: ['admin'] };
     }
     const raw = bearerToken(authHeader);
     if (!raw) throw new HttpError(401, 'unauthorized', 'missing or invalid bearer token');
@@ -1113,7 +1234,7 @@ export function createApp({ store, config, logger = console }) {
       throw new HttpError(403, 'forbidden', `api token lacks required scope: ${required.join(', ')}`);
     }
     await store.touchApiToken(row.id).catch(() => {});
-    return { root: false, id: row.id, name: row.name, scopes: Array.isArray(row.scopes) ? row.scopes : [] };
+    return { root: false, id: row.id, name: row.name, owner: row.owner || '', scopes: Array.isArray(row.scopes) ? row.scopes : [] };
   }
 
   const gc = createGcRunner({ store, config, sitesDir, tmpDir, logger, audit });
@@ -1140,8 +1261,18 @@ export function createApp({ store, config, logger = console }) {
     }
   }
 
-  async function receiveUpload(req) {
-    const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  async function receiveUpload(req, { scan = true } = {}) {
+    let contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    const encoded = String(req.headers['x-fd-pages-encoding'] || '').trim().toLowerCase() === 'base64';
+    let decodedLimit = null;
+    if (encoded) {
+      const originalType = String(req.headers['x-fd-pages-content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (!originalType) {
+        throw new HttpError(400, 'invalid_upload', 'X-FD-Pages-Content-Type is required for base64 uploads');
+      }
+      contentType = originalType;
+      decodedLimit = Math.min(config.maxSiteBytes, config.base64UploadMaxBytes || (25 * 1024 * 1024));
+    }
     const allowedZip = new Set(['application/zip', 'application/x-zip-compressed', 'application/octet-stream']);
     const isHtml = contentType === 'text/html';
     if (!isHtml && !allowedZip.has(contentType)) {
@@ -1156,6 +1287,12 @@ export function createApp({ store, config, logger = console }) {
       throw new HttpError(429, 'rate_limited', 'too many uploads from this address, try again later');
     }
 
+    const readToFile = async (filePath, maxBytes) => saveStreamToFile(req, filePath, maxBytes, { base64: encoded });
+    const maybeScan = async (stageDir) => {
+      if (!scan || config.scanMode === 'off') return null;
+      return scanSiteDir(stageDir, config);
+    };
+
     await ensureDirs();
     if (isHtml) {
       const tmpBase = path.join(tmpDir, `html-${crypto.randomBytes(8).toString('hex')}`);
@@ -1163,14 +1300,15 @@ export function createApp({ store, config, logger = console }) {
       const indexFile = path.join(stageDir, 'index.html');
       try {
         await fsp.mkdir(stageDir, { recursive: true });
-        const maxBytes = Math.min(config.maxSiteBytes, config.maxFileBytes);
-        const { size, sha256 } = await saveBodyToFile(req, indexFile, maxBytes);
+        const maxBytes = Math.min(config.maxSiteBytes, config.maxFileBytes, encoded ? decodedLimit : Infinity);
+        const { size, sha256 } = await readToFile(indexFile, maxBytes);
         if (size === 0) throw new HttpError(400, 'empty_site', 'uploaded HTML document is empty');
         return {
           stageDir,
           sha256,
           fileCount: 1,
           totalBytes: size,
+          scan: await maybeScan(stageDir),
           async cleanup() {
             await fsp.rm(tmpBase, { recursive: true, force: true }).catch(() => {});
           },
@@ -1184,7 +1322,8 @@ export function createApp({ store, config, logger = console }) {
     const tmpZip = path.join(tmpDir, `upload-${crypto.randomBytes(8).toString('hex')}.zip`);
     let extracted = null;
     try {
-      const { sha256 } = await saveBodyToFile(req, tmpZip, config.maxSiteBytes);
+      const maxZipBytes = encoded ? decodedLimit : config.maxSiteBytes;
+      const { sha256 } = await readToFile(tmpZip, maxZipBytes);
       try {
         extracted = await extractZip(tmpZip, {
           workRoot: tmpDir,
@@ -1208,6 +1347,7 @@ export function createApp({ store, config, logger = console }) {
         sha256,
         fileCount,
         totalBytes,
+        scan: await maybeScan(stageDir),
         async cleanup() {
           await fsp.rm(tmpBase, { recursive: true, force: true }).catch(() => {});
           await fsp.unlink(tmpZip).catch(() => {});
@@ -1220,6 +1360,20 @@ export function createApp({ store, config, logger = console }) {
     }
   }
 
+  async function enforceUploadScan(upload, { siteId = null, action = 'upload', extra = {} } = {}) {
+    const scan = upload.scan;
+    if (!scan || scan.status !== 'flagged') return scan;
+    if (config.scanMode === 'block') {
+      await audit('site.scan_blocked', siteId ? 'site' : 'system', siteId || action, {
+        action,
+        findings: scan.findings.slice(0, 20),
+        ...extra,
+      });
+      throw new HttpError(422, 'content_blocked', `content blocked by safety scan: ${summarizeScanFindings(scan.findings)}`);
+    }
+    return scan;
+  }
+
   async function ingestSite(req, url) {
     const usageBefore = await store.getUsage();
     if (usageBefore.sites >= config.maxSites) {
@@ -1228,12 +1382,14 @@ export function createApp({ store, config, logger = console }) {
     let name = String(url.searchParams.get('name') || 'untitled').trim().slice(0, 120);
     if (!name) name = 'untitled';
     const spa = ['1', 'true'].includes(String(url.searchParams.get('spa') || '').toLowerCase());
+    const allowIndex = ['1', 'true', 'yes'].includes(String(url.searchParams.get('allow_index') || url.searchParams.get('allowIndex') || '').toLowerCase());
     const meta = parseSiteMeta(url.searchParams);
     await assertOwnerQuota(meta.owner, { additionalSites: 1 });
     const expiresAt = parseSiteExpiresAt(url.searchParams.get('expires_at'));
     const upload = await receiveUpload(req);
     const siteId = newSiteId();
     try {
+      const scan = await enforceUploadScan(upload, { action: 'site.create', extra: { name } });
       const usageAfter = await store.getUsage();
       if (usageAfter.bytes + upload.totalBytes > config.maxTotalBytes) {
         throw new HttpError(429, 'quota_exceeded', 'site storage quota exceeded');
@@ -1251,6 +1407,10 @@ export function createApp({ store, config, logger = console }) {
           fileCount: upload.fileCount,
           totalBytes: upload.totalBytes,
           spa,
+          allowIndex,
+          scanStatus: scan?.status || 'clean',
+          scanFindings: scan?.findings || [],
+          scannedAt: scan ? new Date() : null,
           currentVersion: 1,
           expiresAt,
           ...meta,
@@ -1264,6 +1424,9 @@ export function createApp({ store, config, logger = console }) {
           totalBytes: upload.totalBytes,
           note: '',
           spa: Boolean(spa),
+          scanStatus: scan?.status || 'clean',
+          scanFindings: scan?.findings || [],
+          scannedAt: scan ? new Date() : null,
         });
       } catch (err) {
         await store.deleteSite(siteId).catch(() => {});
@@ -1275,6 +1438,8 @@ export function createApp({ store, config, logger = console }) {
         fileCount: upload.fileCount,
         totalBytes: upload.totalBytes,
         spa,
+        allowIndex,
+        scanStatus: scan?.status || 'clean',
         currentVersion: 1,
         ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}),
         ...meta,
@@ -1313,7 +1478,7 @@ export function createApp({ store, config, logger = console }) {
     }
   }
 
-  async function createVersionFromUpload(req, site, url, { auditExtra = {}, forceActivate = false } = {}) {
+  async function createVersionFromUpload(req, site, url, { auditExtra = {}, forceActivate = false, upload: providedUpload = null } = {}) {
     const note = String(url.searchParams.get('note') || '').trim().slice(0, 200);
     const rawSpa = url.searchParams.get('spa');
     const spaProvided = rawSpa !== null && rawSpa !== '';
@@ -1327,12 +1492,18 @@ export function createApp({ store, config, logger = console }) {
         throw new HttpError(400, 'invalid_activate', 'activate must be 1 or 0');
       }
     }
-    const upload = await receiveUpload(req);
+    const upload = providedUpload || await receiveUpload(req);
     let committedDir = null;
     let versionRow = null;
     let versionNumber = null;
     let cancelledSchedule = null;
+    let uploadScan = null;
     try {
+      uploadScan = await enforceUploadScan(upload, {
+        siteId: site.id,
+        action: 'site.version.create',
+        extra: { note },
+      });
       const usage = await store.getUsage();
       if (usage.bytes + upload.totalBytes > config.maxTotalBytes) {
         throw new HttpError(429, 'quota_exceeded', 'site storage quota exceeded');
@@ -1414,6 +1585,9 @@ export function createApp({ store, config, logger = console }) {
           totalBytes: upload.totalBytes,
           note,
           spa,
+          scanStatus: uploadScan?.status || 'clean',
+          scanFindings: uploadScan?.findings || [],
+          scannedAt: uploadScan ? new Date() : null,
         });
         if (activate) {
           if (site.scheduledVersion !== null && site.scheduledVersion !== undefined) {
@@ -1433,6 +1607,11 @@ export function createApp({ store, config, logger = console }) {
           if (Boolean(updated.spa) !== spa) {
             updated = await store.updateSite(site.id, { spa });
           }
+          updated = await store.updateSite(site.id, {
+            scanStatus: uploadScan?.status || 'clean',
+            scanFindings: uploadScan?.findings || [],
+            scannedAt: uploadScan ? new Date() : null,
+          }) || updated;
           if (cancelledSchedule) {
             updated = await store.updateSite(site.id, { scheduledVersion: null, scheduledActivateAt: null });
           }
@@ -1458,6 +1637,7 @@ export function createApp({ store, config, logger = console }) {
         note,
         spa,
         activated: activate,
+        scanStatus: uploadScan?.status || 'clean',
         ...(cancelledSchedule ? { cancelledSchedule } : {}),
         ...auditExtra,
       });
@@ -1471,6 +1651,7 @@ export function createApp({ store, config, logger = console }) {
         note,
         spa,
         activated: activate,
+        scanStatus: uploadScan?.status || 'clean',
         ...(cancelledSchedule ? { cancelledSchedule } : {}),
         ...auditExtra,
       });
@@ -1489,6 +1670,223 @@ export function createApp({ store, config, logger = console }) {
       version: serializeSiteVersion(result.versionRow, result.site.currentVersion),
       activated: result.activated,
     });
+  }
+
+  async function measureDirectory(dir) {
+    let fileCount = 0;
+    let totalBytes = 0;
+    async function visit(current) {
+      const entries = await fsp.readdir(current, { withFileTypes: true });
+      for (const entry of entries) {
+        const full = path.join(current, entry.name);
+        if (entry.isDirectory()) await visit(full);
+        else if (entry.isFile()) {
+          const st = await fsp.stat(full);
+          fileCount += 1;
+          totalBytes += st.size;
+        }
+      }
+    }
+    await visit(dir);
+    return { fileCount, totalBytes };
+  }
+
+  async function handleDeployGit(req, res, token, url) {
+    const tokenHash = hashDeployToken(token);
+    const tokenRow = await store.getDeployTokenByHash(tokenHash);
+    const nowMs = Date.now();
+    if (!tokenRow || tokenRow.revokedAt || (tokenRow.expiresAt && new Date(tokenRow.expiresAt).getTime() <= nowMs)) {
+      throw new HttpError(401, 'invalid_deploy_token', 'invalid or expired deploy token');
+    }
+    const site = await store.getSite(tokenRow.siteId);
+    if (!site) throw new HttpError(401, 'invalid_deploy_token', 'invalid or expired deploy token');
+    if (isSiteExpired(site, nowMs)) throw new HttpError(410, 'site_expired', 'site has expired');
+    if (isSiteSuspended(site)) throw new HttpError(410, 'site_suspended', 'site is suspended');
+
+    const body = await readJsonBody(req, 32 * 1024);
+    const provider = String(body.provider || 'github').trim().toLowerCase();
+    if (!['github', 'gitee'].includes(provider)) {
+      throw new HttpError(400, 'invalid_provider', 'provider must be github or gitee');
+    }
+    const repo = String(body.repo || '').trim();
+    if (!/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(repo) || repo.includes('..')) {
+      throw new HttpError(400, 'invalid_repo', 'repo must be owner/name');
+    }
+    const ref = String(body.ref || body.branch || 'main').trim();
+    if (!/^[A-Za-z0-9._/-]{1,160}$/.test(ref) || ref.startsWith('/') || ref.endsWith('/') || ref.includes('..') || ref.includes('//')) {
+      throw new HttpError(400, 'invalid_ref', 'ref must be a branch, tag, or commit');
+    }
+    const rawSubdir = typeof body.subdir === 'string' ? body.subdir.trim() : '';
+    const subdir = rawSubdir.replace(/^\/+|\/+$/g, '');
+    if (subdir.length > 200 || (subdir && subdir.split('/').some((seg) => !seg || seg === '.' || seg === '..'))) {
+      throw new HttpError(400, 'invalid_subdir', 'subdir must be a safe relative directory path');
+    }
+    const deployUrl = new URL('http://git.local/deploy');
+    for (const key of ['note', 'spa', 'activate']) {
+      const q = url.searchParams.get(key);
+      if (q !== null && q !== '') deployUrl.searchParams.set(key, q);
+    }
+    if (body.note !== undefined) deployUrl.searchParams.set('note', String(body.note ?? ''));
+    if (body.spa !== undefined) {
+      if (typeof body.spa !== 'boolean') throw new HttpError(400, 'invalid_spa', 'spa must be a boolean');
+      deployUrl.searchParams.set('spa', body.spa ? '1' : '0');
+    }
+    if (body.activate !== undefined) {
+      if (typeof body.activate !== 'boolean') throw new HttpError(400, 'invalid_activate', 'activate must be a boolean');
+      deployUrl.searchParams.set('activate', body.activate ? '1' : '0');
+    }
+
+    const refPath = ref.split('/').map((part) => encodeURIComponent(part)).join('/');
+    const archiveUrl = provider === 'github'
+      ? `https://github.com/${repo}/archive/${refPath}.zip`
+      : `https://gitee.com/${repo}/repository/archive/${refPath}.zip`;
+    if (typeof fetchImpl !== 'function') throw new HttpError(500, 'git_fetch_unavailable', 'fetch is not available');
+    await ensureDirs();
+    const tmpZip = path.join(tmpDir, `git-${crypto.randomBytes(8).toString('hex')}.zip`);
+    let extracted = null;
+    let subTmpBase = null;
+    let upload = null;
+    try {
+      let response;
+      try {
+        response = await fetchImpl(archiveUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: AbortSignal.timeout(Number(config.gitFetchTimeoutMs) || 30000),
+          headers: {
+            'User-Agent': `fd-pages-git-deploy/${config.version}`,
+            Accept: 'application/zip, application/octet-stream;q=0.9, */*;q=0.1',
+          },
+        });
+      } catch (err) {
+        throw new HttpError(502, 'git_fetch_failed', `could not fetch repository archive: ${err?.message || 'network error'}`);
+      }
+      if (!response || !response.ok) {
+        throw new HttpError(502, 'git_fetch_failed', `repository archive fetch failed (${response?.status || 'no response'})`);
+      }
+      const hash = crypto.createHash('sha256');
+      let size = 0;
+      const handle = await fsp.open(tmpZip, 'w', 0o600);
+      try {
+        if (response.body && typeof response.body.getReader === 'function') {
+          const reader = response.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = Buffer.from(value);
+            size += chunk.length;
+            if (size > config.maxSiteBytes) throw new HttpError(413, 'too_large', 'site bundle exceeds size limit');
+            hash.update(chunk);
+            await handle.write(chunk);
+          }
+        } else {
+          const chunk = Buffer.from(await response.arrayBuffer());
+          size = chunk.length;
+          if (size > config.maxSiteBytes) throw new HttpError(413, 'too_large', 'site bundle exceeds size limit');
+          hash.update(chunk);
+          await handle.write(chunk);
+        }
+      } finally {
+        await handle.close();
+      }
+      if (size === 0) throw new HttpError(502, 'git_fetch_failed', 'repository archive is empty');
+      const sha256 = hash.digest('hex');
+      try {
+        extracted = await extractZip(tmpZip, {
+          workRoot: tmpDir,
+          limits: {
+            maxSiteBytes: config.maxSiteBytes,
+            maxFiles: config.maxFiles,
+            maxFileBytes: config.maxFileBytes,
+          },
+        });
+      } catch (err) {
+        if (err instanceof ZipError) {
+          const [status, code] = ZIP_ERROR_MAP[err.code] || [400, 'invalid_zip'];
+          throw new HttpError(status, code, err.message);
+        }
+        throw err;
+      }
+      let stageDir = extracted.stageDir;
+      let cleanupBase = extracted.tmpBase;
+      if (subdir) {
+        const subPath = path.resolve(stageDir, ...subdir.split('/'));
+        if (subPath !== stageDir && !subPath.startsWith(stageDir + path.sep)) {
+          throw new HttpError(400, 'invalid_subdir', 'subdir escapes the repository archive');
+        }
+        let st;
+        try {
+          st = await fsp.stat(subPath);
+        } catch {
+          throw new HttpError(400, 'subdir_not_found', `subdir "${subdir}" was not found in the archive`);
+        }
+        if (!st.isDirectory()) throw new HttpError(400, 'subdir_not_found', `subdir "${subdir}" is not a directory`);
+        subTmpBase = path.join(tmpDir, `git-sub-${crypto.randomBytes(8).toString('hex')}`);
+        const newStage = path.join(subTmpBase, 'site');
+        await fsp.mkdir(subTmpBase, { recursive: true });
+        await fsp.rename(subPath, newStage);
+        stageDir = newStage;
+        cleanupBase = subTmpBase;
+      }
+      const measured = await measureDirectory(stageDir);
+      if (measured.fileCount <= 0) throw new HttpError(400, 'empty_site', 'repository archive contains no files');
+      if (measured.totalBytes > config.maxSiteBytes) throw new HttpError(413, 'too_large', 'site bundle exceeds size limit');
+      const scan = config.scanMode === 'off' ? null : await scanSiteDir(stageDir, config);
+      upload = {
+        stageDir,
+        sha256,
+        fileCount: measured.fileCount,
+        totalBytes: measured.totalBytes,
+        scan,
+        async cleanup() {
+          const bases = new Set([cleanupBase, subTmpBase, extracted?.tmpBase].filter(Boolean));
+          for (const base of bases) await fsp.rm(base, { recursive: true, force: true }).catch(() => {});
+          await fsp.unlink(tmpZip).catch(() => {});
+        },
+      };
+      const result = await createVersionFromUpload(null, site, deployUrl, {
+        auditExtra: {
+          via: 'deploy_token_git',
+          deployTokenId: tokenRow.id,
+          provider,
+          repo,
+          ref,
+          subdir,
+          archiveHost: new URL(archiveUrl).host,
+        },
+        upload,
+      });
+      upload = null;
+      await store.touchDeployToken(tokenRow.id).catch(() => {});
+      await audit('deploy_token.use', 'deploy_token', tokenRow.id, {
+        siteId: site.id,
+        version: result.versionNumber,
+        sha256: result.versionRow.sha256,
+        fileCount: result.versionRow.fileCount,
+        totalBytes: result.versionRow.totalBytes,
+        note: result.versionRow.note || '',
+        activated: Boolean(result.activated),
+        via: 'git',
+        provider,
+        repo,
+        ref,
+        subdir,
+      });
+      return sendJson(res, 201, {
+        ok: true,
+        site: serializeSite(result.site),
+        version: serializeSiteVersion(result.versionRow, result.site.currentVersion),
+        activated: Boolean(result.activated),
+        source: { provider, repo, ref, subdir, archiveUrl },
+      });
+    } finally {
+      if (upload) await upload.cleanup().catch(() => {});
+      else {
+        if (subTmpBase) await fsp.rm(subTmpBase, { recursive: true, force: true }).catch(() => {});
+        if (extracted?.tmpBase) await fsp.rm(extracted.tmpBase, { recursive: true, force: true }).catch(() => {});
+        await fsp.unlink(tmpZip).catch(() => {});
+      }
+    }
   }
 
   async function handleDeploy(req, res, token, url) {
@@ -1548,6 +1946,11 @@ export function createApp({ store, config, logger = console }) {
     if (row.spa !== null && row.spa !== undefined && Boolean(updated.spa) !== Boolean(row.spa)) {
       updated = await store.updateSite(siteId, { spa: Boolean(row.spa) });
     }
+    updated = await store.updateSite(siteId, {
+      scanStatus: row.scanStatus || 'clean',
+      scanFindings: row.scanFindings || [],
+      scannedAt: row.scannedAt || null,
+    }) || updated;
     let cancelledSchedule = null;
     if (site.scheduledVersion !== null && site.scheduledVersion !== undefined) {
       cancelledSchedule = {
@@ -2058,9 +2461,14 @@ export function createApp({ store, config, logger = console }) {
 
     let siteId = null;
     if (token) {
-      let share = await store.getShareByToken(token).catch(() => null);
-      if (!share && SLUG_RE.test(token)) share = await store.getShareBySlug(token).catch(() => null);
-      siteId = share?.siteId || null;
+      if (token.startsWith('site:')) {
+        const reportedSite = await store.getSite(token.slice('site:'.length)).catch(() => null);
+        siteId = reportedSite?.id || null;
+      } else {
+        let share = await store.getShareByToken(token).catch(() => null);
+        if (!share && SLUG_RE.test(token)) share = await store.getShareBySlug(token).catch(() => null);
+        siteId = share?.siteId || null;
+      }
     }
     const row = await store.createReport({
       id: newReportId(),
@@ -2093,16 +2501,78 @@ export function createApp({ store, config, logger = console }) {
     });
   }
 
+  async function enforceOwnerBoundary(req, res, method, pathname, url, auth) {
+    const owner = auth && !auth.root ? String(auth.owner || '') : '';
+    if (!owner) return true;
+    if (pathname === '/v1/meta' || pathname === '/v1/auth/whoami' || pathname === '/v1/sites/preflight') return true;
+    if (/^\/v1\/(?:tokens|quotas|webhooks|audit|reports|gc)(?:\/|$)/.test(pathname)
+      || pathname === '/v1/stats'
+      || pathname === '/v1/domains') {
+      sendError(res, 403, 'forbidden_owner_scope', 'this endpoint is not available to owner-scoped API tokens');
+      return false;
+    }
+    if (pathname === '/v1/analytics/sites') {
+      sendError(res, 403, 'forbidden_owner_scope', 'owner-scoped API tokens must query analytics with a site_id');
+      return false;
+    }
+    if (pathname.startsWith('/v1/analytics/')) {
+      const siteId = url.searchParams.get('site_id');
+      if (!siteId) {
+        sendError(res, 403, 'owner_scope_required', 'owner-scoped API tokens must pass site_id for analytics');
+        return false;
+      }
+      const site = await store.getSite(siteId);
+      if (!site || String(site.owner || '') !== owner) {
+        sendError(res, 404, 'site_not_found', 'site not found');
+        return false;
+      }
+    }
+    if (['/v1/sites', '/v1/sites/export.csv', '/v1/shares', '/v1/shares/export.csv', '/v1/publish'].includes(pathname)) {
+      const requested = url.searchParams.get('owner');
+      if (requested !== null && requested !== '' && requested !== owner) {
+        sendError(res, 403, 'forbidden_owner', 'owner-scoped API token cannot act on another owner');
+        return false;
+      }
+      const forceOwner = pathname === '/v1/publish'
+        || (method === 'GET' && ['/v1/sites', '/v1/sites/export.csv', '/v1/shares', '/v1/shares/export.csv'].includes(pathname))
+        || (pathname === '/v1/sites' && method === 'POST');
+      if (forceOwner) url.searchParams.set('owner', owner);
+    }
+    const siteMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)(?:\/|$)/.exec(pathname);
+    if (siteMatch && !['preflight', 'batch', 'export.csv'].includes(siteMatch[1])) {
+      const site = await store.getSite(siteMatch[1]);
+      if (!site || String(site.owner || '') !== owner) {
+        sendError(res, 404, 'site_not_found', 'site not found');
+        return false;
+      }
+    }
+    return true;
+  }
+
   async function handleAdmin(req, res, method, pathname, url) {
+    let auth;
     try {
-      await authenticateAdmin(req, method, pathname);
+      auth = await authenticateAdmin(req, method, pathname);
     } catch (err) {
       if (err instanceof HttpError && err.status === 401) {
         return sendError(res, 401, err.code, err.message, { 'WWW-Authenticate': 'Bearer' });
       }
       throw err;
     }
+    req.fdPagesAuth = auth;
+    if (!(await enforceOwnerBoundary(req, res, method, pathname, url, auth))) return;
 
+    if (pathname === '/v1/auth/whoami' && method === 'GET') {
+      return sendJson(res, 200, {
+        auth: {
+          root: Boolean(auth.root),
+          id: auth.id,
+          name: auth.name,
+          owner: auth.owner || '',
+          scopes: auth.scopes || [],
+        },
+      });
+    }
     if (pathname === '/v1/meta' && method === 'GET') {
       return sendJson(res, 200, {
         name: 'fd-pages',
@@ -2164,6 +2634,15 @@ export function createApp({ store, config, logger = console }) {
           'upload.html',
           'unlock.json',
           'range',
+          'sites.custom_domains',
+          'sites.domain_verify',
+          'sites.allow_index',
+          'content.safety_scan',
+          'sites.rescan',
+          'sites.git_deploy',
+          'uploads.base64',
+          'api_tokens.owner_scope',
+          'auth.whoami',
         ],
         webhookEvents: WEBHOOK_EVENTS,
         limits: {
@@ -2192,6 +2671,10 @@ export function createApp({ store, config, logger = console }) {
           maxApiTokens: config.maxApiTokens,
           apiTokenMaxTtlHours: config.apiTokenMaxTtlHours,
           maxSuspendReasonLength: MAX_SUSPEND_REASON,
+          maxDomainsPerSite: config.maxDomainsPerSite,
+          customDomainCnameTarget: config.customDomainCnameTarget,
+          scanMode: config.scanMode,
+          base64UploadMaxBytes: config.base64UploadMaxBytes,
         },
       });
     }
@@ -2217,6 +2700,7 @@ export function createApp({ store, config, logger = console }) {
       const row = await store.createApiToken({
         id: newApiTokenId(),
         name: input.name,
+        owner: input.owner || '',
         tokenHash: crypto.createHash('sha256').update(raw).digest('hex'),
         tokenHint: raw.slice(-6),
         scopes: input.scopes,
@@ -2224,6 +2708,7 @@ export function createApp({ store, config, logger = console }) {
       });
       await audit('api_token.create', 'api_token', row.id, {
         name: row.name,
+        owner: row.owner || '',
         scopes: row.scopes,
         hint: row.tokenHint,
         ...(row.expiresAt ? { expiresAt: new Date(row.expiresAt).toISOString() } : {}),
@@ -2459,8 +2944,21 @@ export function createApp({ store, config, logger = console }) {
       const upload = await receiveUpload(req);
       try {
         const report = await analyzeSiteDir(upload.stageDir, { strict });
+        const securityScan = upload.scan || { status: 'clean', findings: [], scannedFiles: 0, scannedBytes: 0, truncated: false };
+        const securityBlocked = strict && securityScan.status === 'flagged';
+        const errors = [...report.errors];
+        if (securityBlocked) {
+          errors.push({
+            code: 'content_blocked',
+            file: securityScan.findings[0]?.file || '',
+            message: `content blocked by safety scan: ${summarizeScanFindings(securityScan.findings)}`,
+          });
+        }
         const payload = {
           ...report,
+          ok: Boolean(report.ok) && !securityBlocked,
+          errors,
+          securityScan,
           upload: {
             sha256: upload.sha256,
             fileCount: upload.fileCount,
@@ -2475,6 +2973,7 @@ export function createApp({ store, config, logger = console }) {
           errors: payload.errors.length,
           warnings: payload.warnings.length,
           brokenLinks: payload.summary.brokenLinks,
+          scanStatus: securityScan.status,
         });
         return sendJson(res, 200, payload);
       } finally {
@@ -2498,6 +2997,15 @@ export function createApp({ store, config, logger = console }) {
         }
         const id = raw.trim();
         if (!ids.includes(id)) ids.push(id);
+      }
+      const batchAuthOwner = req.fdPagesAuth && !req.fdPagesAuth.root ? String(req.fdPagesAuth.owner || '') : '';
+      if (batchAuthOwner) {
+        for (const siteId of ids) {
+          const ownedSite = await store.getSite(siteId);
+          if (!ownedSite || String(ownedSite.owner || '') !== batchAuthOwner) {
+            return sendError(res, 404, 'site_not_found', 'site not found');
+          }
+        }
       }
       let expiresAt = null;
       let batchTags = null;
@@ -2729,6 +3237,16 @@ export function createApp({ store, config, logger = console }) {
         }
         const id = raw.trim();
         if (!ids.includes(id)) ids.push(id);
+      }
+      const shareBatchAuthOwner = req.fdPagesAuth && !req.fdPagesAuth.root ? String(req.fdPagesAuth.owner || '') : '';
+      if (shareBatchAuthOwner) {
+        for (const shareId of ids) {
+          const shareRow = await store.getShareById(shareId);
+          const shareSite = shareRow ? await store.getSite(shareRow.siteId) : null;
+          if (!shareRow || !shareSite || String(shareSite.owner || '') !== shareBatchAuthOwner) {
+            return sendError(res, 404, 'share_not_found', 'share not found');
+          }
+        }
       }
       let ttlHours = null;
       if (action === 'renew') {
@@ -3468,16 +3986,136 @@ export function createApp({ store, config, logger = console }) {
       return;
     }
 
+    if (pathname === '/v1/domains' && method === 'GET') {
+      const rows = await store.listAllSiteDomains();
+      const domains = [];
+      for (const row of rows) {
+        const site = await store.getSite(row.siteId);
+        domains.push({ ...siteDomainView(config, row), siteName: site?.name || '' });
+      }
+      return sendJson(res, 200, { domains, total: domains.length });
+    }
+    const siteDomainsMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/domains$/.exec(pathname);
+    if (siteDomainsMatch && method === 'GET') {
+      const site = await store.getSite(siteDomainsMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const rows = await store.listSiteDomains(site.id);
+      return sendJson(res, 200, { domains: rows.map((row) => siteDomainView(config, row)), total: rows.length });
+    }
+    if (siteDomainsMatch && method === 'POST') {
+      const site = await store.getSite(siteDomainsMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const body = await readJsonBody(req, 16 * 1024);
+      const hostname = normalizeHostnameInput(body.hostname);
+      if (!hostname) return sendError(res, 400, 'invalid_hostname', 'hostname must be a valid DNS hostname without scheme or path');
+      const platformHost = (() => { try { return new URL(config.publicBaseUrl).hostname.toLowerCase(); } catch { return ''; } })();
+      if (hostname === platformHost || config.reservedDomainSuffixes.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`))) {
+        return sendError(res, 400, 'reserved_hostname', 'hostname belongs to a reserved platform domain');
+      }
+      const existingDomains = await store.listSiteDomains(site.id);
+      if (existingDomains.length >= config.maxDomainsPerSite) {
+        return sendError(res, 429, 'domain_limit', `custom domain limit reached (${config.maxDomainsPerSite})`);
+      }
+      const taken = await store.getSiteDomainByHostname(hostname);
+      if (taken) return sendError(res, 409, 'domain_taken', 'hostname is already bound to another site');
+      let row;
+      try {
+        row = await store.createSiteDomain({
+          id: newSiteDomainId(),
+          siteId: site.id,
+          hostname,
+          verificationToken: crypto.randomBytes(16).toString('hex'),
+        });
+      } catch (err) {
+        if (err && err.code === 'domain_taken') {
+          return sendError(res, 409, 'domain_taken', 'hostname is already bound to another site');
+        }
+        throw err;
+      }
+      await audit('site.domain.create', 'site', site.id, { domainId: row.id, hostname: row.hostname });
+      await emitEvent('site.domain.created', { siteId: site.id, domain: siteDomainView(config, row) });
+      return sendJson(res, 201, { domain: siteDomainView(config, row) });
+    }
+    const siteDomainVerifyMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/domains\/([A-Za-z0-9_]+)\/verify$/.exec(pathname);
+    if (siteDomainVerifyMatch && method === 'POST') {
+      const site = await store.getSite(siteDomainVerifyMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const domain = await store.getSiteDomain(site.id, siteDomainVerifyMatch[2]);
+      if (!domain) return sendError(res, 404, 'domain_not_found', 'custom domain not found');
+      if (domain.status === 'active' && domain.verifiedAt) {
+        return sendJson(res, 200, { verified: true, domain: siteDomainView(config, domain) });
+      }
+      const txtName = `_fd-pages-verify.${domain.hostname}`;
+      const expected = `fd-pages-verify=${domain.verificationToken}`;
+      let records = [];
+      try {
+        const raw = await dnsResolver.resolveTxt(txtName);
+        records = (Array.isArray(raw) ? raw : []).map((parts) => (Array.isArray(parts) ? parts.join('') : String(parts)).trim());
+      } catch {
+        records = [];
+      }
+      if (!records.includes(expected)) {
+        await store.touchSiteDomainCheck(site.id, domain.id).catch(() => {});
+        return sendError(
+          res,
+          409,
+          'domain_not_verified',
+          `TXT record ${txtName} must contain ${expected}`,
+        );
+      }
+      const row = await store.markSiteDomainVerified(site.id, domain.id);
+      if (!row) return sendError(res, 404, 'domain_not_found', 'custom domain not found');
+      await audit('site.domain.verify', 'site', site.id, { domainId: row.id, hostname: row.hostname, txtName });
+      await emitEvent('site.domain.verified', { siteId: site.id, domain: siteDomainView(config, row) });
+      return sendJson(res, 200, { verified: true, domain: siteDomainView(config, row) });
+    }
+    const siteDomainMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/domains\/([A-Za-z0-9_]+)$/.exec(pathname);
+    if (siteDomainMatch && method === 'DELETE') {
+      const site = await store.getSite(siteDomainMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const row = await store.deleteSiteDomain(site.id, siteDomainMatch[2]);
+      if (!row) return sendError(res, 404, 'domain_not_found', 'custom domain not found');
+      await audit('site.domain.delete', 'site', site.id, { domainId: row.id, hostname: row.hostname });
+      await emitEvent('site.domain.deleted', { siteId: site.id, domain: serializeSiteDomain(row) });
+      return sendJson(res, 200, { ok: true, domain: serializeSiteDomain(row) });
+    }
+    const siteScanMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/(?:scan|rescan)$/.exec(pathname);
+    if (siteScanMatch && method === 'POST') {
+      const site = await store.getSite(siteScanMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const dir = Number(site.currentVersion || 0) > 0
+        ? siteVersionDir(sitesDir, site.id, site.currentVersion)
+        : path.join(sitesDir, site.id);
+      let stat;
+      try {
+        stat = await fsp.stat(dir);
+      } catch {
+        return sendError(res, 409, 'site_files_missing', 'site files are missing');
+      }
+      if (!stat.isDirectory()) return sendError(res, 409, 'site_files_missing', 'site files are missing');
+      const scan = await scanSiteDir(dir, config);
+      const row = await store.updateSite(site.id, {
+        scanStatus: scan.status,
+        scanFindings: scan.findings,
+        scannedAt: new Date(),
+      });
+      if (!row) return sendError(res, 404, 'site_not_found', 'site not found');
+      await audit('site.scan', 'site', site.id, { status: scan.status, findings: scan.findings.slice(0, 20), version: site.currentVersion });
+      return sendJson(res, 200, { site: serializeSite(row), scan });
+    }
+
     const siteMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)$/.exec(pathname);
     if (siteMatch && method === 'GET') {
       const site = await store.getSite(siteMatch[1]);
       if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
       const shares = await store.listShares(site.id);
       const versions = await store.listSiteVersions(site.id);
+      const domains = await store.listSiteDomains(site.id);
       return sendJson(res, 200, {
         site: serializeSite(site),
         shares: shares.map((sh) => shareView(config, sh)),
         versions: versions.map((v) => serializeSiteVersion(v, site.currentVersion)),
+        domains: domains.map((d) => siteDomainView(config, d)),
       });
     }
     if (siteMatch && method === 'PATCH') {
@@ -3495,6 +4133,12 @@ export function createApp({ store, config, logger = console }) {
       if (Object.prototype.hasOwnProperty.call(body, 'spa')) {
         if (typeof body.spa !== 'boolean') throw new HttpError(400, 'invalid_spa', 'spa must be a boolean');
         patch.spa = body.spa;
+      }
+      for (const key of ['allow_index', 'allowIndex']) {
+        if (!Object.prototype.hasOwnProperty.call(body, key)) continue;
+        if (typeof body[key] !== 'boolean') throw new HttpError(400, 'invalid_allow_index', 'allow_index must be a boolean');
+        patch.allowIndex = body[key];
+        break;
       }
       for (const [keys, field] of [
         [['owner'], 'owner'],
@@ -3568,10 +4212,14 @@ export function createApp({ store, config, logger = console }) {
         throw new HttpError(
           400,
           'empty_update',
-          'provide at least one of name, spa, owner, projectId, taskId, source, tags, expires_at, max_versions, redirects, headers, suspended, suspend_reason',
+          'provide at least one of name, spa, allow_index, owner, projectId, taskId, source, tags, expires_at, max_versions, redirects, headers, suspended, suspend_reason',
         );
       }
       if (Object.prototype.hasOwnProperty.call(patch, 'owner')) {
+        const patchAuthOwner = req.fdPagesAuth && !req.fdPagesAuth.root ? String(req.fdPagesAuth.owner || '') : '';
+        if (patchAuthOwner && patch.owner !== patchAuthOwner) {
+          return sendError(res, 403, 'forbidden_owner', 'owner-scoped API token cannot transfer a site to another owner');
+        }
         if ((existing.owner || '') !== patch.owner && patch.owner) {
           const siteShares = await store.listShares(existing.id);
           const nowMs = Date.now();
@@ -4214,6 +4862,115 @@ export function createApp({ store, config, logger = console }) {
     return sendError(res, 404, 'not_found', 'unknown API route');
   }
 
+  async function handleCustomDomain(req, res, method, pathname, domain) {
+    const site = await store.getSite(domain.siteId);
+    const now = Date.now();
+    if (!site || isSiteExpired(site, now)) return sendHtml(res, 404, notFoundHtml(), { 'Cache-Control': 'no-store' });
+    if (isSiteSuspended(site)) return sendHtml(res, 410, suspendedHtml(), { 'Cache-Control': 'no-store' });
+    const allowIndex = Boolean(site.allowIndex);
+    const securityHeaders = { ...SECURITY_HEADERS };
+    if (allowIndex) delete securityHeaders['X-Robots-Tag'];
+    const siteHeaders = resolveHeaderRules(site.headers || [], pathname);
+    const baseHeaders = { ...securityHeaders, ...siteHeaders };
+    const siteDir = siteContentDir(sitesDir, site);
+
+    if (pathname === '/robots.txt') {
+      let ownRobots = null;
+      if (allowIndex) {
+        try {
+          ownRobots = await fsp.readFile(path.join(siteDir, 'robots.txt'));
+        } catch { /* generate default allow */ }
+      }
+      const body = Buffer.from(ownRobots || (allowIndex ? 'User-agent: *\nAllow: /\n' : 'User-agent: *\nDisallow: /\n'));
+      res.writeHead(200, {
+        ...baseHeaders,
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Length': body.length,
+        'Cache-Control': 'no-cache',
+      });
+      return res.end(method === 'HEAD' ? undefined : body);
+    }
+
+    const segments = parseSiteSegments(pathname.slice(1));
+    if (!segments) return sendHtml(res, 404, notFoundHtml(), baseHeaders);
+    const reqPath = segments.length ? `/${segments.join('/')}` : '/';
+    const redirect = resolveRedirect(site.redirects || [], reqPath, {
+      ident: '',
+      search: new URL(req.url || pathname, 'http://localhost').search,
+      rootRelative: true,
+    });
+    if (redirect) {
+      res.writeHead(redirect.status, {
+        Location: redirect.location,
+        'Cache-Control': 'no-store',
+        ...baseHeaders,
+      });
+      return res.end();
+    }
+
+    const effectiveSpa = Boolean(site.spa);
+    let resolved = await resolveSiteFile(siteDir, segments);
+    if (!resolved && effectiveSpa) {
+      const last = segments[segments.length - 1] || '';
+      if (!last.includes('.')) resolved = await resolveSiteFile(siteDir, ['index.html']);
+    }
+    const reportUrl = `${config.publicBaseUrl}/report`;
+    if (!resolved) {
+      let custom404 = null;
+      try {
+        const buf = await fsp.readFile(path.join(siteDir, '404.html'));
+        custom404 = injectBadge(buf.toString('utf8'), `site:${site.id}`, { reportUrl });
+      } catch { /* no custom 404 page */ }
+      return sendHtml(res, 404, custom404 || notFoundHtml(), baseHeaders);
+    }
+
+    const contentType = contentTypeFor(resolved.filePath);
+    const stat = resolved.stat;
+    const etag = `"${crypto.createHash('sha1').update(`${stat.size}:${stat.mtimeMs}`).digest('base64url')}"`;
+    const headers = {
+      'Content-Type': contentType,
+      'Cache-Control': 'no-cache',
+      ETag: etag,
+      ...baseHeaders,
+    };
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers);
+      return res.end();
+    }
+    if (isHtmlType(contentType)) {
+      const raw = await fsp.readFile(resolved.filePath);
+      const html = injectBadge(raw.toString('utf8'), `site:${site.id}`, { reportUrl });
+      const body = Buffer.from(html);
+      res.writeHead(200, { ...headers, 'Content-Length': body.length });
+      return res.end(method === 'HEAD' ? undefined : body);
+    }
+    const range = parseRangeHeader(req.headers.range, stat.size);
+    if (range?.invalid) {
+      res.writeHead(416, {
+        ...headers,
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes */${stat.size}`,
+        'Content-Length': 0,
+      });
+      return res.end();
+    }
+    if (range) {
+      const length = range.end - range.start + 1;
+      res.writeHead(206, {
+        ...headers,
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${range.start}-${range.end}/${stat.size}`,
+        'Content-Length': length,
+      });
+      if (method === 'HEAD') return res.end();
+      await pipeline(fs.createReadStream(resolved.filePath, { start: range.start, end: range.end }), res);
+      return;
+    }
+    res.writeHead(200, { ...headers, 'Accept-Ranges': 'bytes', 'Content-Length': stat.size });
+    if (method === 'HEAD') return res.end();
+    await pipeline(fs.createReadStream(resolved.filePath), res);
+  }
+
   async function handler(req, res) {
     const started = Date.now();
     let pathname = '/';
@@ -4226,6 +4983,21 @@ export function createApp({ store, config, logger = console }) {
         return sendError(res, 400, 'bad_request', 'malformed URL');
       }
       pathname = url.pathname;
+
+      const requestHost = hostnameFromHostHeader(req.headers.host);
+      if (requestHost && !net.isIP(requestHost) && requestHost !== 'localhost') {
+        let platformHost = '';
+        try { platformHost = new URL(config.publicBaseUrl).hostname.toLowerCase(); } catch { /* ignore */ }
+        if (requestHost !== platformHost) {
+          const domain = await store.getActiveSiteDomainByHostname(requestHost).catch(() => null);
+          if (domain) {
+            if (method !== 'GET' && method !== 'HEAD') {
+              return sendError(res, 405, 'method_not_allowed', 'only GET and HEAD are supported', { Allow: 'GET, HEAD' });
+            }
+            return await handleCustomDomain(req, res, method, pathname, domain);
+          }
+        }
+      }
 
       if ((pathname === '/healthz' || pathname === '/readyz') && method === 'GET') {
         try {
@@ -4270,6 +5042,13 @@ export function createApp({ store, config, logger = console }) {
       }
       if (pathname.startsWith('/p/')) return await handlePublic(req, res, method, pathname);
 
+      const deployGitMatch = /^\/deploy\/([A-Za-z0-9_-]{8,128})\/git$/.exec(pathname);
+      if (deployGitMatch) {
+        if (method !== 'POST') {
+          return sendError(res, 405, 'method_not_allowed', 'only POST is supported', { Allow: 'POST' });
+        }
+        return await handleDeployGit(req, res, deployGitMatch[1], url);
+      }
       const deployMatch = /^\/deploy\/([A-Za-z0-9_-]{8,128})$/.exec(pathname);
       if (deployMatch) {
         if (method !== 'POST') {
