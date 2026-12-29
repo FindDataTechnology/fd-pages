@@ -941,8 +941,8 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         if (allowIndexVal && !confirm('允许搜索引擎收录该站点？（站点必须可公开访问，且 robots.txt 会切换为 Allow）')) return;
         await api('/v1/sites/' + encodeURIComponent(indexSiteId), { method: 'PATCH', body: { allow_index: allowIndexVal } });
         notice('global-notice', allowIndexVal ? '已允许搜索引擎收录' : '已切换为禁止搜索引擎收录（noindex）', 'ok');
-        await siteDetail(indexSiteId);
         await loadSites();
+        await siteDetail(indexSiteId);
       }
       else if (action === 'site-rescan') {
         var scanSiteId = btn.getAttribute('data-id');
