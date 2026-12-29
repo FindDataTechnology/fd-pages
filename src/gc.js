@@ -36,7 +36,7 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
   }
 
   async function runOnce(now = new Date()) {
-    if (running) return { skipped: true, sharesDeleted: 0, sitesDeleted: 0, expiredSitesDeleted: 0, tmpRemoved: 0, deletedSiteIds: [], expiredSiteIds: [] };
+    if (running) return { skipped: true, sharesDeleted: 0, sitesDeleted: 0, expiredSitesDeleted: 0, analyticsRowsDeleted: 0, tmpRemoved: 0, deletedSiteIds: [], expiredSiteIds: [] };
     running = true;
     try {
       const nowMs = new Date(now).getTime();
@@ -70,24 +70,41 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
         deletedSiteIds.push(site.id);
       }
 
+      const analyticsRetentionDays = config.analyticsRetentionDays ?? 90;
+      const analyticsCutoff = new Date(nowMs - analyticsRetentionDays * 86400000).toISOString().slice(0, 10);
+      const analyticsDeleted = typeof store.deleteAnalyticsBefore === 'function'
+        ? await store.deleteAnalyticsBefore(analyticsCutoff)
+        : { paths: 0, referrers: 0, visitors: 0 };
+      const analyticsRowsDeleted = Number(analyticsDeleted.paths || 0)
+        + Number(analyticsDeleted.referrers || 0)
+        + Number(analyticsDeleted.visitors || 0);
+      if (analyticsRowsDeleted > 0) {
+        await audit('gc.analytics', 'system', 'pages_share_analytics', {
+          cutoff: analyticsCutoff,
+          ...analyticsDeleted,
+        });
+      }
+
       const tmpRemoved = await cleanupTmp(nowMs);
       const result = {
         skipped: false,
         sharesDeleted: deletedShares.length,
         sitesDeleted: expiredSiteIds.length + deletedSiteIds.length,
         expiredSitesDeleted: expiredSiteIds.length,
+        analyticsRowsDeleted,
         tmpRemoved,
         deletedSiteIds: [...expiredSiteIds, ...deletedSiteIds],
         expiredSiteIds,
       };
       lastRun = { at: new Date(), ...result };
-      if (result.sharesDeleted || result.sitesDeleted || result.tmpRemoved) {
+      if (result.sharesDeleted || result.sitesDeleted || result.analyticsRowsDeleted || result.tmpRemoved) {
         logger.log?.(JSON.stringify({
           level: 'info',
           msg: 'gc',
           sharesDeleted: result.sharesDeleted,
           sitesDeleted: result.sitesDeleted,
           expiredSitesDeleted: result.expiredSitesDeleted,
+          analyticsRowsDeleted: result.analyticsRowsDeleted,
           tmpRemoved: result.tmpRemoved,
         }));
       }

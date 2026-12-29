@@ -107,6 +107,22 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
+    preflightZip(zip, { strict } = {}) {
+      return request(`/v1/sites/preflight${buildQuery({ strict: strict ? '1' : undefined })}`, {
+        method: 'POST',
+        body: zip,
+        contentType: 'application/zip',
+      });
+    },
+
+    preflightHtml(html, { strict } = {}) {
+      return request(`/v1/sites/preflight${buildQuery({ strict: strict ? '1' : undefined })}`, {
+        method: 'POST',
+        body: html,
+        contentType: 'text/html; charset=utf-8',
+      });
+    },
+
     listSites({ owner, projectId, taskId, source, q, sort, limit, offset } = {}) {
       return request(`/v1/sites${buildQuery({
         owner,
@@ -126,7 +142,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
 
     updateSite(siteId, patch = {}) {
       const body = {};
-      for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source']) {
+      for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source', 'redirects', 'headers']) {
         if (patch[key] !== undefined) body[key] = patch[key];
       }
       if (patch.expiresAt !== undefined) {
@@ -191,6 +207,10 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return request(`/v1/sites/${encodeURIComponent(siteId)}/versions/${encodeURIComponent(version)}`, {
         method: 'DELETE',
       });
+    },
+
+    diffVersions(siteId, { from, to } = {}) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/diff${buildQuery({ from, to })}`);
     },
 
     createShare(siteId, { ttlHours, label, title, description, accessCode, maxViews, slug } = {}) {
@@ -362,6 +382,35 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
 
     getShareAnalytics({ days, limit, siteId } = {}) {
       return request(`/v1/analytics/shares${buildQuery({ days, limit, site_id: siteId })}`);
+    },
+
+    getAnalyticsOverview({ days, siteId, shareId, limit } = {}) {
+      return request(`/v1/analytics/overview${buildQuery({
+        days,
+        site_id: siteId,
+        share_id: shareId,
+        limit,
+      })}`);
+    },
+
+    async exportAnalyticsCsv({ days, siteId, shareId, limit } = {}) {
+      const query = buildQuery({ days, site_id: siteId, share_id: shareId, limit, format: 'csv' });
+      const res = await fetchImpl(`${base}/v1/analytics/export${query}`, { headers: authHeaders });
+      const text = await res.text();
+      if (!res.ok) {
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = null;
+        }
+        throw new PagesApiError(
+          res.status,
+          data?.error?.code || `http_${res.status}`,
+          data?.error?.message || text || res.statusText,
+        );
+      }
+      return text;
     },
 
     listAudit({ limit, action, subjectId } = {}) {

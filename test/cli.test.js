@@ -39,12 +39,12 @@ test('fd-pages CLI publishes html/directory, lists, rotates, clones, exports, QR
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.7.0');
+  assert.equal(r.stdout.trim(), '0.8.0');
 
   r = await runCli(['meta', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
   const meta = JSON.parse(r.stdout);
-  assert.equal(meta.version, '0.7.0');
+  assert.equal(meta.version, '0.8.0');
   assert.ok(meta.capabilities.includes('upload.html'));
 
   const htmlPath = path.join(tmp, 'landing.html');
@@ -202,4 +202,97 @@ test('fd-pages CLI v0.7: preview, expiry update, QR PNG, deploy tokens and token
   r = await runCli(['deploy', tok.token, htmlPath], envNoAuth, tmp);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /invalid_deploy_token/);
+});
+
+test('fd-pages CLI v0.8: preflight, rules files, analytics CSV and version diff', async (t) => {
+  const { baseUrl } = await startTestServer(t);
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fd-pages-cli-v8-'));
+  t.after(async () => { await fsp.rm(tmp, { recursive: true, force: true }); });
+  const env = {
+    FD_PAGES_URL: baseUrl,
+    FD_PAGES_PUBLIC_URL: baseUrl,
+    PAGES_API_TOKEN: TEST_TOKEN,
+  };
+
+  const checkDir = path.join(tmp, 'check');
+  await fsp.mkdir(checkDir, { recursive: true });
+  await fsp.writeFile(path.join(checkDir, 'index.html'), '<html><head><link rel="stylesheet" href="/app.css"></head><body><img src="missing.png"><h1>cli v8</h1></body></html>');
+  await fsp.writeFile(path.join(checkDir, 'app.css'), 'body { margin: 0; }');
+  let r = await runCli(['preflight', checkDir, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const preflight = JSON.parse(r.stdout);
+  assert.equal(preflight.ok, true);
+  assert.equal(preflight.summary.brokenLinks, 1);
+  assert.equal(preflight.summary.rootRelativeRefs, 1);
+  r = await runCli(['preflight', checkDir, '--strict'], env, tmp);
+  assert.equal(r.status, 2);
+  assert.match(r.stdout, /ok=false strict=true/);
+
+  const dirPath = path.join(tmp, 'dist');
+  await fsp.mkdir(dirPath, { recursive: true });
+  await fsp.writeFile(path.join(dirPath, 'index.html'), '<html><body><h1>cli v8 dist</h1></body></html>');
+  await fsp.writeFile(path.join(dirPath, 'app.css'), 'body { color: #111; }');
+  r = await runCli(['publish', dirPath, '--name', 'cli-v8', '--slug', 'cli-v8-demo', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const pub = JSON.parse(r.stdout);
+
+  const redirectsFile = path.join(tmp, 'redirects.json');
+  const headersFile = path.join(tmp, 'headers.json');
+  await fsp.writeFile(redirectsFile, JSON.stringify({
+    redirects: [{ from: '/old/*', to: '/new/:splat', status: 301 }],
+  }));
+  await fsp.writeFile(headersFile, JSON.stringify([
+    { source: '/*', headers: { 'X-Frame-Options': 'DENY' } },
+  ]));
+  r = await runCli([
+    'update', pub.site.id, '--redirects-file', redirectsFile, '--headers-file', headersFile, '--json',
+  ], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const updated = JSON.parse(r.stdout);
+  assert.equal(updated.site.redirects[0].from, '/old/*');
+  assert.equal(updated.site.headers[0].headers['X-Frame-Options'], 'DENY');
+  let res = await fetch(`${baseUrl}/p/cli-v8-demo/old/a/b`, { redirect: 'manual' });
+  assert.equal(res.status, 301);
+  assert.equal(res.headers.get('location'), `/p/cli-v8-demo/new/a/b`);
+  res = await fetch(`${baseUrl}/p/cli-v8-demo/`);
+  assert.equal(res.headers.get('x-frame-options'), 'DENY');
+
+  // Traffic analytics overview and CSV export.
+  await fetch(`${baseUrl}/p/cli-v8-demo/`, { headers: { 'User-Agent': 'cli-visitor-a' } });
+  await fetch(`${baseUrl}/p/cli-v8-demo/`, { headers: { 'User-Agent': 'cli-visitor-b' } });
+  r = await runCli(['analytics', '--days', '7', '--site', pub.site.id, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const overview = JSON.parse(r.stdout);
+  assert.equal(overview.totals.views, 3);
+  assert.equal(overview.totals.uniqueVisitors, 3);
+  assert.ok(overview.topPaths.some((p) => p.path === '/' && p.views === 3));
+
+  const csvOut = path.join(tmp, 'analytics.csv');
+  r = await runCli(['analytics', '--days', '7', '--site', pub.site.id, '--csv', '--out', csvOut, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const csvMeta = JSON.parse(r.stdout);
+  assert.equal(csvMeta.file, csvOut);
+  const csv = await fsp.readFile(csvOut, 'utf8');
+  assert.ok(csv.includes('summary,'));
+  assert.ok(csv.includes(',views,3'));
+
+  // Deploy v2 through a deploy token, then diff v1 -> v2 via CLI.
+  r = await runCli(['deploy-token', 'create', pub.site.id, '--label', 'cli-diff', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const token = JSON.parse(r.stdout).deployToken.token;
+  const v2Html = path.join(tmp, 'v2.html');
+  await fsp.writeFile(v2Html, '<html><body><h1>cli v8 v2</h1></body></html>');
+  const envNoAuth = { FD_PAGES_URL: baseUrl, FD_PAGES_PUBLIC_URL: baseUrl };
+  r = await runCli(['deploy', token, v2Html, '--note', 'cli v2', '--json'], envNoAuth, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).site.currentVersion, 2);
+
+  r = await runCli(['diff', pub.site.id, '1', '2', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const diff = JSON.parse(r.stdout);
+  assert.equal(diff.summary.changed, 1);
+  assert.equal(diff.summary.removed, 1);
+  assert.equal(diff.summary.added, 0);
+  assert.deepEqual(diff.changed.map((f) => f.path), ['index.html']);
+  assert.deepEqual(diff.removed.map((f) => f.path), ['app.css']);
 });

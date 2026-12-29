@@ -2,6 +2,11 @@
 // selected by the production entrypoint (DATABASE_URL is mandatory there).
 const todayUtc = () => new Date().toISOString().slice(0, 10);
 
+function copyRules(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map((rule) => ({ ...rule, ...(rule.headers ? { headers: { ...rule.headers } } : {}) }));
+}
+
 export class MemoryStore {
   constructor() {
     this.sites = new Map();
@@ -12,6 +17,9 @@ export class MemoryStore {
     this.deployTokens = new Map();
     this.deployTokensByHash = new Map();
     this.dailyViews = new Map(); // shareId -> Map(day -> count)
+    this.pathDaily = new Map(); // `${shareId}\0${day}\0${path}` -> row
+    this.referrerDaily = new Map(); // `${shareId}\0${day}\0${referrer}` -> row
+    this.dailyVisitors = new Map(); // `${shareId}\0${day}\0${hash}` -> row
     this.reports = new Map();
     this.auditLog = [];
     this.auditSeq = 1;
@@ -36,6 +44,8 @@ export class MemoryStore {
       taskId: site.taskId || '',
       source: site.source || '',
       expiresAt: site.expiresAt ? new Date(site.expiresAt) : null,
+      redirects: copyRules(site.redirects),
+      headers: copyRules(site.headers),
       createdAt: new Date(),
     };
     this.sites.set(row.id, row);
@@ -72,6 +82,9 @@ export class MemoryStore {
     if (!row || row.status !== 'active') return null;
     for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = patch[key];
+    }
+    for (const key of ['redirects', 'headers']) {
+      if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = copyRules(patch[key]);
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'expiresAt')) {
       row.expiresAt = patch.expiresAt ? new Date(patch.expiresAt) : null;
@@ -142,6 +155,12 @@ export class MemoryStore {
     this.sharesByToken.delete(share.token);
     if (share.slug) this.sharesBySlug.delete(share.slug);
     this.dailyViews.delete(shareId);
+    const prefix = `${shareId}\u0000`;
+    for (const map of [this.pathDaily, this.referrerDaily, this.dailyVisitors]) {
+      for (const key of [...map.keys()]) {
+        if (key.startsWith(prefix)) map.delete(key);
+      }
+    }
   }
 
   async deleteSite(id) {
@@ -388,13 +407,14 @@ export class MemoryStore {
     return true;
   }
 
-  async getDailyViews(sinceDay, siteId = null) {
+  async getDailyViews(sinceDay, siteId = null, shareId = null) {
     const totals = new Map();
-    for (const [shareId, map] of this.dailyViews.entries()) {
+    for (const [shareIdKey, map] of this.dailyViews.entries()) {
       if (siteId) {
-        const share = this.shares.get(shareId);
+        const share = this.shares.get(shareIdKey);
         if (!share || share.siteId !== siteId) continue;
       }
+      if (shareId && shareIdKey !== shareId) continue;
       for (const [day, count] of map.entries()) {
         if (day < sinceDay) continue;
         totals.set(day, (totals.get(day) || 0) + count);
@@ -403,6 +423,97 @@ export class MemoryStore {
     return [...totals.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([day, views]) => ({ day, views }));
+  }
+
+  async recordTraffic({ shareId, path: pagePath, referrer, visitorHash }) {
+    const day = todayUtc();
+    const pathKey = `${shareId}\u0000${day}\u0000${pagePath || '/'}`;
+    const pathRow = this.pathDaily.get(pathKey);
+    if (pathRow) pathRow.views += 1;
+    else this.pathDaily.set(pathKey, { shareId, day, path: pagePath || '/', views: 1 });
+
+    const refKey = `${shareId}\u0000${day}\u0000${referrer || 'direct'}`;
+    const refRow = this.referrerDaily.get(refKey);
+    if (refRow) refRow.views += 1;
+    else this.referrerDaily.set(refKey, { shareId, day, referrer: referrer || 'direct', views: 1 });
+
+    if (visitorHash) {
+      const visitorKey = `${shareId}\u0000${day}\u0000${visitorHash}`;
+      if (!this.dailyVisitors.has(visitorKey)) {
+        this.dailyVisitors.set(visitorKey, { shareId, day, visitorHash });
+      }
+    }
+  }
+
+  _trafficMatches(shareId, { siteId = null, shareId: filterShareId = null } = {}) {
+    const share = this.shares.get(shareId);
+    if (!share) return false;
+    if (siteId && share.siteId !== siteId) return false;
+    if (filterShareId && shareId !== filterShareId) return false;
+    return true;
+  }
+
+  async getUniqueVisitors(sinceDay, { siteId = null, shareId = null } = {}) {
+    const hashes = new Set();
+    for (const row of this.dailyVisitors.values()) {
+      if (row.day < sinceDay) continue;
+      if (!this._trafficMatches(row.shareId, { siteId, shareId })) continue;
+      hashes.add(row.visitorHash);
+    }
+    return hashes.size;
+  }
+
+  async getDailyVisitors(sinceDay, { siteId = null, shareId = null } = {}) {
+    const byDay = new Map();
+    for (const row of this.dailyVisitors.values()) {
+      if (row.day < sinceDay) continue;
+      if (!this._trafficMatches(row.shareId, { siteId, shareId })) continue;
+      if (!byDay.has(row.day)) byDay.set(row.day, new Set());
+      byDay.get(row.day).add(row.visitorHash);
+    }
+    return [...byDay.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([day, set]) => ({ day, visitors: set.size }));
+  }
+
+  async getAnalyticsPaths(sinceDay, { siteId = null, shareId = null, limit = 20 } = {}) {
+    const totals = new Map();
+    for (const row of this.pathDaily.values()) {
+      if (row.day < sinceDay) continue;
+      if (!this._trafficMatches(row.shareId, { siteId, shareId })) continue;
+      totals.set(row.path, (totals.get(row.path) || 0) + row.views);
+    }
+    return [...totals.entries()]
+      .map(([path, views]) => ({ path, views }))
+      .sort((a, b) => (b.views - a.views) || a.path.localeCompare(b.path))
+      .slice(0, limit);
+  }
+
+  async getAnalyticsReferrers(sinceDay, { siteId = null, shareId = null, limit = 20 } = {}) {
+    const totals = new Map();
+    for (const row of this.referrerDaily.values()) {
+      if (row.day < sinceDay) continue;
+      if (!this._trafficMatches(row.shareId, { siteId, shareId })) continue;
+      totals.set(row.referrer, (totals.get(row.referrer) || 0) + row.views);
+    }
+    return [...totals.entries()]
+      .map(([referrer, views]) => ({ referrer, views }))
+      .sort((a, b) => (b.views - a.views) || a.referrer.localeCompare(b.referrer))
+      .slice(0, limit);
+  }
+
+  async deleteAnalyticsBefore(day) {
+    const counts = { paths: 0, referrers: 0, visitors: 0 };
+    for (const [key, row] of this.pathDaily.entries()) {
+      if (row.day < day) { this.pathDaily.delete(key); counts.paths += 1; }
+    }
+    for (const [key, row] of this.referrerDaily.entries()) {
+      if (row.day < day) { this.referrerDaily.delete(key); counts.referrers += 1; }
+    }
+    for (const [key, row] of this.dailyVisitors.entries()) {
+      if (row.day < day) { this.dailyVisitors.delete(key); counts.visitors += 1; }
+    }
+    return counts;
   }
 
   async getSiteDailyViews(sinceDay, limit = 20) {

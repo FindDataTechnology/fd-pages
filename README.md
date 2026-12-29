@@ -6,7 +6,7 @@
 链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
 页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
-## 能力边界（v0.7）
+## 能力边界（v0.8）
 
 - 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
 - 只支持**平台自有域名下的路径型链接**，不提供用户自绑域名。
@@ -38,6 +38,11 @@
 - 分享预览元数据：分享新增 `title`（≤120）与 `description`（≤300），创建/PATCH/`/v1/publish` 支持，`null`/空串清除；公开 HTML 响应会注入 `meta name=description`、`og:title`、`og:description`、`og:url`、`og:type`（属性正确转义、插入 `</head>` 前，无 head 则前置），便于聊天/社交链接预览；非法输入 400 `invalid_title` / `invalid_description`。
 - 分享二维码 PNG：`GET/HEAD /p/<ident>/qr.png?size=240` 返回 `image/png`（`Content-Disposition: inline; filename="<slug|shareId>-qr.png"`、`Cache-Control: no-store`），与 SVG 共用 96–1024 大小校验、过期/撤销 404 与受保护分享可直接取码规则。
 - 命令行工具：`bin/fd-pages.js`（package `bin` 名 `fd-pages`）封装发布目录/zip/单文件 HTML、站点与分享查询、更新站点、轮换 token、撤销、删除、复制、导出、二维码（`--format svg|png`）、部署令牌（`create/list/revoke`）、令牌部署（`deploy <token> ...`）与 meta，支持 `--json`，通过 `FD_PAGES_URL` / `PAGES_API_TOKEN` / `FD_PAGES_PUBLIC_URL` 配置。
+- v0.8 站点交付规则：`PATCH /v1/sites/<siteId>` 支持 `redirects`（最多 100 条，精确路径或 `/*` 通配，301/302/307/308 默认 302，支持 `:splat` 路径段替换，目标可为内部 `/...` 或 `http(s)://...`）与 `headers`（最多 20 条，仅允许 CSP / X-Frame-Options / Referrer-Policy / Permissions-Policy / COOP / CORP / COEP 白名单响应头）；重定向在口令校验通过后、文件解析前执行，自定义响应头作用于重定向、公开文件（含 Range/304）、自定义 404 与 410 页面；`clone` 保留源站规则。
+- v0.8 发布预检：`POST /v1/sites/preflight?strict=1` 接收 zip 或单文件 HTML 做发布前检查（不创建站点/分享），返回 `{ok,strict,errors,warnings,links,summary,upload}`：检查根 `index.html`、大小写不一致、HTML 本地引用断链（`src`/`href`/`action`/`poster`，忽略外链/锚点/模板表达式）、根相对链接统计与文件/站点体积、HTML 扫描截断；`strict=1` 时任何 warning 使 `ok=false`；记审计 `site.preflight`。
+- v0.8 访问流量明细：公开 HTML GET 成功访问时记录站点内路径、来源与匿名访客标识（`HMAC-SHA256(apiToken, ip + "\n" + userAgent)` 前 32 位，不存原始 IP），来源归类 `direct` / `internal` / 外部 hostname；`GET /v1/analytics/overview?days=&site_id=&share_id=&limit=` 返回 `totals.views/uniqueVisitors`、按日 `daily`、`topPaths`、`topReferrers`；`GET /v1/analytics/export?...&format=csv` 导出 `section,period,dimension,value` CSV；明细保留期由 `PAGES_ANALYTICS_RETENTION_DAYS`（默认 90 天）控制，GC 清理并记审计 `gc.analytics`。
+- v0.8 版本差异：`GET /v1/sites/<siteId>/diff?from=<n>&to=<n>` 流式 SHA-256 比较两个版本目录，返回 `summary`（added/removed/changed/unchanged/totalDeltaBytes/fromTotalBytes/toTotalBytes）及三类变更文件列表（每类最多 500 条并标记 `truncated`）；版本不存在 404 `version_not_found`。
+- v0.8 工具与元数据：SDK 新增 `preflightZip` / `preflightHtml` / `diffVersions` / `getAnalyticsOverview` / `exportAnalyticsCsv`，`updateSite` 支持 `redirects` / `headers`；CLI 新增 `preflight <dir|zip|html> [--strict] [--json]`、`diff <siteId> <from> <to>`、`analytics [--days N] [--site ID] [--share ID] [--limit N] [--csv] [--out file]`，`update` 支持 `--redirects-file` / `--headers-file`；`/v1/meta` 版本 `0.8.0`，capabilities 增补 `sites.redirects` / `sites.headers` / `sites.preflight` / `sites.version_diff` / `analytics.traffic` / `analytics.export` 共 26 项，limits 增补 `maxRedirects:100` / `maxHeaderRules:20` / `analyticsRetentionDays`。
 
 ## 环境变量
 
@@ -69,6 +74,7 @@
 | `PAGES_UNLOCK_WINDOW_MS` | 否 | `600000` | 解锁限流窗口（毫秒） |
 | `PAGES_ALERT_WEBHOOK_URL` | 否 | 空 | 举报/下架通知 webhook 地址；为空时只写结构化日志 |
 | `PAGES_TRUST_PROXY` | 否 | `1` | 是否信任 `X-Forwarded-For`（在 Caddy/雷池后面设为 1） |
+| `PAGES_ANALYTICS_RETENTION_DAYS` | 否 | `90` | 路径/来源/匿名访客流量明细保留天数，GC 清理更早数据（基础日访问表不在此清理范围） |
 
 ## API
 
@@ -121,10 +127,10 @@ curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/
 # 导出站点 ZIP（可选 ?version=N，默认当前版本；返回 application/zip 附件，审计 site.export）
 curl -sS -OJ "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/export?version=1" -H "Authorization: Bearer $PAGES_API_TOKEN"
 
-# 编辑站点元数据：name / spa / owner / projectId / taskId / source / expires_at（也接受 project_id/task_id；expires_at 传 ISO 时间或 null 清除）
+# 编辑站点元数据：name / spa / owner / projectId / taskId / source / expires_at / redirects / headers（也接受 project_id/task_id；expires_at 传 ISO 时间或 null 清除）
 curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"name":"ERP 演示站","spa":true,"owner":"tenant-1"}'
+  -d '{"name":"ERP 演示站","spa":true,"owner":"tenant-1","redirects":[{"from":"/old","to":"/new","status":301}],"headers":[{"source":"/*","headers":{"X-Frame-Options":"DENY"}}]}'
 ```
 
 - `GET /v1/sites/<siteId>` 返回 `{site, shares, versions}`。
@@ -139,6 +145,83 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/cl
 
 - 历史扁平目录旧站点在首次上传新版本时会把旧文件迁移到 `versions/v1` 并写入 legacy 版本记录，再写入新版本；迁移完成前旧链接保持可用。
 - 超过 `PAGES_MAX_SITE_VERSIONS` 时保留最新版本与当前版本，清理最旧的其余版本（DB 行 + 磁盘目录），记审计 `site.version.prune`；版本创建/激活/删除分别记 `site.version.create` / `site.version.activate` / `site.version.delete`，元数据编辑记 `site.update`。
+
+### 站点规则（重定向与自定义安全响应头）
+
+站点规则保存在站点记录上，通过 `PATCH /v1/sites/<siteId>` 的 `redirects` / `headers` 设置并整体替换（传 `[]` 清空）；规则格式错误返回 `400 invalid_redirects` / `invalid_headers`。
+
+```json
+{
+  "redirects": [
+    { "from": "/old", "to": "/new", "status": 301 },
+    { "from": "/docs/*", "to": "/guide/:splat", "status": 302 },
+    { "from": "/shop", "to": "https://shop.example.com/", "status": 302 }
+  ],
+  "headers": [
+    {
+      "source": "/*",
+      "headers": {
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "Content-Security-Policy": "default-src 'self'"
+      }
+    }
+  ]
+}
+```
+
+- `redirects` 最多 100 条：`from` 必须为 `/` 开头的精确路径或尾部 `/*` 通配（不带 query/`#`/空白/`\`，不能重复）；`to` 为 `/` 开头的站内路径或 `http(s)://` URL；`status` 仅 301/302/307/308，缺省 302。`/docs/*` 的 `:splat` 仅允许出现在通配规则目标中，按路径段 URL 编码替换；站内目标自动加 `/p/<ident>` 前缀，原 query 在目标未自带 query 时保留。第一次匹配生效，在分享口令/Cookie 校验通过后、文件解析前返回 `3xx Location`（对 HEAD 同样生效）。
+- `headers` 最多 20 条规则、每条规则最多 20 个头；格式 `{source, headers}`，`source` 规则同上（匹配去掉 `/p/<ident>` 后的站点内路径）。只允许白名单响应头：`Content-Security-Policy`、`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`、`Cross-Origin-Opener-Policy`、`Cross-Origin-Resource-Policy`、`Cross-Origin-Embedder-Policy`；禁止 `Cache-Control` 等平台控制头。多规则按顺序合并（后者覆盖同名头）；值 1–2000 字符且不含 CR/LF/NUL。自定义头会作用于重定向响应、公开 HTML/CSS/静态资源（含 Range/304）、自定义 404 与 410 响应。
+
+### 发布预检（preflight）
+
+```bash
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/preflight?strict=1" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" \
+  -H "Content-Type: application/zip" --data-binary @dist.zip
+# 200 {"ok":true|false,"strict":true,"errors":[],"warnings":[],"warningsTruncated":false,
+#      "links":{"broken":[],"brokenTruncated":false},
+#      "summary":{"fileCount":12,"totalBytes":...,"htmlFiles":2,"assetFiles":10,"indexPresent":true,"localLinksChecked":18,"brokenLinks":0,"rootRelativeRefs":3,"largestFile":{"path":"assets/app.js","bytes":...},"scanTruncatedFiles":0},
+#      "upload":{"sha256":"...","fileCount":12,"totalBytes":...}}
+```
+
+- 请求体与上传站点相同（zip 或 `text/html` 单文件），只做校验与清理，**不创建站点/分享、不占配额**；审计 `site.preflight` 记录 ok/strict/文件数/错误与警告数/断链数（不保存页面内容）。
+- 错误（`errors`）：缺少根目录小写 `index.html` → `missing_index`（`ok=false`）。
+- 警告（`warnings`）：大小写不一致的 index → `index_case_mismatch`；HTML 中 `src`/`href`/`action`/`poster` 的本地引用找不到对应文件 → `broken_local_link`（支持无扩展名解析 `.html`、目录 `index.html`、相对/根相对路径；忽略外链、`data:`/`mailto:`/`javascript:`、`//`、锚点和模板表达式）；单文件 >10 MiB → `large_file`；站点总大小 >50 MiB → `large_site`；HTML >1 MiB 仅扫描前 1 MiB → `html_scan_truncated`。最多返回 200 条 warnings、50 条断链 warnings 与 100 条 `links.broken` 明细，超出置 `warningsTruncated` / `links.brokenTruncated`。
+- `strict=1`（或 `strict=true`）时任意 warning 都会使 `ok=false`；预检失败不影响直接上传。
+
+### 访问流量明细（UV / 路径 / 来源 / CSV）
+
+```bash
+# 概览：days 1-90 默认 7；site_id / share_id 可选过滤；limit 为 topPaths/topReferrers 条数 1-100 默认 10
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/analytics/overview?days=7&site_id=<siteId>&limit=10" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN"
+# 200 {"range":{"from":"YYYY-MM-DD","to":"YYYY-MM-DD","days":7},"siteId":"...","shareId":null,"limit":10,
+#      "totals":{"views":12,"uniqueVisitors":5},"daily":[{"day":"...","views":3,"visitors":2},...],
+#      "topPaths":[{"path":"/","views":8}...],"topReferrers":[{"referrer":"direct","views":6}...]}
+
+# 导出 CSV（默认 format=csv；其他 format 返回 400 invalid_format）
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/analytics/export?days=7&site_id=<siteId>&format=csv" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -o analytics.csv
+# text/csv; charset=utf-8；Content-Disposition: attachment; filename="fd-pages-analytics-<from>-<to>.csv"
+# 表头 section,period,dimension,value（summary / daily / path / referrer）
+```
+
+- 仅对公开 HTML 文档 GET（成功返回 200 且未触发重定向/401/410）记录：站点内路径（去掉 `/p/<ident>` 前缀，根为 `/`）、来源（无 Referer=`direct`，同 Host=`internal`，其余为小写 hostname 截断 120 字符）、匿名访客标识（`HMAC-SHA256(apiToken, clientIp + "\n" + User-Agent)` base64url 前 32 位，不存原始 IP；按 UTC 日去重 UV）；HEAD、二维码、静态资源不计数；记录失败只写日志不阻断访问。
+- 三张明细表 `pages_share_path_daily_views` / `pages_share_referrer_daily_views` / `pages_share_daily_visitors` 随分享删除级联清理；GC 按 `PAGES_ANALYTICS_RETENTION_DAYS`（默认 90 天，0 表示每次清理全部早于今天的明细）删除 cutoff 之前记录并写审计 `gc.analytics`（含 paths/referrers/visitors 删除数），GC 结果包含 `analyticsRowsDeleted`。基础日访问表 `pages_share_daily_views` 不在此清理中删除。
+
+### 版本差异对比
+
+```bash
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/diff?from=1&to=2" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN"
+# 200 {"siteId":"sit_...","from":{...version 1...},"to":{...version 2...},
+#      "summary":{"added":1,"removed":1,"changed":1,"unchanged":4,"totalDeltaBytes":123,"fromTotalBytes":...,"toTotalBytes":...},
+#      "added":["new.png"],"removed":["old.txt"],"changed":["index.html"],"truncated":false}
+```
+
+- `from` / `to` 必须为正整数版本号（非法 400 `invalid_version`）；站点不存在 404 `site_not_found`，任一侧版本记录不存在 404 `version_not_found`，文件目录缺失 404 `site_files_missing`。
+- 按文件内容 SHA-256 流式比较，桶内列表每类最多 500 条（超出时 `truncated=true`；`summary` 计数始终完整）；`totalDeltaBytes` = to 总字节 − from 总字节。
 
 ### 站点部署令牌（CI/外部发布）
 
@@ -260,6 +343,7 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/gc" -H "Authoriza
 2. 删除站点过期时间早于 `now - PAGES_EXPIRED_SITE_RETENTION_HOURS` 的过期站点（DB 行 + `sites/<id>` 目录），记审计 `gc.site.expire`；
 3. 删除创建时间早于 `now - PAGES_ORPHAN_SITE_RETENTION_HOURS` 且已经没有任何分享记录的站点（DB 行 + `sites/<id>` 目录），记审计 `gc.site.delete`；
 4. 清理 `tmp/` 中修改时间早于 `now - PAGES_TMP_RETENTION_HOURS` 的残留上传文件。
+5. 清理日期早于 `今天 - PAGES_ANALYTICS_RETENTION_DAYS`（默认 90 天）的路径/来源/匿名访客流量明细，记审计 `gc.analytics` 并计入 `analyticsRowsDeleted`。
 
 ### 举报与处置
 
@@ -318,6 +402,9 @@ console.log(share.url); // https://pages.finddatatech.cloud/p/erp-demo/（未设
 // deployZip(token, zip, {note,spa}) / deployHtml(token, html, {note,spa})（不需要管理 Bearer）
 // batchSites({action,siteIds,expiresAt})；updateSite 支持 {expiresAt}；createShare/updateShare 支持 {title,description}；
 // publish/publishHtml/uploadSite/uploadHtmlSite 支持 {title,description,expiresAt}
+// v0.8 新增/扩展：preflightZip(zip,{strict}) / preflightHtml(html,{strict})（不创建站点）
+// diffVersions(siteId, from, to) / getAnalyticsOverview({days,siteId,shareId,limit})
+// exportAnalyticsCsv({days,siteId,shareId,limit})；updateSite 支持 {redirects,headers}
 // 其他方法：uploadSite / updateSite / uploadVersion / listVersions
 // / activateVersion / deleteVersion / createShare / updateShare / revokeShare
 // / deleteSite / getSite / getDailyViews / listAudit
@@ -348,6 +435,11 @@ node bin/fd-pages.js deploy-token create <siteId> --label ci --ttl-hours 168 --j
 node bin/fd-pages.js deploy-token list <siteId>
 node bin/fd-pages.js deploy-token revoke <siteId> <tokenId>
 node bin/fd-pages.js deploy <token> ./dist --note build-42 --spa
+node bin/fd-pages.js preflight ./dist --strict --json
+node bin/fd-pages.js update <siteId> --redirects-file redirects.json --headers-file headers.json
+node bin/fd-pages.js diff <siteId> 1 2
+node bin/fd-pages.js analytics --days 7 --site <siteId> --limit 10
+node bin/fd-pages.js analytics --days 7 --csv --out analytics.csv
 node bin/fd-pages.js revoke <siteId> <shareId>
 node bin/fd-pages.js delete <siteId>
 node bin/fd-pages.js meta
@@ -370,10 +462,12 @@ node bin/fd-pages.js meta
 
 ```bash
 npm ci
-npm test                      # 47 pass + 1 skip（MemoryStore + HTTP 全链路 + CLI；PG 集成测试需 TEST_DATABASE_URL）
-# 可选：真实 PG 的 PgStore 集成测试 + v0.2→v0.5 迁移测试（会 DROP 目标库里的 pages_* 表）
+npm test                      # 53 pass + 1 skip（MemoryStore + HTTP 全链路 + CLI；PG 集成测试需 TEST_DATABASE_URL）
+# 可选：真实 PG 的 PgStore 集成测试 + 旧表结构迁移测试（会 DROP 目标库里的 pages_* 表）
 TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node --test test/pg-store.test.js
 ```
+
+v0.8.0 本地验证：`npm test` 53 pass + 1 skip（含新增 `test/iteration8.test.js` 5 项：站点重定向/自定义安全头与受保护分享/克隆、preflight 断链/strict/SDK/审计、访问流量 UV/路径/来源/CSV 与 GC 保留期、版本 diff/参数错误、meta/capabilities/limits/环境变量；新增 `test/cli.test.js` 1 项覆盖 CLI preflight、规则文件更新、analytics CSV 与 diff）；真实 PG 的 `PgStore` CRUD、`redirects`/`headers` 新列迁移、三张流量明细表、`recordTraffic`/UV/路径/来源查询与 `deleteAnalyticsBefore` 均通过（临时库 `fd_pages_test` 用完已删除）。`test/pg-store.test.js` 单跑在设置 `TEST_DATABASE_URL` 时为 1 pass。
 
 v0.7.0 本地验证：`npm test` 47 pass + 1 skip（含新增 `test/iteration7.test.js` 5 项：部署令牌创建/列表/撤销与公开 HTML/zip 部署、令牌过期/撤销/审计、站点过期公开隐藏与克隆/GC 清理、站点批量 set/clear/delete 与审计、分享二维码 PNG 与大小校验、分享预览 title/description 注入与转义；新增 `test/cli.test.js` 1 项覆盖 CLI 预览/过期更新/PNG 二维码/部署令牌/令牌部署）；真实 PG 的 `PgStore` CRUD、v0.7 deploy token 表/CRUD/级联、站点 expires_at/listExpiredSites、分享 title/description 及 v0.2 旧表结构 → v0.7 DDL 原地迁移均通过（临时库 `fd_pages_test` 用完已删除）。
 

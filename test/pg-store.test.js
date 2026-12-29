@@ -8,7 +8,7 @@ const url = process.env.TEST_DATABASE_URL;
 test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async () => {
   const store = new PgStore(url);
   await store.init();
-  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
+  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
   await store.init();
   try {
     assert.equal(await store.health(), true);
@@ -23,8 +23,12 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       projectId: 'prj-1',
       taskId: 'task-1',
       source: 'facet',
+      redirects: [{ from: '/old', to: '/new', status: 301 }],
+      headers: [{ source: '/*', headers: { 'X-Frame-Options': 'DENY' } }],
     });
     assert.equal(site.id, 'sit_test01');
+    assert.deepEqual(site.redirects, [{ from: '/old', to: '/new', status: 301 }]);
+    assert.deepEqual(site.headers, [{ source: '/*', headers: { 'X-Frame-Options': 'DENY' } }]);
     assert.equal(site.spa, false);
     assert.equal(site.fileCount, 3);
     assert.equal(Number(site.totalBytes), 1234);
@@ -522,7 +526,7 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     // v0.2 -> v0.5 schema migration: an existing v0.2 database (no
     // current_version / access_code_hash / max_views / slug / versions / daily
     // views) migrates in place and keeps legacy rows readable with currentVersion=0.
-    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
+    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
     await store.pool.query(`
       CREATE TABLE pages_sites (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -628,6 +632,39 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       assert.ok((await migrated.getDeployToken('sit_legacy_v2', 'dpt_test_v7')).lastUsedAt);
       const revoked = await migrated.revokeDeployToken('sit_legacy_v2', 'dpt_test_v7');
       assert.ok(revoked.revokedAt);
+
+      // v0.8: site rules JSONB on migrated table and detailed traffic analytics.
+      assert.deepEqual(legacySite.redirects, []);
+      assert.deepEqual(legacySite.headers, []);
+      const rulesSite = await migrated.updateSite('sit_legacy_v2', {
+        redirects: [{ from: '/legacy', to: '/new', status: 302 }],
+        headers: [{ source: '/*', headers: { 'Referrer-Policy': 'same-origin' } }],
+      });
+      assert.deepEqual(rulesSite.redirects, [{ from: '/legacy', to: '/new', status: 302 }]);
+      assert.deepEqual(rulesSite.headers, [{ source: '/*', headers: { 'Referrer-Policy': 'same-origin' } }]);
+      await migrated.recordTraffic({ shareId: 'sh_legacy_v2', path: '/', referrer: 'direct', visitorHash: 'v_hash_1' });
+      await migrated.recordTraffic({ shareId: 'sh_legacy_v2', path: '/', referrer: 'direct', visitorHash: 'v_hash_1' });
+      await migrated.recordTraffic({ shareId: 'sh_legacy_v2', path: '/about', referrer: 'www.google.com', visitorHash: 'v_hash_2' });
+      const today = new Date().toISOString().slice(0, 10);
+      assert.equal(await migrated.getUniqueVisitors(today, { siteId: 'sit_legacy_v2' }), 2);
+      assert.equal(await migrated.getUniqueVisitors(today, { shareId: 'sh_legacy_v2' }), 2);
+      assert.deepEqual(await migrated.getDailyVisitors(today, { shareId: 'sh_legacy_v2' }), [{ day: today, visitors: 2 }]);
+      assert.deepEqual(await migrated.getAnalyticsPaths(today, { siteId: 'sit_legacy_v2', limit: 10 }), [
+        { path: '/', views: 2 },
+        { path: '/about', views: 1 },
+      ]);
+      assert.deepEqual(await migrated.getAnalyticsReferrers(today, { shareId: 'sh_legacy_v2', limit: 10 }), [
+        { referrer: 'direct', views: 2 },
+        { referrer: 'www.google.com', views: 1 },
+      ]);
+      assert.equal((await migrated.getDailyViews(today, 'sit_legacy_v2', 'sh_legacy_v2'))[0].views, 1);
+      const deletedAnalytics = await migrated.deleteAnalyticsBefore('2999-01-01');
+      assert.equal(deletedAnalytics.paths, 2);
+      assert.equal(deletedAnalytics.referrers, 2);
+      assert.equal(deletedAnalytics.visitors, 2);
+      assert.equal(await migrated.getUniqueVisitors(today, { shareId: 'sh_legacy_v2' }), 0);
+      assert.deepEqual(await migrated.getAnalyticsPaths(today, { siteId: 'sit_legacy_v2' }), []);
+
       await migrated.deleteSite('sit_legacy_v2');
       assert.equal(await migrated.getDeployToken('sit_legacy_v2', 'dpt_test_v7'), null);
     } finally {

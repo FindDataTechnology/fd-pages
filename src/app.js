@@ -22,6 +22,17 @@ import { hashAccessCode, parseCookies, safeEqual, unlockCookie, verifyAccessCode
 import { createGcRunner } from './gc.js';
 import { extractZip, ZipError } from './zip.js';
 import { buildStoredZip } from './zip-export.js';
+import {
+  MAX_HEADER_RULES,
+  MAX_REDIRECTS,
+  SiteRuleError,
+  normalizeHeaders,
+  normalizeRedirects,
+  resolveHeaderRules,
+  resolveRedirect,
+} from './site-rules.js';
+import { analyzeSiteDir } from './preflight.js';
+import { diffVersionDirs } from './version-diff.js';
 import QRCode from 'qrcode';
 import {
   contentTypeFor,
@@ -387,6 +398,88 @@ function analyticsRange(rawDays, defaultDays = 7) {
   const to = today.toISOString().slice(0, 10);
   const sinceDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - (days - 1)));
   return { days, since: sinceDate.toISOString().slice(0, 10), to, sinceDate };
+}
+
+function parseSiteRulePatch(body, patch) {
+  for (const field of ['redirects', 'headers']) {
+    if (!Object.prototype.hasOwnProperty.call(body, field)) continue;
+    try {
+      patch[field] = field === 'redirects' ? normalizeRedirects(body[field]) : normalizeHeaders(body[field]);
+    } catch (err) {
+      if (err instanceof SiteRuleError) throw new HttpError(400, err.code, err.message);
+      throw err;
+    }
+  }
+}
+
+function trafficReferrer(refererHeader, hostHeader) {
+  if (!refererHeader) return 'direct';
+  try {
+    const hostname = new URL(String(refererHeader)).hostname.toLowerCase();
+    if (!hostname) return 'direct';
+    const selfHost = String(hostHeader || '').split(':')[0].toLowerCase();
+    if (selfHost && hostname === selfHost) return 'internal';
+    return hostname.slice(0, 120);
+  } catch {
+    return 'direct';
+  }
+}
+
+function csvCell(value) {
+  const text = String(value ?? '');
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+async function buildAnalyticsData(store, url) {
+  const { days, since, to } = analyticsRange(url.searchParams.get('days'));
+  const siteId = url.searchParams.get('site_id') || null;
+  const shareId = url.searchParams.get('share_id') || null;
+  const rawLimit = Number(url.searchParams.get('limit') || 10);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 100) : 10;
+  const [viewRows, visitorRows, uniqueVisitors, topPaths, topReferrers] = await Promise.all([
+    store.getDailyViews(since, siteId, shareId),
+    store.getDailyVisitors(since, { siteId, shareId }),
+    store.getUniqueVisitors(since, { siteId, shareId }),
+    store.getAnalyticsPaths(since, { siteId, shareId, limit }),
+    store.getAnalyticsReferrers(since, { siteId, shareId, limit }),
+  ]);
+  const viewsByDay = new Map(viewRows.map((row) => [row.day, Number(row.views || 0)]));
+  const visitorsByDay = new Map(visitorRows.map((row) => [row.day, Number(row.visitors || 0)]));
+  const startMs = Date.parse(`${since}T00:00:00Z`);
+  const daily = [];
+  for (let i = 0; i < days; i += 1) {
+    const day = new Date(startMs + i * 86400000).toISOString().slice(0, 10);
+    daily.push({
+      day,
+      views: viewsByDay.get(day) || 0,
+      visitors: visitorsByDay.get(day) || 0,
+    });
+  }
+  const totalViews = daily.reduce((sum, item) => sum + item.views, 0);
+  return {
+    range: { from: since, to, days },
+    siteId,
+    shareId,
+    limit,
+    totals: { views: totalViews, uniqueVisitors: Number(uniqueVisitors || 0) },
+    daily,
+    topPaths,
+    topReferrers,
+  };
+}
+
+function buildAnalyticsCsv(data) {
+  const period = `${data.range.from}..${data.range.to}`;
+  const rows = [['section', 'period', 'dimension', 'value']];
+  rows.push(['summary', period, 'views', data.totals.views]);
+  rows.push(['summary', period, 'unique_visitors', data.totals.uniqueVisitors]);
+  for (const day of data.daily) {
+    rows.push(['daily', day.day, 'views', day.views]);
+    rows.push(['daily', day.day, 'unique_visitors', day.visitors]);
+  }
+  for (const row of data.topPaths) rows.push(['path', period, row.path, row.views]);
+  for (const row of data.topReferrers) rows.push(['referrer', period, row.referrer, row.views]);
+  return `${rows.map((row) => row.map(csvCell).join(',')).join('\n')}\n`;
 }
 
 function parsePagination(url, { defaultLimit = 50, maxLimit = 200 } = {}) {
@@ -1168,10 +1261,27 @@ export function createApp({ store, config, logger = console }) {
     };
 
     const segments = parseSiteSegments(tail);
-    if (!segments) return sendHtml(res, 404, notFoundHtml());
+    const gateHeaders = protectedShare ? { Vary: 'Cookie', 'Cache-Control': 'no-store' } : {};
+    if (!segments) return sendHtml(res, 404, notFoundHtml(), gateHeaders);
+
+    const reqPath = segments.length ? `/${segments.join('/')}` : '/';
+    const siteHeaders = resolveHeaderRules(site.headers || [], reqPath);
+    const redirect = resolveRedirect(site.redirects || [], reqPath, {
+      ident,
+      search: new URL(req.url || pathname, 'http://localhost').search,
+    });
+    if (redirect) {
+      res.writeHead(redirect.status, {
+        Location: redirect.location,
+        'Cache-Control': 'no-store',
+        ...SECURITY_HEADERS,
+        ...(protectedShare ? { Vary: 'Cookie' } : {}),
+        ...siteHeaders,
+      });
+      return res.end();
+    }
 
     const siteDir = siteContentDir(sitesDir, site);
-    const gateHeaders = protectedShare ? { Vary: 'Cookie', 'Cache-Control': 'no-store' } : {};
     let resolved = await resolveSiteFile(siteDir, segments);
     if (!resolved && site.spa) {
       const last = segments[segments.length - 1] || '';
@@ -1183,7 +1293,7 @@ export function createApp({ store, config, logger = console }) {
         const buf = await fsp.readFile(path.join(siteDir, '404.html'));
         custom404 = injectBadge(injectPreviewMeta(rewriteHtmlUrls(buf.toString('utf8'), ident), preview), share.token);
       } catch { /* no custom 404 page */ }
-      return sendHtml(res, 404, custom404 || notFoundHtml(), gateHeaders);
+      return sendHtml(res, 404, custom404 || notFoundHtml(), { ...gateHeaders, ...siteHeaders });
     }
 
     const contentType = contentTypeFor(resolved.filePath);
@@ -1195,6 +1305,7 @@ export function createApp({ store, config, logger = console }) {
       ETag: etag,
       ...(protectedShare ? { Vary: 'Cookie' } : {}),
       ...SECURITY_HEADERS,
+      ...siteHeaders,
     };
     if (req.headers['if-none-match'] === etag) {
       res.writeHead(304, baseHeaders);
@@ -1204,7 +1315,7 @@ export function createApp({ store, config, logger = console }) {
     if (isHtmlType(contentType)) {
       const maxViews = share.maxViews === null || share.maxViews === undefined ? null : Number(share.maxViews);
       if (maxViews !== null && Number(share.viewCount || 0) >= maxViews) {
-        return sendHtml(res, 410, limitReachedHtml(), gateHeaders);
+        return sendHtml(res, 410, limitReachedHtml(), { ...gateHeaders, ...siteHeaders });
       }
       const raw = await fsp.readFile(resolved.filePath);
       const html = injectBadge(injectPreviewMeta(rewriteHtmlUrls(raw.toString('utf8'), ident), preview), share.token);
@@ -1215,9 +1326,25 @@ export function createApp({ store, config, logger = console }) {
           const latest = await store.getShare(share.siteId, share.id);
           const latestNow = Date.now();
           if (!latest || latest.revokedAt || (latest.expiresAt && new Date(latest.expiresAt).getTime() <= latestNow)) {
-            return sendHtml(res, 404, notFoundHtml(), gateHeaders);
+            return sendHtml(res, 404, notFoundHtml(), { ...gateHeaders, ...siteHeaders });
           }
-          return sendHtml(res, 410, limitReachedHtml(), gateHeaders);
+          return sendHtml(res, 410, limitReachedHtml(), { ...gateHeaders, ...siteHeaders });
+        }
+        const referrer = trafficReferrer(req.headers.referer, req.headers.host);
+        const visitorHash = crypto
+          .createHmac('sha256', config.apiToken)
+          .update(`${clientIp(req, config)}\n${req.headers['user-agent'] || ''}`)
+          .digest('base64url')
+          .slice(0, 32);
+        try {
+          await store.recordTraffic({ shareId: share.id, path: reqPath, referrer, visitorHash });
+        } catch (err) {
+          logger.error?.(JSON.stringify({
+            level: 'error',
+            msg: 'traffic record failed',
+            shareId: share.id,
+            error: err?.message || String(err),
+          }));
         }
       }
       res.writeHead(200, { ...baseHeaders, 'Content-Length': body.length });
@@ -1337,8 +1464,14 @@ export function createApp({ store, config, logger = console }) {
           'sites.expire',
           'sites.batch',
           'sites.deploy_tokens',
+          'sites.redirects',
+          'sites.headers',
+          'sites.preflight',
+          'sites.version_diff',
           'shares.preview',
           'shares.qr_png',
+          'analytics.traffic',
+          'analytics.export',
           'upload.html',
           'unlock.json',
           'range',
@@ -1351,6 +1484,9 @@ export function createApp({ store, config, logger = console }) {
           maxSiteVersions: config.maxSiteVersions,
           maxSites: config.maxSites,
           maxTotalBytes: config.maxTotalBytes,
+          maxRedirects: MAX_REDIRECTS,
+          maxHeaderRules: MAX_HEADER_RULES,
+          analyticsRetentionDays: config.analyticsRetentionDays,
         },
       });
     }
@@ -1389,6 +1525,33 @@ export function createApp({ store, config, logger = console }) {
         });
       }
       return sendJson(res, 200, { sites: out, total, limit, offset, sort: rawSort, q });
+    }
+    if (pathname === '/v1/sites/preflight' && method === 'POST') {
+      const strict = ['1', 'true'].includes(String(url.searchParams.get('strict') || '').toLowerCase());
+      const upload = await receiveUpload(req);
+      try {
+        const report = await analyzeSiteDir(upload.stageDir, { strict });
+        const payload = {
+          ...report,
+          upload: {
+            sha256: upload.sha256,
+            fileCount: upload.fileCount,
+            totalBytes: upload.totalBytes,
+          },
+        };
+        await audit('site.preflight', 'system', 'preflight', {
+          ok: payload.ok,
+          strict,
+          fileCount: upload.fileCount,
+          totalBytes: upload.totalBytes,
+          errors: payload.errors.length,
+          warnings: payload.warnings.length,
+          brokenLinks: payload.summary.brokenLinks,
+        });
+        return sendJson(res, 200, payload);
+      } finally {
+        await upload.cleanup();
+      }
     }
     if (pathname === '/v1/sites/batch' && method === 'POST') {
       const body = await readJsonBody(req, 16 * 1024);
@@ -1584,6 +1747,7 @@ export function createApp({ store, config, logger = console }) {
           orphanSiteRetentionHours: config.gcOrphanSiteRetentionHours,
           expiredSiteRetentionHours: config.gcExpiredSiteRetentionHours,
           tmpRetentionHours: config.gcTmpRetentionHours,
+          analyticsRetentionDays: config.analyticsRetentionDays,
         },
       });
     }
@@ -1625,6 +1789,24 @@ export function createApp({ store, config, logger = console }) {
         siteId,
         shares,
       });
+    }
+    if (pathname === '/v1/analytics/overview' && method === 'GET') {
+      const data = await buildAnalyticsData(store, url);
+      return sendJson(res, 200, data);
+    }
+    if (pathname === '/v1/analytics/export' && method === 'GET') {
+      const format = String(url.searchParams.get('format') || 'csv').toLowerCase();
+      if (format !== 'csv') throw new HttpError(400, 'invalid_format', 'format must be csv');
+      const data = await buildAnalyticsData(store, url);
+      const body = Buffer.from(buildAnalyticsCsv(data), 'utf8');
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="fd-pages-analytics-${data.range.from}-${data.range.to}.csv"`,
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(body);
     }
     if (pathname === '/v1/audit' && method === 'GET') {
       const limitRaw = Number(url.searchParams.get('limit') || 100);
@@ -1732,6 +1914,8 @@ export function createApp({ store, config, logger = console }) {
           taskId: source.taskId || '',
           source: source.source || '',
           expiresAt: source.expiresAt || null,
+          redirects: source.redirects || [],
+          headers: source.headers || [],
         });
         await store.createSiteVersion({
           id: newVersionId(),
@@ -1829,7 +2013,7 @@ export function createApp({ store, config, logger = console }) {
       });
     }
     if (siteMatch && method === 'PATCH') {
-      const body = await readJsonBody(req, 8 * 1024);
+      const body = await readJsonBody(req, 64 * 1024);
       const patch = {};
       if (Object.prototype.hasOwnProperty.call(body, 'name')) {
         const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
@@ -1860,8 +2044,9 @@ export function createApp({ store, config, logger = console }) {
         patch.expiresAt = parseSiteExpiresAt(body[key]);
         break;
       }
+      parseSiteRulePatch(body, patch);
       if (Object.keys(patch).length === 0) {
-        throw new HttpError(400, 'empty_update', 'provide at least one of name, spa, owner, projectId, taskId, source, expires_at');
+        throw new HttpError(400, 'empty_update', 'provide at least one of name, spa, owner, projectId, taskId, source, expires_at, redirects, headers');
       }
       const row = await store.updateSite(siteMatch[1], patch);
       if (!row) return sendError(res, 404, 'site_not_found', 'site not found');
@@ -1900,6 +2085,39 @@ export function createApp({ store, config, logger = console }) {
       return handleActivateVersion(req, res, activateVersionMatch[1], Number(activateVersionMatch[2]));
     }
 
+    const diffMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/diff$/.exec(pathname);
+    if (diffMatch && method === 'GET') {
+      const site = await store.getSite(diffMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const parseVersionParam = (key) => {
+        const raw = url.searchParams.get(key);
+        if (!raw || !/^\d+$/.test(raw) || Number(raw) <= 0) {
+          throw new HttpError(400, 'invalid_version', `${key} must be a positive integer`);
+        }
+        return Number(raw);
+      };
+      const from = parseVersionParam('from');
+      const to = parseVersionParam('to');
+      const fromRow = await store.getSiteVersion(site.id, from);
+      if (!fromRow) return sendError(res, 404, 'version_not_found', 'site version not found');
+      const toRow = await store.getSiteVersion(site.id, to);
+      if (!toRow) return sendError(res, 404, 'version_not_found', 'site version not found');
+      const fromDir = siteVersionDir(sitesDir, site.id, from);
+      const toDir = siteVersionDir(sitesDir, site.id, to);
+      try {
+        const [fromStat, toStat] = await Promise.all([fsp.stat(fromDir), fsp.stat(toDir)]);
+        if (!fromStat.isDirectory() || !toStat.isDirectory()) throw new Error('not a directory');
+      } catch {
+        return sendError(res, 404, 'site_files_missing', 'site version files are missing');
+      }
+      const diff = await diffVersionDirs(fromDir, toDir);
+      return sendJson(res, 200, {
+        siteId: site.id,
+        from: serializeSiteVersion(fromRow, site.currentVersion),
+        to: serializeSiteVersion(toRow, site.currentVersion),
+        ...diff,
+      });
+    }
     const versionMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/versions\/(\d+)$/.exec(pathname);
     if (versionMatch && method === 'DELETE') {
       const site = await store.getSite(versionMatch[1]);

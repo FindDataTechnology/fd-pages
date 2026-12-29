@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS pages_sites (
   task_id TEXT NOT NULL DEFAULT '',
   source TEXT NOT NULL DEFAULT '',
   expires_at TIMESTAMPTZ,
+  redirects JSONB NOT NULL DEFAULT '[]'::jsonb,
+  headers JSONB NOT NULL DEFAULT '[]'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
@@ -25,6 +27,8 @@ ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS task_id TEXT NOT NULL DEFAULT '
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS current_version INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS redirects JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS headers JSONB NOT NULL DEFAULT '[]'::jsonb;
 CREATE INDEX IF NOT EXISTS pages_sites_created_idx ON pages_sites (created_at DESC);
 CREATE INDEX IF NOT EXISTS pages_sites_owner_idx ON pages_sites (owner);
 CREATE INDEX IF NOT EXISTS pages_sites_project_idx ON pages_sites (project_id);
@@ -91,6 +95,33 @@ CREATE TABLE IF NOT EXISTS pages_share_daily_views (
 );
 CREATE INDEX IF NOT EXISTS pages_share_daily_views_day_idx ON pages_share_daily_views (day);
 
+CREATE TABLE IF NOT EXISTS pages_share_path_daily_views (
+  share_id TEXT NOT NULL REFERENCES pages_shares(id) ON DELETE CASCADE,
+  day DATE NOT NULL,
+  path TEXT NOT NULL,
+  views BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (share_id, day, path)
+);
+CREATE INDEX IF NOT EXISTS pages_share_path_daily_views_day_idx ON pages_share_path_daily_views (day);
+
+CREATE TABLE IF NOT EXISTS pages_share_referrer_daily_views (
+  share_id TEXT NOT NULL REFERENCES pages_shares(id) ON DELETE CASCADE,
+  day DATE NOT NULL,
+  referrer TEXT NOT NULL,
+  views BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (share_id, day, referrer)
+);
+CREATE INDEX IF NOT EXISTS pages_share_referrer_daily_views_day_idx ON pages_share_referrer_daily_views (day);
+
+CREATE TABLE IF NOT EXISTS pages_share_daily_visitors (
+  share_id TEXT NOT NULL REFERENCES pages_shares(id) ON DELETE CASCADE,
+  day DATE NOT NULL,
+  visitor_hash TEXT NOT NULL,
+  PRIMARY KEY (share_id, day, visitor_hash)
+);
+CREATE INDEX IF NOT EXISTS pages_share_daily_visitors_day_idx ON pages_share_daily_visitors (day);
+CREATE INDEX IF NOT EXISTS pages_share_daily_visitors_hash_idx ON pages_share_daily_visitors (visitor_hash);
+
 CREATE TABLE IF NOT EXISTS pages_reports (
   id TEXT PRIMARY KEY,
   token TEXT,
@@ -117,7 +148,7 @@ CREATE INDEX IF NOT EXISTS pages_audit_log_action_idx ON pages_audit_log (action
 
 const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa,
   current_version AS "currentVersion", owner, project_id AS "projectId", task_id AS "taskId", source,
-  expires_at AS "expiresAt", created_at AS "createdAt"`;
+  expires_at AS "expiresAt", redirects, headers, created_at AS "createdAt"`;
 const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, created_at AS "createdAt"`;
 const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, title, description, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
@@ -173,8 +204,8 @@ export class PgStore {
   // --- sites -------------------------------------------------------------
   async createSite(site) {
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, current_version, owner, project_id, task_id, source, expires_at)
-       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11, $12) RETURNING ${SITE_COLS}`,
+      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, current_version, owner, project_id, task_id, source, expires_at, redirects, headers)
+       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING ${SITE_COLS}`,
       [
         site.id,
         site.name,
@@ -188,6 +219,8 @@ export class PgStore {
         site.taskId || '',
         site.source || '',
         site.expiresAt || null,
+        JSON.stringify(Array.isArray(site.redirects) ? site.redirects : []),
+        JSON.stringify(Array.isArray(site.headers) ? site.headers : []),
       ],
     );
     return rows[0];
@@ -240,12 +273,17 @@ export class PgStore {
       taskId: 'task_id',
       source: 'source',
       expiresAt: 'expires_at',
+      redirects: 'redirects',
+      headers: 'headers',
     };
     const sets = [];
     const params = [];
     for (const [key, col] of Object.entries(cols)) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) {
-        params.push(patch[key]);
+        const value = key === 'redirects' || key === 'headers'
+          ? JSON.stringify(Array.isArray(patch[key]) ? patch[key] : [])
+          : patch[key];
+        params.push(value);
         sets.push(`${col} = $${params.length}`);
       }
     }
@@ -505,17 +543,118 @@ export class PgStore {
     return true;
   }
 
-  async getDailyViews(sinceDay, siteId = null) {
+  async getDailyViews(sinceDay, siteId = null, shareId = null) {
     const { rows } = await this.pool.query(
       `SELECT to_char(d.day, 'YYYY-MM-DD') AS day, SUM(d.views)::text AS views
        FROM pages_share_daily_views d
        JOIN pages_shares sh ON sh.id = d.share_id
        WHERE d.day >= $1::date
          AND ($2::text IS NULL OR sh.site_id = $2)
+         AND ($3::text IS NULL OR sh.id = $3)
        GROUP BY d.day ORDER BY d.day ASC`,
-      [sinceDay, siteId || null],
+      [sinceDay, siteId || null, shareId || null],
     );
     return rows.map((r) => ({ day: r.day, views: Number(r.views || 0) }));
+  }
+
+  async recordTraffic({ shareId, path: pagePath, referrer, visitorHash }) {
+    const day = new Date().toISOString().slice(0, 10);
+    const queries = [
+      this.pool.query(
+        `INSERT INTO pages_share_path_daily_views (share_id, day, path, views)
+         VALUES ($1, $2::date, $3, 1)
+         ON CONFLICT (share_id, day, path) DO UPDATE
+         SET views = pages_share_path_daily_views.views + 1`,
+        [shareId, day, pagePath || '/'],
+      ),
+      this.pool.query(
+        `INSERT INTO pages_share_referrer_daily_views (share_id, day, referrer, views)
+         VALUES ($1, $2::date, $3, 1)
+         ON CONFLICT (share_id, day, referrer) DO UPDATE
+         SET views = pages_share_referrer_daily_views.views + 1`,
+        [shareId, day, referrer || 'direct'],
+      ),
+    ];
+    if (visitorHash) {
+      queries.push(this.pool.query(
+        `INSERT INTO pages_share_daily_visitors (share_id, day, visitor_hash)
+         VALUES ($1, $2::date, $3)
+         ON CONFLICT DO NOTHING`,
+        [shareId, day, visitorHash],
+      ));
+    }
+    await Promise.all(queries);
+  }
+
+  async getUniqueVisitors(sinceDay, { siteId = null, shareId = null } = {}) {
+    const { rows } = await this.pool.query(
+      `SELECT COUNT(DISTINCT v.visitor_hash)::int AS visitors
+       FROM pages_share_daily_visitors v
+       JOIN pages_shares sh ON sh.id = v.share_id
+       WHERE v.day >= $1::date
+         AND ($2::text IS NULL OR sh.site_id = $2)
+         AND ($3::text IS NULL OR sh.id = $3)`,
+      [sinceDay, siteId || null, shareId || null],
+    );
+    return Number(rows[0]?.visitors || 0);
+  }
+
+  async getDailyVisitors(sinceDay, { siteId = null, shareId = null } = {}) {
+    const { rows } = await this.pool.query(
+      `SELECT to_char(v.day, 'YYYY-MM-DD') AS day,
+              COUNT(DISTINCT v.visitor_hash)::int AS visitors
+       FROM pages_share_daily_visitors v
+       JOIN pages_shares sh ON sh.id = v.share_id
+       WHERE v.day >= $1::date
+         AND ($2::text IS NULL OR sh.site_id = $2)
+         AND ($3::text IS NULL OR sh.id = $3)
+       GROUP BY v.day ORDER BY v.day ASC`,
+      [sinceDay, siteId || null, shareId || null],
+    );
+    return rows.map((r) => ({ day: r.day, visitors: Number(r.visitors || 0) }));
+  }
+
+  async getAnalyticsPaths(sinceDay, { siteId = null, shareId = null, limit = 20 } = {}) {
+    const { rows } = await this.pool.query(
+      `SELECT p.path, SUM(p.views)::text AS views
+       FROM pages_share_path_daily_views p
+       JOIN pages_shares sh ON sh.id = p.share_id
+       WHERE p.day >= $1::date
+         AND ($2::text IS NULL OR sh.site_id = $2)
+         AND ($3::text IS NULL OR sh.id = $3)
+       GROUP BY p.path
+       ORDER BY SUM(p.views) DESC, p.path ASC
+       LIMIT $4`,
+      [sinceDay, siteId || null, shareId || null, limit],
+    );
+    return rows.map((r) => ({ path: r.path, views: Number(r.views || 0) }));
+  }
+
+  async getAnalyticsReferrers(sinceDay, { siteId = null, shareId = null, limit = 20 } = {}) {
+    const { rows } = await this.pool.query(
+      `SELECT r.referrer, SUM(r.views)::text AS views
+       FROM pages_share_referrer_daily_views r
+       JOIN pages_shares sh ON sh.id = r.share_id
+       WHERE r.day >= $1::date
+         AND ($2::text IS NULL OR sh.site_id = $2)
+         AND ($3::text IS NULL OR sh.id = $3)
+       GROUP BY r.referrer
+       ORDER BY SUM(r.views) DESC, r.referrer ASC
+       LIMIT $4`,
+      [sinceDay, siteId || null, shareId || null, limit],
+    );
+    return rows.map((r) => ({ referrer: r.referrer, views: Number(r.views || 0) }));
+  }
+
+  async deleteAnalyticsBefore(day) {
+    const paths = await this.pool.query('DELETE FROM pages_share_path_daily_views WHERE day < $1::date', [day]);
+    const referrers = await this.pool.query('DELETE FROM pages_share_referrer_daily_views WHERE day < $1::date', [day]);
+    const visitors = await this.pool.query('DELETE FROM pages_share_daily_visitors WHERE day < $1::date', [day]);
+    return {
+      paths: Number(paths.rowCount || 0),
+      referrers: Number(referrers.rowCount || 0),
+      visitors: Number(visitors.rowCount || 0),
+    };
   }
 
   async getSiteDailyViews(sinceDay, limit = 20) {

@@ -47,6 +47,9 @@ export function loadConfig(env = process.env) {
     gcOrphanSiteRetentionHours: nonNegativeIntEnv(env.PAGES_ORPHAN_SITE_RETENTION_HOURS, 24),
     gcExpiredSiteRetentionHours: nonNegativeIntEnv(env.PAGES_EXPIRED_SITE_RETENTION_HOURS, 24),
     gcTmpRetentionHours: nonNegativeIntEnv(env.PAGES_TMP_RETENTION_HOURS, 24),
+    // Detailed traffic analytics (paths, referrers, visitor hashes) are
+    // aggregated per share/day and pruned by GC after this many days.
+    analyticsRetentionDays: nonNegativeIntEnv(env.PAGES_ANALYTICS_RETENTION_DAYS, 90),
     // Site releases: keep at most this many versions per site, pruning the
     // oldest non-current version dirs/rows after a successful update.
     maxSiteVersions: intEnv(env.PAGES_MAX_SITE_VERSIONS, 10),
@@ -57,6 +60,6 @@ export function loadConfig(env = process.env) {
     // creation and takedown send a structured JSON payload with a text field.
     alertWebhookUrl: String(env.PAGES_ALERT_WEBHOOK_URL || '').trim(),
     trustProxy: env.PAGES_TRUST_PROXY !== '0',
-    version: '0.7.0',
+    version: '0.8.0',
   };
 }

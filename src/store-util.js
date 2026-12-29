@@ -30,6 +30,12 @@ export function serializeSite(row) {
     source: row.source || '',
     expiresAt: iso(row.expiresAt),
     expired: Boolean(row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()),
+    redirects: Array.isArray(row.redirects)
+      ? row.redirects.map((rule) => ({ from: rule.from, to: rule.to, status: Number(rule.status || 302) }))
+      : [],
+    headers: Array.isArray(row.headers)
+      ? row.headers.map((rule) => ({ source: rule.source, headers: { ...(rule.headers || {}) } }))
+      : [],
     createdAt: iso(row.createdAt),
   };
 }

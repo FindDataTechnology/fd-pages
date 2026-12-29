@@ -7,8 +7,8 @@ import path from 'node:path';
 import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
 
-const CLI_VERSION = '0.7.0';
-const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'version']);
+const CLI_VERSION = '0.8.0';
+const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'version', 'strict', 'csv']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 
 Environment:
@@ -18,6 +18,7 @@ Environment:
 
 Usage:
   fd-pages meta
+  fd-pages preflight <dir|zip|html> [--strict] [--json]
   fd-pages publish <dir|zip|html> [--name N] [--slug S] [--ttl-hours H]
                    [--label L] [--title T] [--description D] [--expires-at ISO]
                    [--access-code C] [--max-views N] [--spa]
@@ -32,13 +33,17 @@ Usage:
   fd-pages delete <siteId>
   fd-pages clone <siteId> [--name N]
   fd-pages update <siteId> [--name N] [--owner O] [--project P] [--task T]
-                  [--source S] [--spa|--no-spa] [--expires-at ISO|none] [--json]
+                  [--source S] [--spa|--no-spa] [--expires-at ISO|none]
+                  [--redirects-file FILE] [--headers-file FILE] [--json]
   fd-pages export <siteId> <out.zip> [--version N]
   fd-pages qr <token|slug> [--size 240] [--format svg|png] [--out qr.svg] [--json]
   fd-pages deploy-token create <siteId> [--label L] [--ttl-hours H] [--json]
   fd-pages deploy-token list <siteId> [--json]
   fd-pages deploy-token revoke <siteId> <tokenId> [--json]
   fd-pages deploy <token> <dir|zip|html> [--note N] [--spa] [--json]
+  fd-pages diff <siteId> <fromVersion> <toVersion> [--json]
+  fd-pages analytics [--days N] [--site ID] [--share ID] [--limit N]
+                     [--csv] [--out analytics.csv] [--json]
   fd-pages help | --version`;
 
 function parseArgs(argv) {
@@ -102,6 +107,20 @@ function siteOptionsFrom(opts, defaultName) {
   if (typeof opts['task-id'] === 'string') out.taskId = opts['task-id'];
   if (typeof opts.source === 'string') out.source = opts.source;
   return out;
+}
+
+async function loadRuleArray(file, field) {
+  let parsed;
+  try {
+    parsed = JSON.parse(await fsp.readFile(file, 'utf8'));
+  } catch (err) {
+    throw new Error(`failed to read ${file}: ${err?.message || String(err)}`);
+  }
+  const value = Array.isArray(parsed) ? parsed : parsed && parsed[field];
+  if (!Array.isArray(value)) {
+    throw new Error(`${file} must contain a JSON array or an object with a "${field}" array`);
+  }
+  return value;
 }
 
 function usageError(message) {
@@ -196,6 +215,35 @@ async function main() {
       console.log(`public: ${meta.publicBaseUrl}`);
       console.log(`capabilities: ${meta.capabilities.join(', ')}`);
     }
+    return;
+  }
+
+  if (cmd === 'preflight') {
+    const target = positionals[1];
+    if (!target) throw usageError('preflight requires <dir|zip|html>');
+    const stat = await fsp.stat(target);
+    let report;
+    if (stat.isDirectory()) {
+      const tmpZip = path.join(os.tmpdir(), `fd-pages-preflight-${process.pid}-${Date.now()}.zip`);
+      try {
+        await buildStoredZip(target, tmpZip);
+        report = await pages.preflightZip(await fsp.readFile(tmpZip), { strict: Boolean(opts.strict) });
+      } finally {
+        await fsp.rm(tmpZip, { force: true }).catch(() => {});
+      }
+    } else if (/\.(html?|xhtml)$/i.test(target)) {
+      report = await pages.preflightHtml(await fsp.readFile(target, 'utf8'), { strict: Boolean(opts.strict) });
+    } else {
+      report = await pages.preflightZip(await fsp.readFile(target), { strict: Boolean(opts.strict) });
+    }
+    if (wantsJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(`ok=${report.ok} strict=${report.strict} files=${report.summary.fileCount} bytes=${report.summary.totalBytes} brokenLinks=${report.summary.brokenLinks} rootRelativeRefs=${report.summary.rootRelativeRefs}`);
+      for (const error of report.errors) console.log(`error ${error.code}: ${error.message}`);
+      for (const warning of report.warnings) console.log(`warning ${warning.code}: ${warning.message}${warning.file ? ` (${warning.file})` : ''}`);
+    }
+    if (!report.ok) process.exitCode = 2;
     return;
   }
 
@@ -342,9 +390,17 @@ async function main() {
     if (typeof opts['expires-at'] === 'string') {
       patch.expiresAt = opts['expires-at'].toLowerCase() === 'none' ? null : opts['expires-at'];
     }
+    if (typeof opts['redirects-file'] === 'string') {
+      patch.redirects = await loadRuleArray(opts['redirects-file'], 'redirects');
+    }
+    if (typeof opts['headers-file'] === 'string') {
+      patch.headers = await loadRuleArray(opts['headers-file'], 'headers');
+    }
     const data = await pages.updateSite(siteId, patch);
     if (wantsJson) console.log(JSON.stringify(data, null, 2));
-    else console.log(`updated ${data.site.id} (${data.site.name}) expires=${data.site.expiresAt || 'never'} spa=${data.site.spa}`);
+    else {
+      console.log(`updated ${data.site.id} (${data.site.name}) expires=${data.site.expiresAt || 'never'} spa=${data.site.spa} redirects=${data.site.redirects.length} headers=${data.site.headers.length}`);
+    }
     return;
   }
 
@@ -392,6 +448,54 @@ async function main() {
     await fsp.writeFile(outFile, buf);
     if (wantsJson) console.log(JSON.stringify({ file: outFile, bytes: buf.length, siteId, version: version || null }, null, 2));
     else console.log(`wrote ${outFile} (${buf.length} bytes)`);
+    return;
+  }
+
+  if (cmd === 'diff') {
+    const [, siteId, fromRaw, toRaw] = positionals;
+    if (!siteId || !fromRaw || !toRaw) throw usageError('diff requires <siteId> <fromVersion> <toVersion>');
+    if (!/^\d+$/.test(fromRaw) || !/^\d+$/.test(toRaw) || Number(fromRaw) <= 0 || Number(toRaw) <= 0) {
+      throw new Error('fromVersion and toVersion must be positive integers');
+    }
+    const data = await pages.diffVersions(siteId, { from: Number(fromRaw), to: Number(toRaw) });
+    if (wantsJson) {
+      console.log(JSON.stringify(data, null, 2));
+    } else {
+      console.log(`diff ${siteId} v${data.from.version} -> v${data.to.version}: +${data.summary.added} -${data.summary.removed} ~${data.summary.changed} =${data.summary.unchanged} delta=${data.summary.totalDeltaBytes} bytes`);
+      for (const f of data.added) console.log(`+ ${f.path} (${f.bytes} bytes)`);
+      for (const f of data.removed) console.log(`- ${f.path} (${f.bytes} bytes)`);
+      for (const f of data.changed) console.log(`~ ${f.path} (${f.fromBytes} -> ${f.toBytes} bytes)`);
+    }
+    return;
+  }
+
+  if (cmd === 'analytics') {
+    const options = {
+      days: numberOpt(opts, 'days', 'days'),
+      siteId: typeof opts.site === 'string' ? opts.site : undefined,
+      shareId: typeof opts.share === 'string' ? opts.share : undefined,
+      limit: numberOpt(opts, 'limit', 'limit'),
+    };
+    if (opts.csv) {
+      const csv = await pages.exportAnalyticsCsv(options);
+      if (typeof opts.out === 'string') {
+        await fsp.writeFile(opts.out, csv);
+        if (wantsJson) console.log(JSON.stringify({ file: opts.out, bytes: Buffer.byteLength(csv) }, null, 2));
+        else console.log(`wrote ${opts.out} (${Buffer.byteLength(csv)} bytes)`);
+      } else {
+        process.stdout.write(csv);
+      }
+      return;
+    }
+    const data = await pages.getAnalyticsOverview(options);
+    if (wantsJson) {
+      console.log(JSON.stringify(data, null, 2));
+    } else {
+      console.log(`range=${data.range.from}..${data.range.to} views=${data.totals.views} uniqueVisitors=${data.totals.uniqueVisitors}`);
+      for (const day of data.daily) console.log(`daily ${day.day} views=${day.views} visitors=${day.visitors}`);
+      for (const row of data.topPaths) console.log(`path ${row.path} views=${row.views}`);
+      for (const row of data.topReferrers) console.log(`referrer ${row.referrer} views=${row.views}`);
+    }
     return;
   }
 
