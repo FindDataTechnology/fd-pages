@@ -3,7 +3,7 @@
   "envelope": "spec-envelope/1",
   "id": "pkt-001-feature-spec",
   "title": "行为规格文档",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "status": "review",
   "owner": "tide",
   "objectType": "document",
@@ -31,7 +31,7 @@
           "初始状态为 status=pending、verified=false、tlsStatus=pending_domain_verification、tls.status=pending_domain_verification、activationStatus=pending、activationBlockers=[]",
           "CLI 与管理台展示同一份 TXT 与 CNAME/A 指引，目标地址来自平台配置而不是硬编码的主站主机名"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A1-CONSTRAINTS-PRESERVED",
@@ -47,7 +47,7 @@
           "保留后缀返回 400 reserved_hostname；重复主机返回 409 domain_taken；跨 owner 站点返回 404 site_not_found；超出每站点域名配额返回 429 domain_limit；只读令牌返回 403 forbidden；无令牌返回 401 unauthorized；非法主机名返回 400 invalid_hostname",
           "所有拒绝均不创建域名记录、不触发边缘授权或证书动作，既有域名与站点状态保持不变"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A1-ACTIVATE-UNVERIFIED",
@@ -64,7 +64,7 @@
           "域名保持 status=pending、tlsStatus=pending_domain_verification、activationStatus=pending，不写 site.domain.activated 事件，不产生成功的 site.domain.activate 审计",
           "随后完成 TXT 验证后 status=active、activationStatus 仍为 pending，等待显式触发激活"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A2-ACTIVATE-SUCCESS",
@@ -85,7 +85,7 @@
           "CLI domain activate 轮询到终态后退出码 0，--json 输出终态域名视图；管理台轮询同一 GET 端点；SDK activateDomain 返回 202 响应并可用 getDomain 轮询至终态",
           "站点当前版本、版本列表与文件内容保持不变；GET /v1/sites/{siteId}、GET /v1/sites/{siteId}/domains 与 GET /v1/domains 同步返回 active 状态"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A2-BLOCKED-DNS-RETRY",
@@ -103,7 +103,7 @@
           "修复后第二次激活再次返回 202、轮询终态为 activationStatus=active、activationBlockers=[]、tlsStatus=active、activated=true，此时才产生 1 条 site.domain.activated 投递",
           "阻塞与成功两次激活在审计中均可按同一 domainId 追溯，不需要删除重建域名"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A2-BLOCKED-CERT-RETRY",
@@ -120,7 +120,7 @@
           "域名视图与 GET /v1/sites/{siteId}/domains 同步展示 blocked 状态与 blockers，不出现 active",
           "修复后重试返回 202 并轮询为 activationStatus=active、tlsStatus=active、activationBlockers=[]、activated=true，site.domain.activated 仅发 1 次，无需重建域名"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A2-IDEMPOTENT",
@@ -137,7 +137,7 @@
           "并发触发时只有一次非 active→active 翻转产生 activated=true 与 1 条 site.domain.activated，其余请求返回 activated=false 或轮询到 active",
           "站点内容、版本与发布状态保持不变"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A2-SURFACES",
@@ -157,7 +157,7 @@
           "管理台域名行展示 activationStatus、tlsStatus、activationBlockers 与 activationUpdatedAt，点击「一键激活」后轮询 GET /v1/sites/{siteId}/domains/{domainId} 更新为 active/blocked 并展示 blockers",
           "GET /v1/sites/{siteId}/domains、GET /v1/sites/{siteId} 与 GET /v1/domains 返回同一份激活状态，不出现不同入口状态不一致"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-ACTIVATE-AUTH-SCOPE",
@@ -174,7 +174,7 @@
           "alpha sites:read 返回 403 forbidden；无令牌返回 401 unauthorized；跨 owner 访问站点域名返回 404 site_not_found；不存在的 domainId 返回 404 domain_not_found",
           "所有拒绝不改变任何域名状态、不发起探测或边缘授权，也不产生 site.domain.activated 事件或成功激活审计"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A3-REVOKE-SUSPENDED",
@@ -193,7 +193,7 @@
           "站点暂停与恢复操作及拒绝记录可在审计中追溯",
           "恢复站点后按域授权重新返回 allowed=true，Host 访问恢复 200 与站点内容"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A3-REVOKE-DELETED-EXPIRED",
@@ -209,7 +209,7 @@
           "以原 Host 访问 https://<hostname>/（到达 fd-pages 时）：站点已过期但域名行仍存在时返回 404（带 X-FD-Pages-Edge: custom-domain 与 Cache-Control: no-store）；域名被删除、站点被删除导致域名行不存在时，fd-pages 对既非平台主机名也非已绑定自定义域名的 Host 请求一律返回 404（带 X-FD-Pages-Edge: custom-domain 与 Cache-Control: no-store），禁止落入平台路由返回 200 首页，不返回任何站点内容或 owner 数据",
           "边缘不再为这些 hostname 签发新证书；上述每种拒绝写审计 edge.ask（hostname、allowed=false、reason），删除或过期导致的撤销可按 hostname 追溯"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-EDGE-ASK-ALLOW",
@@ -227,7 +227,7 @@
           "写入一条按域授权审计 edge.ask（含 hostname、allowed=true、reason；不记录令牌明文）",
           "TXT 已验证但尚未激活（tlsStatus=edge_activation_required）的域名同样允许，保证激活过程中边缘可签发证书"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-EDGE-ASK-DENY",
@@ -243,7 +243,7 @@
           "不返回任何 owner 数据，不修改域名或站点状态",
           "每次拒绝写入审计 edge.ask（含 hostname、allowed=false、reason；不记录令牌明文）"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-EDGE-ASK-AUTH-FAILCLOSED",
@@ -362,7 +362,7 @@
           "/v1/meta 与任何管理响应均不包含 PAGES_EDGE_ASK_TOKEN、PAGES_API_TOKEN 等凭据值",
           "文档记录的激活状态字段（activationStatus、activationBlockers、activationUpdatedAt、activated 与 tlsStatus、tls.*）、异步 202/轮询/已 active 返回 200 语义、错误码（409 domain_not_verified、404 site_not_found/domain_not_found 等）、X-FD-Pages-Edge-Token 请求头名称、环境变量与部署仓边缘配置路径、回滚方案完整且与实现一致"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-EDGE-DEPLOY-ROLLBACK",
@@ -503,6 +503,10 @@
     {
       "version": "0.3.0",
       "change": "按 scenario-review judge 4 条 findings 修订：冻结激活接口 202 受理+单域名 GET 轮询与已 active 返回 200 契约及 activated/blockers 字段、冻结能力名 sites.domain_activate 与 X-FD-Pages-Edge-Token 请求头、统一暂停 410/过期与删除后自定义域名 Host 404（不得回退平台首页 200）语义并消除三个撤销场景重复、明确续期告警与退避策略"
+    },
+    {
+      "version": "0.4.0",
+      "change": "verify 阶段实测收口：14 个场景经 node --test（test/domain-self-service.test.js 16 项 + test/domain-activation.test.js 等，44 pass/0 fail）与真实 PostgreSQL 临时库冒烟（PgStore 激活/幂等/暂停撤销/v0.17→v0.18 原地迁移）通过，状态置 passing；SCN-EDGE-ASK-AUTH-FAILCLOSED 与 SCN-EDGE-REVOKE-404-410 仅 fd-pages 侧通过、边缘侧与 SCN-EDGE-TLS-ISSUE-ROUTE、SCN-EDGE-CERT-REUSE-RENEW-PERSIST、SCN-PHASE0-PRECONDITION-EVIDENCE、SCN-PHASE0-BLOCKED、SCN-EDGE-DEPLOY-ROLLBACK、SCN-PROD-FULL-ACCEPTANCE 因缺候选边缘主机/部署仓/生产环境保持 planned，整体 verify 标记 BLOCKED"
     }
   ]
 }
