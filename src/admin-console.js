@@ -1,4 +1,4 @@
-export function adminConsoleHtml({ version = '0.12.0', publicBaseUrl = '' } = {}) {
+export function adminConsoleHtml({ version = '0.13.0', publicBaseUrl = '' } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -140,7 +140,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       <div class="card">
         <div class="row spread"><h2>分享链接</h2><button data-action="refresh-tab">刷新</button></div>
         <div class="toolbar">
-          <select id="shares-status"><option value="all">全部</option><option value="active">有效</option><option value="expired">已过期</option><option value="revoked">已撤销</option></select>
+          <select id="shares-status"><option value="all">全部</option><option value="active">有效</option><option value="scheduled">待生效</option><option value="expired">已过期</option><option value="revoked">已撤销</option></select>
           <input id="shares-q" placeholder="搜索标签 / slug / 站点名">
           <button id="shares-search-btn" class="primary" type="button">查询</button>
           <button id="shares-export-btn" type="button">导出 CSV</button>
@@ -174,6 +174,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
           <input id="webhook-url" placeholder="接收地址 https://example.com/hooks/fd-pages" style="min-width:300px">
           <input id="webhook-desc" placeholder="说明（可选）">
           <input id="webhook-events" placeholder="事件列表：* 或 site.created,share.created" style="min-width:280px">
+          <input id="webhook-site-ids" placeholder="站点过滤（可选，逗号分隔 site id，留空=全部）" style="min-width:260px">
           <button id="webhook-create-btn" class="primary" type="button">创建</button>
         </div>
         <div class="small muted">签名头：X-FD-Pages-Signature: sha256=HMAC_SHA256(secret, timestamp + "." + 原始请求体)；同时发送 X-FD-Pages-Event / X-FD-Pages-Delivery / X-FD-Pages-Attempt / X-FD-Pages-Timestamp。</div>
@@ -194,7 +195,10 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         <div class="row spread"><h2>审计日志</h2><div class="row">
           <input id="audit-action" placeholder="按 action 过滤，如 site.create">
           <input id="audit-subject" placeholder="按 subject_id 过滤">
+          <input id="audit-from" placeholder="起始 ISO / 日期，如 2026-12-29">
+          <input id="audit-to" placeholder="结束 ISO / 日期，如 2026-12-29">
           <input id="audit-limit" type="number" min="1" max="10000" value="100" style="width:90px">
+          <input id="audit-offset" type="number" min="0" value="0" style="width:90px" title="偏移量">
           <button id="audit-load-btn" class="primary" type="button">查询</button>
           <button id="audit-export-btn" type="button">导出 CSV</button>
         </div></div>
@@ -396,10 +400,14 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       var meta = [];
       if (sh.pinnedVersion) meta.push('固定 v' + sh.pinnedVersion);
       if ((sh.allowedCidrs || []).length) meta.push('IP 白名单 ' + sh.allowedCidrs.length + ' 条');
+      if (sh.status === 'scheduled' && sh.startsAt) meta.push('待生效 ' + fmtTime(sh.startsAt));
+      if (sh.bannerText) meta.push('横幅：' + String(sh.bannerText).slice(0, 30));
       return '<li>' + esc(sh.url || sh.slug || sh.token) + ' · 访问 ' + esc(sh.viewCount) + (meta.length ? ' · ' + esc(meta.join(' · ')) : '') + (sh.revokedAt ? ' · 已撤销' : '') + '</li>';
     }).join('');
+    var maxVersions = data.site.maxVersions;
+    var retentionText = maxVersions === null || maxVersions === undefined ? '跟随全局' : (maxVersions + ' 个');
     $('site-detail').innerHTML = '<div class="card" style="margin-top:12px"><h3>站点详情 ' + esc(data.site.name) + '</h3>' +
-      '<div class="small muted">ID: <code>' + esc(data.site.id) + '</code> · 状态：' + (data.site.suspended ? ('已暂停（' + esc(data.site.suspendReason || '无原因') + '）') : '正常') + ' · 规则：重定向 ' + esc((data.site.redirects || []).length) + ' 条，自定义头 ' + esc((data.site.headers || []).length) + ' 组</div>' +
+      '<div class="small muted">ID: <code>' + esc(data.site.id) + '</code> · 状态：' + (data.site.suspended ? ('已暂停（' + esc(data.site.suspendReason || '无原因') + '）') : '正常') + ' · 版本保留：' + esc(retentionText) + ' <button class="small" data-action="site-version-limit" data-id="' + esc(data.site.id) + '" data-max="' + esc(maxVersions === null || maxVersions === undefined ? '' : maxVersions) + '">设置版本保留</button> · 规则：重定向 ' + esc((data.site.redirects || []).length) + ' 条，自定义头 ' + esc((data.site.headers || []).length) + ' 组</div>' +
       '<h3>版本</h3><ul class="small">' + (versions || '<li>无版本记录</li>') + '</ul>' +
       '<h3>分享</h3><ul class="small">' + (shares || '<li>暂无分享</li>') + '</ul>' +
       '<button class="small" data-action="site-detail-close">关闭详情</button></div>';
@@ -408,6 +416,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
   function shareStatus(sh) {
     if (sh.revokedAt) return { text: '已撤销', cls: 'failed' };
     if (sh.expiresAt && new Date(sh.expiresAt).getTime() <= Date.now()) return { text: '已过期', cls: 'pending' };
+    if (sh.startsAt && new Date(sh.startsAt).getTime() > Date.now()) return { text: '待生效', cls: 'pending' };
     return { text: '有效', cls: 'ok' };
   }
   async function loadShares() {
@@ -423,7 +432,10 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       var policy = [];
       if (sh.pinnedVersion) policy.push('<div>固定 v' + esc(sh.pinnedVersion) + '</div>');
       if ((sh.allowedCidrs || []).length) policy.push('<div class="small muted" title="' + esc(sh.allowedCidrs.join(', ')) + '">IP 白名单 ' + esc(sh.allowedCidrs.length) + ' 条</div>');
+      if (sh.startsAt) policy.push('<div class="small ' + (st.text === '待生效' ? '' : 'muted') + '">定时 ' + esc(fmtTime(sh.startsAt)) + '</div>');
+      if (sh.bannerText) policy.push('<div class="small muted" title="' + esc(sh.bannerText) + '">横幅：' + esc(String(sh.bannerText).slice(0, 18)) + '</div>');
       var cidrsAttr = (sh.allowedCidrs || []).join(',');
+      var manageable = st.text === '有效' || st.text === '待生效';
       return '<tr>' +
         '<td><div>' + esc(sh.site && sh.site.name || '-') + '</div><div class="small muted"><code>' + esc(sh.id) + '</code></div></td>' +
         '<td>' + esc(sh.label || sh.title || '-') + '<div class="small muted">' + esc(sh.slug || 'token') + '</div></td>' +
@@ -432,9 +444,9 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         '<td><span class="status ' + st.cls + '">' + st.text + '</span><div class="small muted">访问 ' + esc(sh.viewCount) + '</div></td>' +
         '<td><div class="row">' +
         (sh.url ? '<button class="small" data-action="copy-text" data-text="' + esc(sh.url) + '">复制链接</button>' : '') +
-        (st.text === '有效' ? '<button class="small" data-action="share-edit" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-cidrs="' + esc(cidrsAttr) + '" data-pinned="' + esc(sh.pinnedVersion || '') + '">编辑策略</button>' : '') +
-        (st.text === '有效' ? '<button class="small" data-action="share-rotate" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '">轮换 token</button>' : '') +
-        (st.text === '有效' ? '<button class="small danger" data-action="share-revoke" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-label="' + esc(sh.label || sh.slug || sh.id) + '">撤销</button>' : '') +
+        (manageable ? '<button class="small" data-action="share-edit" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-cidrs="' + esc(cidrsAttr) + '" data-pinned="' + esc(sh.pinnedVersion || '') + '" data-starts="' + esc(sh.startsAt || '') + '" data-banner="' + esc(sh.bannerText || '') + '">编辑策略</button>' : '') +
+        (manageable ? '<button class="small" data-action="share-rotate" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '">轮换 token</button>' : '') +
+        (manageable ? '<button class="small danger" data-action="share-revoke" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-label="' + esc(sh.label || sh.slug || sh.id) + '">撤销</button>' : '') +
         '</div></td></tr>';
     }).join('');
     $('shares-list').innerHTML = '<div class="small muted" style="margin-bottom:6px">共 ' + esc(data.total) + ' 条</div>' +
@@ -496,13 +508,14 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     var rows = state.webhooks.map(function (w) {
       return '<tr>' +
         '<td><div style="word-break:break-all">' + esc(w.url) + '</div><div class="small muted">' + esc(w.description || '-') + '</div><div class="small muted"><code>' + esc(w.id) + '</code> · secret 尾号 ' + esc(w.secretHint || '-') + '</div></td>' +
-        '<td>' + (w.events || []).map(function (e) { return '<span class="tag">' + esc(e) + '</span>'; }).join('') + '</td>' +
+        '<td>' + (w.events || []).map(function (e) { return '<span class="tag">' + esc(e) + '</span>'; }).join('') + '<div class="small muted">' + ((w.siteIds || []).length ? '站点过滤：' + esc(w.siteIds.join(', ')) : '全部站点') + '</div></td>' +
         '<td><span class="status ' + (w.enabled ? 'ok' : 'failed') + '">' + (w.enabled ? '启用' : '停用') + '</span></td>' +
         '<td class="small muted">' + esc(fmtTime(w.createdAt)) + '</td>' +
         '<td><div class="row">' +
         '<button class="small" data-action="webhook-test" data-id="' + esc(w.id) + '">测试</button>' +
         '<button class="small" data-action="webhook-toggle" data-id="' + esc(w.id) + '" data-enabled="' + (w.enabled ? '1' : '0') + '">' + (w.enabled ? '停用' : '启用') + '</button>' +
         '<button class="small" data-action="webhook-rotate" data-id="' + esc(w.id) + '">轮换密钥</button>' +
+        '<button class="small" data-action="webhook-sites" data-id="' + esc(w.id) + '" data-site-ids="' + esc((w.siteIds || []).join(',')) + '">站点过滤</button>' +
         '<button class="small" data-action="webhook-deliveries" data-id="' + esc(w.id) + '">投递记录</button>' +
         '<button class="small danger" data-action="webhook-delete" data-id="' + esc(w.id) + '" data-url="' + esc(w.url) + '">删除</button>' +
         '</div></td></tr>';
@@ -535,19 +548,31 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     }
   }
 
-  async function loadAudit() {
+  function auditParams(includePaging) {
     var qs = new URLSearchParams();
     var action = $('audit-action').value.trim();
     var subject = $('audit-subject').value.trim();
-    var limit = $('audit-limit').value || '100';
+    var from = $('audit-from').value.trim();
+    var to = $('audit-to').value.trim();
     if (action) qs.set('action', action);
     if (subject) qs.set('subject_id', subject);
-    qs.set('limit', limit);
+    if (from) qs.set('from', from);
+    if (to) qs.set('to', to);
+    if (includePaging) {
+      qs.set('limit', $('audit-limit').value || '100');
+      qs.set('offset', $('audit-offset').value || '0');
+    }
+    return qs;
+  }
+  async function loadAudit() {
+    var qs = auditParams(true);
     var data = await api('/v1/audit?' + qs.toString());
     var rows = (data.events || []).map(function (e) {
       return '<tr><td>' + esc(e.id) + '</td><td class="small">' + esc(fmtTime(e.at)) + '</td><td><code>' + esc(e.action) + '</code></td><td class="small">' + esc(e.subjectType) + '</td><td class="small"><code>' + esc(e.subjectId) + '</code></td><td><pre>' + esc(JSON.stringify(e.detail, null, 2)) + '</pre></td></tr>';
     }).join('');
-    $('audit-content').innerHTML = '<div class="table-wrap"><table><thead><tr><th>ID</th><th>时间</th><th>Action</th><th>对象类型</th><th>对象 ID</th><th>详情</th></tr></thead><tbody>' + (rows || '<tr><td colspan="6" class="muted">暂无审计记录</td></tr>') + '</tbody></table></div>';
+    var summary = '<div class="small muted" style="margin-bottom:6px">共 ' + esc(data.total) + ' 条 · 本页 ' + esc((data.events || []).length) + ' 条 · limit=' + esc(data.limit) + ' · offset=' + esc(data.offset) +
+      (data.from || data.to ? ' · 时间范围 ' + esc(data.from || '不限') + ' ~ ' + esc(data.to || '不限') : '') + '</div>';
+    $('audit-content').innerHTML = summary + '<div class="table-wrap"><table><thead><tr><th>ID</th><th>时间</th><th>Action</th><th>对象类型</th><th>对象 ID</th><th>详情</th></tr></thead><tbody>' + (rows || '<tr><td colspan="6" class="muted">暂无审计记录</td></tr>') + '</tbody></table></div>';
   }
 
   async function loadTokens() {
@@ -744,15 +769,18 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     notice('webhook-result', '');
     var rawEvents = $('webhook-events').value.trim();
     var events = rawEvents ? rawEvents.split(',').map(function (s) { return s.trim(); }).filter(Boolean) : ['*'];
+    var rawSiteIds = $('webhook-site-ids').value.trim();
+    var siteIds = rawSiteIds ? rawSiteIds.split(',').map(function (s) { return s.trim(); }).filter(Boolean) : [];
     try {
       var data = await api('/v1/webhooks', {
         method: 'POST',
-        body: { url: $('webhook-url').value.trim(), description: $('webhook-desc').value.trim(), events: events },
+        body: { url: $('webhook-url').value.trim(), description: $('webhook-desc').value.trim(), events: events, site_ids: siteIds },
       });
       notice('webhook-result', '创建成功：' + data.webhook.id + '\\nSecret（仅显示一次，请立即保存）：' + data.webhook.secret, 'ok');
       $('webhook-url').value = '';
       $('webhook-desc').value = '';
       $('webhook-events').value = '';
+      $('webhook-site-ids').value = '';
       await loadWebhooks();
     } catch (err) { notice('webhook-result', '创建失败：' + err.message, 'error'); }
   });
@@ -763,13 +791,10 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
   $('audit-load-btn').addEventListener('click', function () { loadAudit().catch(showGlobalError); });
   $('audit-export-btn').addEventListener('click', async function () {
     try {
-      var qs = new URLSearchParams();
-      var action = $('audit-action').value.trim();
-      var subject = $('audit-subject').value.trim();
-      if (action) qs.set('action', action);
-      if (subject) qs.set('subject_id', subject);
+      var qs = auditParams(false);
       qs.set('format', 'csv');
       qs.set('limit', '10000');
+      qs.set('offset', $('audit-offset').value || '0');
       await downloadCsv('/v1/audit/export?' + qs.toString(), 'fd-pages-audit.csv');
     } catch (err) { showGlobalError(err); }
   });
@@ -839,6 +864,10 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         if (nextCidrs === null) return;
         var nextPinned = prompt('固定版本号（留空跟随当前版本；输入版本号如 2 固定该版本）', btn.getAttribute('data-pinned') || '');
         if (nextPinned === null) return;
+        var nextStarts = prompt('定时生效时间（ISO，如 2026-12-30T09:00:00+08:00；留空或 none 清除/立即生效）', btn.getAttribute('data-starts') || '');
+        if (nextStarts === null) return;
+        var nextBanner = prompt('评审横幅文本（最多 200 字，固定显示在页面顶部；留空或 none 清除）', btn.getAttribute('data-banner') || '');
+        if (nextBanner === null) return;
         var policyPatch = {};
         policyPatch.allowed_cidrs = nextCidrs.trim() === '' ? null : nextCidrs.trim();
         var pinnedText = nextPinned.trim().toLowerCase();
@@ -848,12 +877,30 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
           if (!Number.isInteger(pinnedNum) || pinnedNum < 1) throw new Error('固定版本号必须是正整数，或留空');
           policyPatch.pinned_version = pinnedNum;
         }
+        var startsText = nextStarts.trim();
+        policyPatch.starts_at = (startsText === '' || startsText.toLowerCase() === 'none') ? null : startsText;
+        var bannerText = nextBanner.trim();
+        policyPatch.banner_text = (bannerText === '' || bannerText.toLowerCase() === 'none') ? null : bannerText;
         var updatedShare = await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-site-id')) + '/shares/' + encodeURIComponent(btn.getAttribute('data-id')), { method: 'PATCH', body: policyPatch });
         var policyMsg = '分享策略已更新';
         if (updatedShare.share.pinnedVersion) policyMsg += ' · 固定 v' + updatedShare.share.pinnedVersion;
         policyMsg += ' · IP 白名单 ' + (updatedShare.share.allowedCidrs || []).length + ' 条';
+        if (updatedShare.share.startsAt) policyMsg += (updatedShare.share.status === 'scheduled' ? ' · 待生效 ' : ' · 定时 ') + updatedShare.share.startsAt;
+        if (updatedShare.share.bannerText) policyMsg += ' · 横幅已设置';
         notice('global-notice', policyMsg, 'ok');
         await loadShares();
+      }
+      else if (action === 'site-version-limit') {
+        var siteId = btn.getAttribute('data-id');
+        var currentMax = btn.getAttribute('data-max') || '';
+        var nextMax = prompt('站点版本保留数量（1-100 的整数；留空或 none 表示跟随全局默认）', currentMax);
+        if (nextMax === null) return;
+        var maxText = nextMax.trim().toLowerCase();
+        var maxVal = (maxText === '' || maxText === 'none') ? null : Number(maxText);
+        if (maxVal !== null && (!Number.isInteger(maxVal) || maxVal < 1 || maxVal > 100)) throw new Error('版本保留数量必须是 1-100 的整数，或留空跟随全局');
+        await api('/v1/sites/' + encodeURIComponent(siteId), { method: 'PATCH', body: { max_versions: maxVal } });
+        notice('global-notice', '版本保留已更新：' + (maxVal === null ? '跟随全局' : maxVal + ' 个'), 'ok');
+        await siteDetail(siteId);
       }
       else if (action === 'report-takedown') {
         var scope = btn.getAttribute('data-scope');
@@ -875,6 +922,17 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       else if (action === 'webhook-toggle') {
         var enabled = btn.getAttribute('data-enabled') === '1';
         await api('/v1/webhooks/' + encodeURIComponent(btn.getAttribute('data-id')), { method: 'PATCH', body: { enabled: !enabled } });
+        await loadWebhooks();
+      }
+      else if (action === 'webhook-sites') {
+        var wid = btn.getAttribute('data-id');
+        var currentIds = btn.getAttribute('data-site-ids') || '';
+        var nextIds = prompt('站点过滤（逗号分隔 site id，最多 20 个；留空或 none 表示全部站点）', currentIds);
+        if (nextIds === null) return;
+        var idsText = nextIds.trim();
+        var idsList = (idsText === '' || idsText.toLowerCase() === 'none') ? [] : idsText.split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+        await api('/v1/webhooks/' + encodeURIComponent(wid), { method: 'PATCH', body: { site_ids: idsList } });
+        notice('webhook-result', '站点过滤已更新：' + (idsList.length ? idsList.length + ' 个站点' : '全部站点'), 'ok');
         await loadWebhooks();
       }
       else if (action === 'webhook-rotate') {

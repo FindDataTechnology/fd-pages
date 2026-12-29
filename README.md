@@ -6,7 +6,7 @@
 链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
 页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
-## 能力边界（v0.12）
+## 能力边界（v0.13）
 
 - 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
 - 只支持**平台自有域名下的路径型链接**，不提供用户自绑域名。
@@ -63,8 +63,14 @@
 - v0.12 分享 IP/CIDR 白名单：分享新增 `allowed_cidrs`（数组或逗号分隔字符串；IPv4/IPv6、裸 IP 自动规范为 `/32` 或 `/128`、IPv4-mapped IPv6 CIDR 归并为 IPv4 网段、去重保序；`null`/`""`/`[]` 清空；默认最多 20 条 `PAGES_MAX_ALLOWED_CIDRS`）；格式非法 400 `invalid_allowed_cidrs`、超限 400 `too_many_allowed_cidrs`；公开页面/静态资源/SPA/404/QR SVG/PNG 未命中返回 HTML 403（`Cache-Control: no-store`），`POST /p/<ident>/unlock` JSON 返回 403 `ip_not_allowed`、表单 HTML 403；白名单在口令与 Cookie 校验之前执行，带合法解锁 Cookie 但 IP 不匹配仍 403；客户端地址沿用 `clientIp()`（`PAGES_TRUST_PROXY=1` 时取 `X-Forwarded-For` 第一段），IPv4-mapped 地址归一后匹配 IPv4 白名单。
 - v0.12 分享批量访问策略：`POST /v1/shares/batch` 新增 `action=set_access`（可同时设置 `allowed_cidrs` 与 `pinned_version`，至少提供一个否则 400 `empty_update`；`null` 表示清空/解除固定；只传 `allowed_cidrs` 保留原固定版本）；逐项结果错误码 `share_not_found` / `share_revoked` / `version_not_found`，汇总 `total/succeeded/failed/results`；每项记 `share.update`（`fields`/`batch:true`）并记 `shares.batch`。
 - v0.12 分享策略 Webhook 与审计：新增 Webhook 事件 `share.updated`（支持 `["*"]`），在 `PATCH /v1/sites/:id/shares/:shareId`、批量 `set_access` 与批量 `renew` 后触发，payload 含 `share` 与 `fields`（批量带 `batch:true`，续期带 `ttlHours`）。
-- v0.12 分享清单 CSV 导出：`GET /v1/shares/export.csv`（需 `shares:read`；`sites:read`/`shares:write` 403）支持与 `GET /v1/shares` 相同的 `status`/`site_id`/`owner`/`project_id`/`task_id`/`source`/`q` 过滤，limit 1–10000 默认 5000，非法 status 400 `invalid_status`；返回 `text/csv; charset=utf-8`、附件 `fd-pages-shares-YYYY-MM-DD.csv`、`Cache-Control: no-store`，固定 20 列：`id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version`；状态优先级 revoked > expired > active，`url` 仅 active 有值，`allowed_cidrs` 以 `;` 连接，按 RFC4180 转义。
+- v0.12 分享清单 CSV 导出：`GET /v1/shares/export.csv`（需 `shares:read`；`sites:read`/`shares:write` 403）支持与 `GET /v1/shares` 相同的 `status`/`site_id`/`owner`/`project_id`/`task_id`/`source`/`q` 过滤，limit 1–10000 默认 5000，非法 status 400 `invalid_status`；返回 `text/csv; charset=utf-8`、附件 `fd-pages-shares-YYYY-MM-DD.csv`、`Cache-Control: no-store`，固定 20 列：`id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version`（v0.13 追加 `starts_at,banner_text` 共 22 列，见下；状态新增 `scheduled`）；状态优先级 revoked > expired > active，`url` 仅 active 有值，`allowed_cidrs` 以 `;` 连接，按 RFC4180 转义。
 - v0.12 管理控制台与工具：管理台概览配额行展示“分享 IP 上限 N 条”，分享面板新增「策略」列（`固定 vN` / `IP 白名单 N 条` / `公开`）、「编辑策略」按钮（两次 prompt 修改 CIDR 白名单与固定版本并 PATCH）与「导出 CSV」按钮（下载 `fd-pages-shares.csv`）；SDK `createShare`/`updateShare` 支持 `pinnedVersion`/`allowedCidrs`（也接受 `version`），`batchShares` 支持 `action:'set_access'`，新增 `exportSharesCsv({status,siteId,owner,projectId,taskId,source,q,limit})`；CLI 新增 `share create <siteId> [--pinned-version N] [--allowed-cidrs ...]`、`share update <siteId> <shareId> [...] [--pinned-version N|none] [--allowed-cidrs ...|none]`（`--version none` 等价解除固定）与 `shares --csv --out FILE`；`/v1/meta` 版本 `0.12.0`，capabilities 增补 `shares.pinned_version` / `shares.ip_allowlist` / `shares.batch_access` / `shares.export_csv` 共 42 项，limits 增补 `maxAllowedCidrs:20`，`webhookEvents` 共 12 项。
+- v0.13 分享定时生效：分享新增 `starts_at`（创建/PATCH 接受 `starts_at`/`startsAt`，ISO 时间；`null`/空串/`"none"` 清除），响应含 `startsAt` 与派生 `status`（`revoked > expired > scheduled > active`）；未到 `starts_at` 的分享状态为 `scheduled`，公开页面/静态资源/SPA/404/二维码均返回 404 且不消耗访问次数，`POST /p/<ident>/unlock` 返回 404 `share_not_found`；`starts_at >= expires_at` 返回 400 `starts_at_after_expiry`（创建/PATCH/batch 逐项），非法时间 400 `invalid_starts_at`；`GET /v1/shares` 与 CSV 支持 `status=scheduled`，CSV `url` 仅 active 有值，新增第 21/22 列 `starts_at,banner_text`；`POST /v1/shares/batch` 的 `set_access` 支持 `starts_at`（`null` 清除），`renew` 若已有未来 `starts_at` 且不早于新到期时间则逐项拒绝 `starts_at_after_expiry`；口径：`shareIsActive` 仍表示未撤销且未过期（含 scheduled，用于配额与固定版本保护），公开可访问按 `starts_at <= now` 判定。
+- v0.13 评审横幅：分享新增 `banner_text`（创建/PATCH 接受 `banner_text`/`bannerText`，≤200 字符，`null`/空串清除，超长或非字符串 400 `invalid_banner_text`）；公开 HTML 页面、自定义 404 与口令解锁页顶部注入固定横幅 `#fd-pages-banner`（`position:fixed;top:0;z-index` 置顶、`pointer-events:none` 不阻挡交互，文本 HTML 转义并插入 `<body>` 后，无 body 时前置）；空值不注入。
+- v0.13 Webhook 站点过滤：Webhook 新增 `site_ids`（创建/PATCH 接受 `site_ids`/`siteIds`，数组或逗号分隔字符串，去重保序，最多 20 个合法 site id，格式非法 400 `invalid_site_ids`，超限 400 `too_many_site_ids`，`null`/`""`/`[]` 清空为全部站点）；仅投递事件归属站点命中列表的事件（从 `data.site.id` / `siteId` / `share.siteId` / `report.siteId` / `target.siteId` 解析），`webhook.test` 不受过滤；响应与列表返回 `siteIds`。
+- v0.13 站点版本保留：站点新增 `max_versions`（`PATCH /v1/sites/<siteId>` 接受 `max_versions`/`maxVersions`，1–100 整数；`null`/空串/`"none"` 清除并继承全局 `PAGES_MAX_SITE_VERSIONS`；非法 400 `invalid_max_versions`）；设置/下调以及新版本上传后立即裁剪，保留当前版本以及仍被有效（含 `scheduled`）分享固定（`pinned_version`）的版本；`clone` 复制 `maxVersions`，响应与站点列表返回 `maxVersions`（`number|null`）。
+- v0.13 审计时间范围与分页：`GET /v1/audit` 新增 `from`/`to`（ISO 时间或 `YYYY-MM-DD` 日期，日期按 UTC 日界 `00:00:00.000Z`–`23:59:59.999Z`；非法或 `from > to` 400 `invalid_time_range`）与 `offset`（≥0），返回 `{events,total,limit,offset,from,to}`；`GET /v1/audit/export` 同样支持 `from`/`to`/`offset` 并返回 `X-Total-Count` 响应头。
+- v0.13 管理控制台与工具：修复 `/metrics` 中 `fd_pages_uptime_seconds` 恒为 0 的 bug（改为进程启动至今秒数）；管理台分享筛选新增「待生效」、策略列展示 `定时 <时间>` 与 `横幅：...`、「编辑策略」改为 4 次 prompt（白名单/固定版本/定时 ISO/横幅文本），站点详情展示并可设置「版本保留」（`site-version-limit`），Webhook 表单与列表支持站点过滤，审计面板新增起止时间与 `offset` 并展示总数；SDK/CLI 支持 `startsAt`/`bannerText`、`maxVersions`、`siteIds`、审计 `from`/`to`/`offset` 及 `shares --status scheduled`；`/v1/meta` 版本 `0.13.0`，capabilities 增补 `shares.schedule` / `shares.review_banner` / `webhooks.site_filter` / `sites.version_retention` / `audit.time_range` / `audit.pagination` 共 48 项，limits 增补 `maxBannerTextLength:200` / `maxSiteVersionLimit:100` / `maxWebhookSiteIds:20`。
 
 ## 环境变量
 
@@ -315,6 +321,12 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/sh
   -d '{"label":"客户验收版","pinned_version":2,"allowed_cidrs":["203.0.113.0/24","198.51.100.7"]}'
 # 201 {"share":{...,"pinnedVersion":2,"allowedCidrs":["203.0.113.0/24","198.51.100.7/32"]}}
 
+# v0.13 定时生效 + 评审横幅（starts_at 到点前状态 scheduled，公开访问 404；banner_text 注入公开页/404/解锁页）
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"label":"评审中","starts_at":"2026-12-30T09:00:00Z","banner_text":"评审版本，请勿外传 · Review only"}'
+# 201 {"share":{...,"status":"scheduled","startsAt":"2026-12-30T09:00:00.000Z","bannerText":"评审版本，请勿外传 · Review only"}}
+
 # 续期（从现在重算 ttl_hours）、改标签、改预览 title/description（null 或 "" 清除）、改/清除 slug、更换/清除访问口令、调整/清除访问次数上限
 curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
@@ -336,7 +348,7 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/shares/batch" \
 curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/shares/export.csv?status=active&q=erp" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -o shares.csv
 # text/csv; charset=utf-8；Content-Disposition: attachment; filename="fd-pages-shares-YYYY-MM-DD.csv"
-# 表头 id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version
+# 表头（v0.13 共 22 列）id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text
 
 # 轮换分享 token（旧 token / 旧 Cookie 立即失效；slug 与其它设置保留）
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>/rotate-token" \
@@ -352,10 +364,11 @@ curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/
 - 分享预览字段 `title`（≤120 字符）与 `description`（≤300 字符）会随公开 HTML 注入 `<meta name="description">`、`og:title`、`og:description`、`og:url`、`og:type`；`null` 或空串清除；超长/非字符串 400 `invalid_title` / `invalid_description`。
 - 轮换 token：`POST /v1/sites/<siteId>/shares/<shareId>/rotate-token` 生成新 token 并返回 `{share}`（`url` 优先使用 slug；无 slug 时 URL 变为新 token）；旧 token 访问立即 404，旧解锁 Cookie 因 HMAC 绑定 token 立即失效；slug/标签/口令/次数上限/到期时间保持不变；已撤销分享 409 `share_revoked`，不存在 404 `share_not_found`；审计 `share.rotate_token` 不记录 token 值。
 - `slug`：3–48 位 `[a-z0-9-]`，首尾必须是字母或数字；非法 `400 invalid_slug`，与其他分享的 slug 或 token 冲突 `409 slug_taken`。公开页、解锁/锁定、Range、举报与下架都同时支持 `/p/<slug>` 和 `/p/<token>`；举报/下架定位支持 token 或 slug；修改/清除 slug 后旧 slug 立即 404。
+- 定时分享与评审横幅（v0.13）：分享响应包含 `startsAt`（ISO 或 `null`）、`bannerText`（字符串，空串表示无横幅）与派生 `status`（`active`/`scheduled`/`expired`/`revoked`）；`status=scheduled` 仅表示未撤销、未过期且尚未到 `starts_at`；`GET /v1/shares`、CSV 与 CLI `shares --status scheduled` 均可过滤。`banner_text` 最多 200 字符，公开 HTML（含固定版本页、自定义 404）与解锁页均注入顶部横幅且文本转义；非 HTML 静态资源不注入。
 - 固定版本与访问策略（v0.12）：分享响应包含 `pinnedVersion`（`number|null`）与 `allowedCidrs`（规范化后的 `string[]`）；`pinned_version` 也可写作 `version`，传 `null`/`""`/`"none"` 解除固定；不存在的版本 404 `version_not_found`，非法值 400 `invalid_pinned_version`；删除被有效分享固定的版本返回 409 `version_pinned_by_share`。白名单默认最多 20 条（`PAGES_MAX_ALLOWED_CIDRS`），支持 IPv4/IPv6 单地址与 CIDR，裸 IP 规范化为 `/32` 或 `/128`，IPv4-mapped IPv6 CIDR 归并为 IPv4；非法 400 `invalid_allowed_cidrs`、超限 400 `too_many_allowed_cidrs`。未命中的公开请求（含页面、静态资源、SPA 回退、404、QR SVG/PNG）返回 HTML 403 且 `Cache-Control: no-store`，JSON 解锁返回 403 `ip_not_allowed`；白名单校验先于口令/Cookie 校验。
-- 批量操作 `POST /v1/shares/batch`：`action=revoke|renew|set_access`；`renew` 缺少或非法 `ttl_hours` 返回 `400 invalid_ttl`；`set_access` 至少需要 `allowed_cidrs` 或 `pinned_version` 否则 400 `empty_update`；逐项错误码 `share_not_found` / `already_revoked` / `share_revoked` / `version_not_found`，单条失败不影响其他项；每项记 `share.revoke`/`share.update`（`batch:true`）并记汇总审计 `shares.batch`。
+- 批量操作 `POST /v1/shares/batch`：`action=revoke|renew|set_access`；`renew` 缺少或非法 `ttl_hours` 返回 `400 invalid_ttl`，若分享已有未来 `starts_at` 且不早于新到期时间则逐项返回 `starts_at_after_expiry`；`set_access` 至少需要 `allowed_cidrs`、`pinned_version` 或 `starts_at` 之一否则 400 `empty_update`；逐项错误码 `share_not_found` / `already_revoked` / `share_revoked` / `version_not_found` / `starts_at_after_expiry`，单条失败不影响其他项；每项记 `share.revoke`/`share.update`（`batch:true`）并记汇总审计 `shares.batch`。
 - 受保护分享的公开访问：`GET/HEAD /p/<token>/...`（或 `/p/<slug>/...`）未解锁返回 `401` 解锁页；`POST /p/<token>/unlock` 提交 `code` 表单字段（或 `Content-Type: application/json` 提交 `{"code":"..."}`，成功返回 `200 {"ok":true,"unlocked":true,"share":{...}}`），校验通过后下发 `fd_pages_unlock` Cookie（`HttpOnly`、`SameSite=Lax`、`Path=/p/<token>` 或 `/p/<slug>`，HTTPS 时带 `Secure`，Cookie 绑定当前分享与口令哈希，更换口令后旧 Cookie 立即失效）；解锁尝试按 IP 限流返回 `429`。`POST /p/<token>/lock` 清除该 Cookie（JSON 返回 `{"ok":true,"locked":true}`，表单返回 303）。
-- 全局分享列表：`GET /v1/shares?q=&status=active|expired|revoked|all&site_id=&owner=&project_id=&task_id=&source=&limit=50&offset=0`，返回 `{shares,total,limit,offset}`，每条含 `slug` 与站点摘要 `site`；`q` 对 label / slug / id / token / 站点名 / owner / project / task / source 做大小写不敏感子串匹配（SQL LIKE 特殊字符已转义）。
+- 全局分享列表：`GET /v1/shares?q=&status=active|scheduled|expired|revoked|all&site_id=&owner=&project_id=&task_id=&source=&limit=50&offset=0`，返回 `{shares,total,limit,offset}`，每条含 `slug` 与站点摘要 `site`；`q` 对 label / slug / id / token / 站点名 / owner / project / task / source 做大小写不敏感子串匹配（SQL LIKE 特殊字符已转义）。
 
 ### 查看、配额与 GC
 
@@ -380,9 +393,14 @@ curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/analytics/shares?days=7&l
 curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/shares?status=active&owner=tenant-1&limit=50&offset=0" \
   -H "Authorization: Bearer $PAGES_API_TOKEN"
 
-# 审计查询（limit 1-500 默认 100；可按 action 与 subject_id 过滤）
-curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/audit?limit=50&action=site.version.activate&subject_id=<siteId>" \
+# 审计查询（limit 1-500 默认 100；可按 action/subject_id/时间范围过滤，from/to 支持 ISO 或 YYYY-MM-DD，offset 分页并返回 total）
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/audit?limit=50&offset=0&from=2026-12-01&to=2026-12-31&action=site.version.activate&subject_id=<siteId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN"
+# 200 {"events":[...],"total":N,"limit":50,"offset":0,"from":"2026-12-01T00:00:00.000Z","to":"2026-12-31T23:59:59.999Z"}
+
+# 审计 CSV 同样支持 from/to/offset，并返回 X-Total-Count
+curl -sS -D - "http://fd-pages.fd-prod.svc.cluster.local/v1/audit/export?format=csv&from=2026-12-01&to=2026-12-31&offset=0" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -o audit.csv
 
 # 公开只读 Prometheus 指标（sites/bytes/versions/shares/reports/viewsToday/uptime/gc）
 curl -sS "https://pages.finddatatech.cloud/metrics"
@@ -663,10 +681,12 @@ node bin/fd-pages.js meta
 
 ```bash
 npm ci
-npm test                      # 74 pass + 1 skip（MemoryStore + HTTP 全链路 + CLI；PG 集成测试需 TEST_DATABASE_URL）
+npm test                      # 80 pass + 1 skip（MemoryStore + HTTP 全链路 + CLI；PG 集成测试需 TEST_DATABASE_URL）
 # 可选：真实 PG 的 PgStore 集成测试 + 旧表结构迁移测试（会 DROP 目标库里的 pages_* 表）
 TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node --test test/pg-store.test.js
 ```
+
+v0.13.0 本地验证：`npm test` 80 pass + 1 skip（新增 `test/iteration13.test.js` 5 项：横幅注入/转义与站点过滤 helper 单测；定时分享 `starts_at` 公开访问/解锁/QR 404 且不计数、状态筛选与 CSV 22 列、校验与清除、固定版本、`unlock` 页与自定义 404 横幅、batch `set_access`/`renew` 定时校验；Webhook `site_ids` 过滤/更新/清空/`webhook.test` 绕过/校验；站点 `max_versions` 立即裁剪、pinned 与 scheduled 分享版本保护、继承全局与 `clone` 复制；审计 `from`/`to`/`offset`/`total`、CSV `X-Total-Count`、管理台控件与脚本语法、`/metrics` uptime 递增；`test/cli.test.js` 新增 v0.13 CLI 测试覆盖定时/横幅分享、`--max-versions`、`audit --from/--to/--offset` 与 `webhook --site-ids`）；真实 PG 的 `PgStore` 对 v0.13 新列 `pages_shares.starts_at/banner_text`、`pages_sites.max_versions`、`pages_webhooks.site_ids`、`listAllShares` 的 `scheduled` 过滤、`listAudit/countAudit` 范围分页及旧表原地迁移均通过（临时库 `fd_pages_test` 用完已删除），`test/pg-store.test.js` 单跑在设置 `TEST_DATABASE_URL` 时为 1 pass。
 
 v0.12.0 本地验证：`npm test` 74 pass + 1 skip（含新增 `test/iteration12.test.js` 4 项：access policy 纯函数对 IPv4/IPv6/裸 IP/映射地址/非法输入与 20 条上限的解析匹配；固定版本分享读取历史/草稿版本及版本级 SPA、解除固定、删除被固定版本 409 与保留裁剪、固定缺失版本时页面 410 与解锁 410；IP/CIDR 白名单公开页面/静态资源/SPA/404/QR 403 与解锁 JSON/表单 403、Cookie 不能绕过白名单、`X-Forwarded-For` 与映射地址匹配；batch `set_access` 成功/缺失/已撤销/版本不存在/仅清空字段与审计 Webhook `share.updated`、分享 CSV 20 列/筛选/状态/转义/作用域、管理台控件与脚本语法；`test/cli.test.js` 新增 v0.12 CLI 测试覆盖 `share create/update` 新参数、`--version none`、CSV 导出与非法固定版本报错）；真实 PG 的 `PgStore` 对 v0.12 新列 `pages_shares.allowed_cidrs` / `pinned_version` 的创建、更新、清空与重新设置及 `listAllShares` 字段验收通过（临时库 `fd_pages_test` 用完已删除），`test/pg-store.test.js` 单跑在设置 `TEST_DATABASE_URL` 时为 1 pass。
 

@@ -192,6 +192,11 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     assert.deepEqual(retagged.tags, ['店铺', 'erp']);
     assert.equal((await store.listSites({ tag: '店铺' }))[0].id, 'sit_ver');
     assert.deepEqual((await store.updateSite('sit_ver', { tags: [] })).tags, []);
+    assert.equal(renamed.maxVersions, null);
+    const limitedVer = await store.updateSite('sit_ver', { maxVersions: 4 });
+    assert.equal(limitedVer.maxVersions, 4);
+    assert.equal((await store.listSites({ q: 'renamed' }))[0].maxVersions, 4);
+    assert.equal((await store.updateSite('sit_ver', { maxVersions: null })).maxVersions, null);
 
     const suspendedRow = await store.updateSite('sit_ver', {
       suspendedAt: new Date(),
@@ -255,6 +260,20 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     assert.deepEqual(listedPolicy.rows[0].allowedCidrs, ['203.0.113.9/32']);
     assert.equal(Number(listedPolicy.rows[0].pinnedVersion), 1);
     assert.ok(updatedVShare.expiresAt instanceof Date);
+    const futureStart = new Date(Date.now() + 3600_000);
+    const scheduledVShare = await store.updateShare('sit_ver', 'sh_ver', {
+      startsAt: futureStart,
+      bannerText: 'Review banner',
+    });
+    assert.ok(scheduledVShare.startsAt instanceof Date);
+    assert.equal(scheduledVShare.bannerText, 'Review banner');
+    assert.deepEqual((await store.listAllShares({ status: 'scheduled', siteId: 'sit_ver' })).rows.map((r) => r.id), ['sh_ver']);
+    assert.equal((await store.listAllShares({ status: 'active', siteId: 'sit_ver' })).total, 0);
+    const unscheduledVShare = await store.updateShare('sit_ver', 'sh_ver', { startsAt: null, bannerText: '' });
+    assert.equal(unscheduledVShare.startsAt, null);
+    assert.equal(unscheduledVShare.bannerText, '');
+    assert.equal((await store.listAllShares({ status: 'active', siteId: 'sit_ver' })).rows.length, 1);
+    assert.equal((await store.listAllShares({ status: 'scheduled', siteId: 'sit_ver' })).total, 0);
     await store.recordView('sh_ver');
     await store.recordView('sh_ver');
     assert.equal(Number((await store.getShare('sit_ver', 'sh_ver')).viewCount), 2);
@@ -568,6 +587,67 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     await store.deleteSite('sit_v6a');
     await store.deleteSite('sit_v6b');
 
+    // v0.13: scheduled share columns, max_versions, webhook site_ids and audit range/paging.
+    const v13Site = await store.createSite({
+      id: 'sit_v13',
+      name: 'V13 Site',
+      sha256: '9'.repeat(64),
+      fileCount: 1,
+      totalBytes: 20,
+      maxVersions: 5,
+    });
+    assert.equal(v13Site.maxVersions, 5);
+    assert.equal((await store.updateSite('sit_v13', { maxVersions: 2 })).maxVersions, 2);
+    assert.equal((await store.updateSite('sit_v13', { maxVersions: null })).maxVersions, null);
+    const v13Start = new Date(Date.now() + 3600_000);
+    const v13Share = await store.createShare({
+      id: 'sh_v13',
+      siteId: 'sit_v13',
+      token: 'tok_v13_abcdefghijklmnopqr',
+      label: 'scheduled',
+      expiresAt: new Date(Date.now() + 7200_000),
+      startsAt: v13Start,
+      bannerText: 'PG banner',
+    });
+    assert.ok(v13Share.startsAt instanceof Date);
+    assert.equal(v13Share.bannerText, 'PG banner');
+    assert.deepEqual((await store.listAllShares({ status: 'scheduled', siteId: 'sit_v13' })).rows.map((r) => r.id), ['sh_v13']);
+    assert.equal((await store.listAllShares({ status: 'active', siteId: 'sit_v13' })).total, 0);
+    const v13Cleared = await store.updateShare('sit_v13', 'sh_v13', { startsAt: null, bannerText: '' });
+    assert.equal(v13Cleared.startsAt, null);
+    assert.equal(v13Cleared.bannerText, '');
+    assert.equal((await store.listAllShares({ status: 'scheduled', siteId: 'sit_v13' })).total, 0);
+    assert.equal((await store.listAllShares({ status: 'active', siteId: 'sit_v13' })).total, 1);
+
+    const v13Hook = await store.createWebhook({
+      id: 'wh_v13',
+      url: 'https://example.com/v13',
+      events: ['*'],
+      secret: 'whsec_v13_secret_123',
+      siteIds: ['sit_v13', 'sit_other'],
+    });
+    assert.deepEqual(v13Hook.siteIds, ['sit_v13', 'sit_other']);
+    assert.deepEqual((await store.getWebhook('wh_v13')).siteIds, ['sit_v13', 'sit_other']);
+    const v13HookUpdated = await store.updateWebhook('wh_v13', { siteIds: ['sit_v13'] });
+    assert.deepEqual(v13HookUpdated.siteIds, ['sit_v13']);
+    assert.deepEqual((await store.listWebhooks()).find((w) => w.id === 'wh_v13').siteIds, ['sit_v13']);
+    assert.deepEqual((await store.updateWebhook('wh_v13', { siteIds: [] })).siteIds, []);
+    assert.equal((await store.deleteWebhook('wh_v13')).id, 'wh_v13');
+
+    await store.pool.query(`INSERT INTO pages_audit_log (at, action, subject_type, subject_id, detail) VALUES
+      ('2026-01-15T10:00:00Z', 'pg.v13.jan', 'system', 'jan-1', '{}'::jsonb),
+      ('2026-06-15T10:00:00Z', 'pg.v13.jun', 'system', 'jun-1', '{}'::jsonb)`);
+    const junRows = await store.listAudit({ from: new Date('2026-06-01T00:00:00Z'), to: new Date('2026-06-30T23:59:59.999Z') });
+    assert.deepEqual(junRows.map((r) => r.action), ['pg.v13.jun']);
+    const janRangeRows = await store.listAudit({ action: 'pg.v13.jan', from: new Date('2026-01-01T00:00:00Z'), to: new Date('2026-01-31T23:59:59.999Z') });
+    assert.equal(janRangeRows.length, 1);
+    assert.equal(await store.countAudit({ from: new Date('2026-01-01T00:00:00Z'), to: new Date('2026-06-30T23:59:59.999Z') }), 2);
+    const paged = await store.listAudit({ from: new Date('2026-01-01T00:00:00Z'), to: new Date('2026-06-30T23:59:59.999Z'), limit: 1, offset: 1 });
+    assert.deepEqual(paged.map((r) => r.action), ['pg.v13.jan']);
+    assert.equal((await store.listAudit({ from: new Date('2026-01-01T00:00:00Z'), to: new Date('2026-06-30T23:59:59.999Z'), limit: 1, offset: 5 })).length, 0);
+
+    await store.deleteSite('sit_v13');
+
     // v0.2 -> v0.5 schema migration: an existing v0.2 database (no
     // current_version / access_code_hash / max_views / slug / versions / daily
     // views) migrates in place and keeps legacy rows readable with currentVersion=0.
@@ -661,6 +741,20 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       assert.equal(previewShare.title, '预览标题');
       assert.equal(previewShare.description, '预览描述');
       assert.equal(legacyShare.title || '', '');
+      // v0.13 columns are added by init() on legacy schemas and are writable.
+      assert.equal((await migrated.updateSite('sit_legacy_v2', { maxVersions: 3 })).maxVersions, 3);
+      assert.equal((await migrated.updateSite('sit_legacy_v2', { maxVersions: null })).maxVersions, null);
+      const legacyScheduled = await migrated.updateShare('sit_legacy_v2', 'sh_legacy_v2', {
+        startsAt: new Date(Date.now() + 3600_000),
+        bannerText: 'legacy banner',
+      });
+      assert.ok(legacyScheduled.startsAt instanceof Date);
+      assert.equal(legacyScheduled.bannerText, 'legacy banner');
+      assert.deepEqual((await migrated.listAllShares({ status: 'scheduled', siteId: 'sit_legacy_v2' })).rows.map((r) => r.id), ['sh_legacy_v2']);
+      const legacyUnscheduled = await migrated.updateShare('sit_legacy_v2', 'sh_legacy_v2', { startsAt: null, bannerText: '' });
+      assert.equal(legacyUnscheduled.startsAt, null);
+      assert.equal(legacyUnscheduled.bannerText, '');
+      assert.equal((await migrated.listAllShares({ status: 'active', siteId: 'sit_legacy_v2' })).total, 1);
       const deployTok = await migrated.createDeployToken({
         id: 'dpt_test_v7',
         siteId: 'sit_legacy_v2',
@@ -734,7 +828,9 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
         events: ['*'],
         enabled: false,
         secret: 'whsec_pg_secret_456',
+        siteIds: ['sit_legacy_v2'],
       });
+      assert.deepEqual(updatedHook.siteIds, ['sit_legacy_v2']);
       assert.equal(updatedHook.description, 'updated');
       assert.deepEqual(updatedHook.events, ['*']);
       assert.equal(updatedHook.enabled, false);
@@ -869,6 +965,23 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       await migrated.audit('audit.export.probe', 'system', 'probe', { n: 1 });
       assert.equal((await migrated.listAudit({ limit: 600 })).length, 1);
       assert.equal((await migrated.listAudit({ limit: 600, maxLimit: 10000 })).length, 1);
+      // Migrated legacy audit table supports range, count and offset.
+      await migrated.pool.query(`INSERT INTO pages_audit_log (at, action, subject_type, subject_id, detail) VALUES
+        ('2026-02-10T00:00:00Z', 'pg.migrated.feb', 'system', 'feb-1', '{}'::jsonb),
+        ('2026-07-10T00:00:00Z', 'pg.migrated.jul', 'system', 'jul-1', '{}'::jsonb)`);
+      const migratedRange = await migrated.listAudit({
+        from: new Date('2026-02-01T00:00:00Z'),
+        to: new Date('2026-07-31T23:59:59.999Z'),
+      });
+      assert.deepEqual(migratedRange.map((r) => r.action), ['pg.migrated.jul', 'pg.migrated.feb']);
+      assert.equal(await migrated.countAudit({ from: new Date('2026-02-01T00:00:00Z'), to: new Date('2026-07-31T23:59:59.999Z') }), 2);
+      const migratedPage = await migrated.listAudit({
+        from: new Date('2026-02-01T00:00:00Z'),
+        to: new Date('2026-07-31T23:59:59.999Z'),
+        limit: 1,
+        offset: 1,
+      });
+      assert.deepEqual(migratedPage.map((r) => r.action), ['pg.migrated.feb']);
 
       await migrated.deleteSite('sit_legacy_v2');
       assert.equal(await migrated.getDeployToken('sit_legacy_v2', 'dpt_test_v7'), null);

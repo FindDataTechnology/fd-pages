@@ -161,6 +161,8 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       if (patch.expiresAt !== undefined) {
         body.expires_at = patch.expiresAt instanceof Date ? patch.expiresAt.toISOString() : patch.expiresAt;
       }
+      if (patch.maxVersions !== undefined) body.max_versions = patch.maxVersions;
+      else if (patch.max_versions !== undefined) body.max_versions = patch.max_versions;
       return request(`/v1/sites/${encodeURIComponent(siteId)}`, {
         method: 'PATCH',
         body: JSON.stringify(body),
@@ -241,7 +243,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return request(`/v1/sites/${encodeURIComponent(siteId)}/diff${buildQuery({ from, to })}`);
     },
 
-    createShare(siteId, { ttlHours, label, title, description, accessCode, maxViews, slug, allowedCidrs, pinnedVersion, version } = {}) {
+    createShare(siteId, { ttlHours, label, title, description, accessCode, maxViews, slug, allowedCidrs, pinnedVersion, version, startsAt, bannerText } = {}) {
       const body = {};
       if (ttlHours !== undefined) body.ttl_hours = ttlHours;
       if (label !== undefined) body.label = label;
@@ -253,6 +255,8 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       if (allowedCidrs !== undefined) body.allowed_cidrs = allowedCidrs;
       if (pinnedVersion !== undefined) body.pinned_version = pinnedVersion;
       else if (version !== undefined) body.pinned_version = version;
+      if (startsAt !== undefined) body.starts_at = startsAt instanceof Date ? startsAt.toISOString() : startsAt;
+      if (bannerText !== undefined) body.banner_text = bannerText;
       return request(`/v1/sites/${encodeURIComponent(siteId)}/shares`, {
         method: 'POST',
         body: JSON.stringify(body),
@@ -272,6 +276,8 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       if (patch.allowedCidrs !== undefined) body.allowed_cidrs = patch.allowedCidrs;
       if (patch.pinnedVersion !== undefined) body.pinned_version = patch.pinnedVersion;
       else if (patch.version !== undefined) body.pinned_version = patch.version;
+      if (patch.startsAt !== undefined) body.starts_at = patch.startsAt instanceof Date ? patch.startsAt.toISOString() : patch.startsAt;
+      if (patch.bannerText !== undefined) body.banner_text = patch.bannerText;
       return request(
         `/v1/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(shareId)}`,
         {
@@ -325,12 +331,13 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return text;
     },
 
-    batchShares({ action, shareIds, ttlHours, allowedCidrs, pinnedVersion, version } = {}) {
+    batchShares({ action, shareIds, ttlHours, allowedCidrs, pinnedVersion, version, startsAt } = {}) {
       const body = { action, share_ids: shareIds };
       if (ttlHours !== undefined) body.ttl_hours = ttlHours;
       if (allowedCidrs !== undefined) body.allowed_cidrs = allowedCidrs;
       if (pinnedVersion !== undefined) body.pinned_version = pinnedVersion;
       else if (version !== undefined) body.pinned_version = version;
+      if (startsAt !== undefined) body.starts_at = startsAt instanceof Date ? startsAt.toISOString() : startsAt;
       return request('/v1/shares/batch', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -481,12 +488,12 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return text;
     },
 
-    listAudit({ limit, action, subjectId } = {}) {
-      return request(`/v1/audit${buildQuery({ limit, action, subject_id: subjectId })}`);
+    listAudit({ limit, action, subjectId, from, to, offset } = {}) {
+      return request(`/v1/audit${buildQuery({ limit, action, subject_id: subjectId, from, to, offset })}`);
     },
 
-    async exportAuditCsv({ limit, action, subjectId } = {}) {
-      const query = buildQuery({ limit, action, subject_id: subjectId, format: 'csv' });
+    async exportAuditCsv({ limit, action, subjectId, from, to, offset } = {}) {
+      const query = buildQuery({ limit, action, subject_id: subjectId, from, to, offset, format: 'csv' });
       const res = await fetchImpl(`${base}/v1/audit/export${query}`, { headers: authHeaders });
       const text = await res.text();
       if (!res.ok) {
@@ -509,12 +516,13 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return request('/v1/webhooks');
     },
 
-    createWebhook({ url, description, events, enabled, secret } = {}) {
+    createWebhook({ url, description, events, enabled, secret, siteIds } = {}) {
       const body = { url };
       if (description !== undefined) body.description = description;
       if (events !== undefined) body.events = events;
       if (enabled !== undefined) body.enabled = enabled;
       if (secret !== undefined) body.secret = secret;
+      if (siteIds !== undefined) body.site_ids = siteIds;
       return request('/v1/webhooks', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -531,6 +539,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       for (const key of ['url', 'description', 'events', 'enabled']) {
         if (patch[key] !== undefined) body[key] = patch[key];
       }
+      if (patch.siteIds !== undefined) body.site_ids = patch.siteIds;
       return request(`/v1/webhooks/${encodeURIComponent(webhookId)}`, {
         method: 'PATCH',
         body: JSON.stringify(body),

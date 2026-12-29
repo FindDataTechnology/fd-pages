@@ -18,6 +18,7 @@ export const WEBHOOK_EVENTS = [
 ];
 
 export const MAX_WEBHOOK_EVENTS = 20;
+export const MAX_WEBHOOK_SITE_IDS = 20;
 
 export class WebhookConfigError extends Error {
   constructor(code, message) {
@@ -47,6 +48,46 @@ export function normalizeWebhookEvents(input) {
     throw new WebhookConfigError('invalid_events', `at most ${MAX_WEBHOOK_EVENTS} events are allowed`);
   }
   return out;
+}
+
+export function normalizeWebhookSiteIds(input) {
+  if (input === undefined) return undefined;
+  if (input === null) return [];
+  let parts;
+  if (Array.isArray(input)) parts = input;
+  else if (typeof input === 'string') parts = input.split(',');
+  else throw new WebhookConfigError('invalid_site_ids', 'site_ids must be an array of site IDs or a comma-separated string');
+  const out = [];
+  for (const raw of parts) {
+    if (typeof raw !== 'string') throw new WebhookConfigError('invalid_site_ids', 'site_ids must contain strings');
+    const id = raw.trim();
+    if (!id) continue;
+    if (!/^[A-Za-z0-9_-]{3,64}$/.test(id)) {
+      throw new WebhookConfigError('invalid_site_ids', `invalid site id: ${id}`);
+    }
+    if (!out.includes(id)) out.push(id);
+  }
+  if (out.length > MAX_WEBHOOK_SITE_IDS) {
+    throw new WebhookConfigError('too_many_site_ids', `at most ${MAX_WEBHOOK_SITE_IDS} site IDs are allowed`);
+  }
+  return out;
+}
+
+function eventSiteId(data) {
+  if (!data || typeof data !== 'object') return null;
+  const candidates = [data.site?.id, data.siteId, data.share?.siteId, data.report?.siteId, data.target?.siteId];
+  for (const value of candidates) {
+    if (typeof value === 'string' && value) return value;
+  }
+  return null;
+}
+
+function matchesSiteFilter(webhook, event, data) {
+  if (event === 'webhook.test') return true;
+  const siteIds = Array.isArray(webhook.siteIds) ? webhook.siteIds : [];
+  if (siteIds.length === 0) return true;
+  const siteId = eventSiteId(data);
+  return Boolean(siteId && siteIds.includes(siteId));
 }
 
 export function signWebhookPayload(secret, timestamp, rawBody) {
@@ -128,6 +169,7 @@ export function createWebhookDispatcher({
     const created = [];
     for (const webhook of webhooks) {
       if (!matchesEvent(webhook, event)) continue;
+      if (!matchesSiteFilter(webhook, event, data)) continue;
       await enqueueForWebhook(webhook, event, data, created);
     }
     if (created.length > 0) kick();
@@ -174,7 +216,7 @@ export function createWebhookDispatcher({
     const timestamp = String(Math.floor(attemptTime.getTime() / 1000));
     const headers = {
       'Content-Type': 'application/json',
-      'User-Agent': `fd-pages-webhook/${config.version || '0.12.0'}`,
+      'User-Agent': `fd-pages-webhook/${config.version || '0.13.0'}`,
       'X-FD-Pages-Event': delivery.event,
       'X-FD-Pages-Delivery': delivery.id,
       'X-FD-Pages-Attempt': String(attempts),

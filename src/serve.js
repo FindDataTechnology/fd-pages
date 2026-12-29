@@ -134,6 +134,34 @@ export function injectBadge(html, token) {
   if (idx === -1) return html + badge;
   return html.slice(0, idx) + badge + html.slice(idx);
 }
+
+/**
+ * Fixed top review banner injected into shared HTML. Uses pointer-events:none
+ * so it never blocks the page's own navigation/controls and escapes all text.
+ */
+export function bannerHtml(text) {
+  const content = escapeMetaAttr(String(text ?? '').trim());
+  if (!content) return '';
+  return (
+    '<div id="fd-pages-banner" role="note" style="position:fixed;left:0;right:0;top:0;z-index:2147483647;' +
+    "font:13px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;" +
+    'background:#111827;color:#fde68a;padding:7px 14px;text-align:center;' +
+    'box-shadow:0 2px 10px rgba(0,0,0,.25);pointer-events:none;box-sizing:border-box">' +
+    content +
+    '</div>'
+  );
+}
+
+export function injectBanner(html, text) {
+  const banner = bannerHtml(text);
+  if (!banner) return html;
+  const match = /<body\b[^>]*>/i.exec(html);
+  if (match) {
+    const idx = match.index + match[0].length;
+    return html.slice(0, idx) + banner + html.slice(idx);
+  }
+  return banner + html;
+}
 export function escapeMetaAttr(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;')

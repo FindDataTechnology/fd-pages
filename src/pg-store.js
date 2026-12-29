@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS pages_sites (
   status TEXT NOT NULL DEFAULT 'active',
   spa BOOLEAN NOT NULL DEFAULT false,
   current_version INTEGER NOT NULL DEFAULT 0,
+  max_versions INTEGER,
   owner TEXT NOT NULL DEFAULT '',
   project_id TEXT NOT NULL DEFAULT '',
   task_id TEXT NOT NULL DEFAULT '',
@@ -29,6 +30,7 @@ ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAUL
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS task_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS current_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS max_versions INTEGER;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS redirects JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS headers JSONB NOT NULL DEFAULT '[]'::jsonb;
@@ -74,7 +76,9 @@ CREATE TABLE IF NOT EXISTS pages_shares (
   view_count BIGINT NOT NULL DEFAULT 0,
   last_viewed_at TIMESTAMPTZ,
   allowed_cidrs TEXT[] NOT NULL DEFAULT '{}'::text[],
-  pinned_version INTEGER
+  pinned_version INTEGER,
+  starts_at TIMESTAMPTZ,
+  banner_text TEXT NOT NULL DEFAULT ''
 );
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS access_code_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS max_views INTEGER;
@@ -83,9 +87,12 @@ ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS allowed_cidrs TEXT[] NOT NULL DEFAULT '{}'::text[];
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS pinned_version INTEGER;
+ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS starts_at TIMESTAMPTZ;
+ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS banner_text TEXT NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS pages_shares_slug_key ON pages_shares (slug) WHERE slug IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pages_shares_site_idx ON pages_shares (site_id);
 CREATE INDEX IF NOT EXISTS pages_shares_expires_idx ON pages_shares (expires_at);
+CREATE INDEX IF NOT EXISTS pages_shares_starts_idx ON pages_shares (starts_at) WHERE starts_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pages_shares_revoked_idx ON pages_shares (revoked_at);
 
 CREATE TABLE IF NOT EXISTS pages_deploy_tokens (
@@ -166,9 +173,11 @@ CREATE TABLE IF NOT EXISTS pages_webhooks (
   events JSONB NOT NULL DEFAULT '["*"]'::jsonb,
   secret TEXT NOT NULL,
   enabled BOOLEAN NOT NULL DEFAULT true,
+  site_ids TEXT[] NOT NULL DEFAULT '{}'::text[],
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE pages_webhooks ADD COLUMN IF NOT EXISTS site_ids TEXT[] NOT NULL DEFAULT '{}'::text[];
 
 CREATE TABLE IF NOT EXISTS pages_webhook_deliveries (
   id TEXT PRIMARY KEY,
@@ -212,14 +221,14 @@ CREATE TABLE IF NOT EXISTS pages_owner_quotas (
 `;
 
 const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa,
-  current_version AS "currentVersion", owner, project_id AS "projectId", task_id AS "taskId", source,
+  current_version AS "currentVersion", max_versions AS "maxVersions", owner, project_id AS "projectId", task_id AS "taskId", source,
   expires_at AS "expiresAt", redirects, headers, tags, suspended_at AS "suspendedAt", suspend_reason AS "suspendReason", created_at AS "createdAt"`;
 const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, spa, created_at AS "createdAt"`;
-const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, title, description, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt", allowed_cidrs AS "allowedCidrs", pinned_version AS "pinnedVersion"`;
+const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, title, description, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt", allowed_cidrs AS "allowedCidrs", pinned_version AS "pinnedVersion", starts_at AS "startsAt", banner_text AS "bannerText"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
 const DEPLOY_TOKEN_COLS = `id, site_id AS "siteId", token_hint AS "tokenHint", label, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
 const AUDIT_COLS = `id, at, action, subject_type AS "subjectType", subject_id AS "subjectId", detail`;
-const WEBHOOK_COLS = `id, url, description, events, secret, enabled, created_at AS "createdAt", updated_at AS "updatedAt"`;
+const WEBHOOK_COLS = `id, url, description, events, secret, enabled, site_ids AS "siteIds", created_at AS "createdAt", updated_at AS "updatedAt"`;
 const WEBHOOK_DELIVERY_COLS = `id, webhook_id AS "webhookId", event, payload, status, attempts, last_status_code AS "lastStatusCode", last_error AS "lastError", next_attempt_at AS "nextAttemptAt", created_at AS "createdAt", updated_at AS "updatedAt", delivered_at AS "deliveredAt"`;
 const API_TOKEN_COLS = `id, name, token_hint AS "tokenHint", scopes, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
 const OWNER_QUOTA_COLS = `owner, max_sites AS "maxSites", max_total_bytes AS "maxTotalBytes", max_shares AS "maxShares", updated_at AS "updatedAt"`;
@@ -273,8 +282,8 @@ export class PgStore {
   // --- sites -------------------------------------------------------------
   async createSite(site) {
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, current_version, owner, project_id, task_id, source, expires_at, redirects, headers, tags)
-       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING ${SITE_COLS}`,
+      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, current_version, max_versions, owner, project_id, task_id, source, expires_at, redirects, headers, tags)
+       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING ${SITE_COLS}`,
       [
         site.id,
         site.name,
@@ -283,6 +292,7 @@ export class PgStore {
         site.totalBytes,
         Boolean(site.spa),
         Number(site.currentVersion || 0),
+        site.maxVersions === undefined || site.maxVersions === null ? null : Number(site.maxVersions),
         site.owner || '',
         site.projectId || '',
         site.taskId || '',
@@ -349,6 +359,7 @@ export class PgStore {
       projectId: 'project_id',
       taskId: 'task_id',
       source: 'source',
+      maxVersions: 'max_versions',
       expiresAt: 'expires_at',
       redirects: 'redirects',
       headers: 'headers',
@@ -490,8 +501,8 @@ export class PgStore {
   async createShare(share) {
     try {
       const { rows } = await this.pool.query(
-        `INSERT INTO pages_shares (id, site_id, token, slug, label, title, description, access_code_hash, max_views, expires_at, allowed_cidrs, pinned_version)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING ${SHARE_COLS}`,
+        `INSERT INTO pages_shares (id, site_id, token, slug, label, title, description, access_code_hash, max_views, expires_at, allowed_cidrs, pinned_version, starts_at, banner_text)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING ${SHARE_COLS}`,
         [
           share.id,
           share.siteId,
@@ -505,6 +516,8 @@ export class PgStore {
           share.expiresAt || null,
           Array.isArray(share.allowedCidrs) ? share.allowedCidrs : [],
           share.pinnedVersion === undefined || share.pinnedVersion === null ? null : Number(share.pinnedVersion),
+          share.startsAt || null,
+          share.bannerText || '',
         ],
       );
       return rows[0];
@@ -565,6 +578,8 @@ export class PgStore {
       maxViews: 'max_views',
       allowedCidrs: 'allowed_cidrs',
       pinnedVersion: 'pinned_version',
+      startsAt: 'starts_at',
+      bannerText: 'banner_text',
     };
     const sets = [];
     const params = [];
@@ -795,7 +810,8 @@ export class PgStore {
       params.push(value);
       where.push(clause.replace('?', `$${params.length}`));
     };
-    if (status === 'active') where.push("sh.revoked_at IS NULL AND (sh.expires_at IS NULL OR sh.expires_at > now())");
+    if (status === 'active') where.push("sh.revoked_at IS NULL AND (sh.expires_at IS NULL OR sh.expires_at > now()) AND (sh.starts_at IS NULL OR sh.starts_at <= now())");
+    if (status === 'scheduled') where.push('sh.revoked_at IS NULL AND (sh.expires_at IS NULL OR sh.expires_at > now()) AND sh.starts_at IS NOT NULL AND sh.starts_at > now()');
     if (status === 'expired') where.push('sh.revoked_at IS NULL AND sh.expires_at IS NOT NULL AND sh.expires_at <= now()');
     if (status === 'revoked') where.push('sh.revoked_at IS NOT NULL');
     if (siteId) add('sh.site_id = ?', siteId);
@@ -822,6 +838,7 @@ export class PgStore {
               sh.created_at AS "createdAt", sh.view_count AS "viewCount",
               sh.last_viewed_at AS "lastViewedAt",
               sh.allowed_cidrs AS "allowedCidrs", sh.pinned_version AS "pinnedVersion",
+              sh.starts_at AS "startsAt", sh.banner_text AS "bannerText",
               s.name AS "siteName", s.owner AS "siteOwner",
               s.project_id AS "siteProjectId", s.task_id AS "siteTaskId", s.source AS "siteSource"
        FROM pages_shares sh JOIN pages_sites s ON s.id = sh.site_id
@@ -937,24 +954,40 @@ export class PgStore {
     );
   }
 
-  async listAudit({ limit = 100, action = null, subjectId = null, maxLimit = 500 } = {}) {
+  async listAudit({ limit = 100, action = null, subjectId = null, from = null, to = null, offset = 0, maxLimit = 500 } = {}) {
     const cap = Math.max(1, Number(maxLimit) || 500);
+    const max = Math.min(Math.max(Number(limit) || 100, 1), cap);
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
     const { rows } = await this.pool.query(
       `SELECT ${AUDIT_COLS} FROM pages_audit_log
        WHERE ($1::text IS NULL OR action = $1)
          AND ($2::text IS NULL OR subject_id = $2)
-       ORDER BY id DESC LIMIT $3`,
-      [action || null, subjectId || null, Math.min(Math.max(Number(limit) || 100, 1), cap)],
+         AND ($4::timestamptz IS NULL OR at >= $4)
+         AND ($5::timestamptz IS NULL OR at <= $5)
+       ORDER BY id DESC LIMIT $3 OFFSET $6`,
+      [action || null, subjectId || null, max, from || null, to || null, start],
     );
     return rows;
+  }
+
+  async countAudit({ action = null, subjectId = null, from = null, to = null } = {}) {
+    const { rows } = await this.pool.query(
+      `SELECT COUNT(*)::int AS total FROM pages_audit_log
+       WHERE ($1::text IS NULL OR action = $1)
+         AND ($2::text IS NULL OR subject_id = $2)
+         AND ($3::timestamptz IS NULL OR at >= $3)
+         AND ($4::timestamptz IS NULL OR at <= $4)`,
+      [action || null, subjectId || null, from || null, to || null],
+    );
+    return Number(rows[0]?.total || 0);
   }
 
   // --- webhooks ----------------------------------------------------------
   async createWebhook(row) {
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_webhooks (id, url, description, events, secret, enabled)
-       VALUES ($1, $2, $3, $4::jsonb, $5, $6) RETURNING ${WEBHOOK_COLS}`,
-      [row.id, row.url, row.description || '', JSON.stringify(Array.isArray(row.events) ? row.events : ['*']), row.secret, row.enabled === undefined ? true : Boolean(row.enabled)],
+      `INSERT INTO pages_webhooks (id, url, description, events, secret, enabled, site_ids)
+       VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7) RETURNING ${WEBHOOK_COLS}`,
+      [row.id, row.url, row.description || '', JSON.stringify(Array.isArray(row.events) ? row.events : ['*']), row.secret, row.enabled === undefined ? true : Boolean(row.enabled), Array.isArray(row.siteIds) ? row.siteIds : []],
     );
     return rows[0];
   }
@@ -981,12 +1014,15 @@ export class PgStore {
       events: 'events',
       secret: 'secret',
       enabled: 'enabled',
+      siteIds: 'site_ids',
     };
     const sets = [];
     const params = [];
     for (const [key, col] of Object.entries(cols)) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) {
-        params.push(key === 'events' ? JSON.stringify(Array.isArray(patch[key]) ? patch[key] : ['*']) : patch[key]);
+        if (key === 'events') params.push(JSON.stringify(Array.isArray(patch[key]) ? patch[key] : ['*']));
+        else if (key === 'siteIds') params.push(Array.isArray(patch[key]) ? patch[key] : []);
+        else params.push(patch[key]);
         sets.push(`${col} = $${params.length}${key === 'events' ? '::jsonb' : ''}`);
       }
     }

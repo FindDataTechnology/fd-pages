@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
 
-const CLI_VERSION = '0.12.0';
+const CLI_VERSION = '0.13.0';
 const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled', 'no-activate', 'suspended', 'active']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 
@@ -26,17 +26,18 @@ Usage:
   fd-pages sites [--q Q] [--tag T] [--owner O] [--project P] [--task T] [--source S]
                  [--sort created|name|bytes|files] [--limit N] [--offset N]
                  [--active|--suspended] [--csv] [--out sites.csv] [--json]
-  fd-pages shares [--q Q] [--status active|expired|revoked|all] [--site ID]
+  fd-pages shares [--q Q] [--status active|scheduled|expired|revoked|all] [--site ID]
                   [--owner O] [--project P] [--task T] [--source S]
                   [--limit N] [--offset N] [--csv] [--out shares.csv] [--json]
   fd-pages share create <siteId> [--ttl-hours H] [--label L] [--title T] [--description D]
                                [--access-code C] [--max-views N] [--slug S]
                                [--pinned-version N] [--allowed-cidrs CIDR1,CIDR2]
-                               [--json]
+                               [--starts-at ISO] [--banner-text TEXT] [--json]
   fd-pages share update <siteId> <shareId> [--ttl-hours H] [--label L] [--title T]
                                [--description D] [--access-code C] [--max-views N]
                                [--slug S] [--pinned-version N|none]
-                               [--allowed-cidrs CIDR1,CIDR2|none] [--json]
+                               [--allowed-cidrs CIDR1,CIDR2|none]
+                               [--starts-at ISO|none] [--banner-text TEXT|none] [--json]
   fd-pages rotate <siteId> <shareId>
   fd-pages revoke <siteId> <shareId>
   fd-pages delete <siteId>
@@ -45,7 +46,7 @@ Usage:
   fd-pages resume <siteId> [--json]
   fd-pages update <siteId> [--name N] [--owner O] [--project P] [--task T]
                   [--source S] [--spa|--no-spa] [--expires-at ISO|none]
-                  [--tags A,B|--clear-tags]
+                  [--max-versions N|none] [--tags A,B|--clear-tags]
                   [--redirects-file FILE] [--headers-file FILE] [--json]
   fd-pages version upload <siteId> <dir|zip|html> [--note N] [--spa|--no-spa]
                            [--no-activate] [--json]
@@ -59,10 +60,10 @@ Usage:
   fd-pages diff <siteId> <fromVersion> <toVersion> [--json]
   fd-pages analytics [--days N] [--site ID] [--share ID] [--limit N]
                      [--csv] [--out analytics.csv] [--json]
-  fd-pages audit [--action A] [--subject ID] [--limit N] [--csv] [--out audit.csv] [--json]
+  fd-pages audit [--action A] [--subject ID] [--from ISO|DATE] [--to ISO|DATE] [--limit N] [--offset N] [--csv] [--out audit.csv] [--json]
   fd-pages webhook list [--json]
-  fd-pages webhook create <url> [--description D] [--events A,B|*] [--disabled] [--secret S] [--json]
-  fd-pages webhook update <id> [--url U] [--description D] [--events A,B|*] [--enable|--disable] [--json]
+  fd-pages webhook create <url> [--description D] [--events A,B|*] [--site-ids A,B|none] [--disabled] [--secret S] [--json]
+  fd-pages webhook update <id> [--url U] [--description D] [--events A,B|*] [--site-ids A,B|none] [--enable|--disable] [--json]
   fd-pages webhook delete <id>
   fd-pages webhook rotate-secret <id>
   fd-pages webhook test <id>
@@ -148,6 +149,33 @@ function allowedCidrsOpt(opts) {
   const text = String(value).trim();
   if (text === '' || text.toLowerCase() === 'none') return null;
   return text;
+}
+
+function startsAtOpt(opts) {
+  const value = opts['starts-at'] !== undefined ? opts['starts-at'] : opts.startsAt;
+  if (value === undefined) return undefined;
+  if (value === true) throw new Error('--starts-at requires an ISO timestamp or none');
+  const text = String(value).trim();
+  if (text === '' || text.toLowerCase() === 'none') return null;
+  return text;
+}
+
+function bannerTextOpt(opts) {
+  const value = opts['banner-text'] !== undefined ? opts['banner-text'] : opts.bannerText;
+  if (value === undefined) return undefined;
+  if (value === true) throw new Error('--banner-text requires text or none');
+  const text = String(value).trim();
+  if (text === '' || text.toLowerCase() === 'none') return null;
+  return text;
+}
+
+function siteIdsOpt(opts) {
+  const value = opts['site-ids'] !== undefined ? opts['site-ids'] : opts.siteIds;
+  if (value === undefined) return undefined;
+  if (value === true) throw new Error('--site-ids requires a comma-separated site id list or none');
+  const text = String(value).trim();
+  if (text === '' || text.toLowerCase() === 'none') return [];
+  return text.split(',').map((item) => item.trim()).filter(Boolean);
 }
 
 function shareFiltersFrom(opts) {
@@ -427,6 +455,8 @@ async function main() {
         const extra = [
           s.pinnedVersion ? `pin=v${s.pinnedVersion}` : '',
           (s.allowedCidrs || []).length ? `allow=${s.allowedCidrs.length}` : '',
+          s.startsAt ? `start=${s.startsAt}` : '',
+          s.bannerText ? 'banner' : '',
         ].filter(Boolean).join(' ');
         console.log(`${s.id}\t${s.siteId}\t${s.slug || '-'}\t${s.label || '-'}\t${s.url || '(inactive)'}${extra ? `\t${extra}` : ''}`);
       }
@@ -449,12 +479,14 @@ async function main() {
         slug: typeof opts.slug === 'string' ? opts.slug : undefined,
         pinnedVersion: pinnedOpt(opts),
         allowedCidrs: allowedCidrsOpt(opts),
+        startsAt: startsAtOpt(opts),
+        bannerText: bannerTextOpt(opts),
       };
       const data = await pages.createShare(siteId, createOpts);
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
       else {
         console.log(`share created: ${data.share.id}`);
-        console.log(`url=${data.share.url || '(inactive)'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'}`);
+        console.log(`url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'} starts_at=${data.share.startsAt || '-'} banner=${data.share.bannerText ? 'set' : '-'}`);
       }
       return;
     }
@@ -482,6 +514,10 @@ async function main() {
       if (pinnedVersion !== undefined) patch.pinnedVersion = pinnedVersion;
       const allowedCidrs = allowedCidrsOpt(opts);
       if (allowedCidrs !== undefined) patch.allowedCidrs = allowedCidrs;
+      const startsAt = startsAtOpt(opts);
+      if (startsAt !== undefined) patch.startsAt = startsAt;
+      const bannerText = bannerTextOpt(opts);
+      if (bannerText !== undefined) patch.bannerText = bannerText;
       if (Object.keys(patch).length === 0) {
         throw usageError('share update requires at least one option to change');
       }
@@ -489,7 +525,7 @@ async function main() {
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
       else {
         console.log(`share updated: ${data.share.id}`);
-        console.log(`url=${data.share.url || '(inactive)'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'}`);
+        console.log(`url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'} starts_at=${data.share.startsAt || '-'} banner=${data.share.bannerText ? 'set' : '-'}`);
       }
       return;
     }
@@ -606,6 +642,16 @@ async function main() {
     if (typeof opts['expires-at'] === 'string') {
       patch.expiresAt = opts['expires-at'].toLowerCase() === 'none' ? null : opts['expires-at'];
     }
+    if (opts['max-versions'] !== undefined) {
+      if (opts['max-versions'] === true) throw new Error('--max-versions requires an integer or none');
+      const rawMax = String(opts['max-versions']).trim().toLowerCase();
+      if (rawMax === '' || rawMax === 'none') patch.maxVersions = null;
+      else {
+        const maxVersions = numberOpt(opts, 'max-versions', 'max-versions');
+        if (!Number.isInteger(maxVersions) || maxVersions < 1) throw new Error('--max-versions must be a positive integer or none');
+        patch.maxVersions = maxVersions;
+      }
+    }
     if (typeof opts['redirects-file'] === 'string') {
       patch.redirects = await loadRuleArray(opts['redirects-file'], 'redirects');
     }
@@ -617,7 +663,7 @@ async function main() {
     const data = await pages.updateSite(siteId, patch);
     if (wantsJson) console.log(JSON.stringify(data, null, 2));
     else {
-      console.log(`updated ${data.site.id} (${data.site.name}) status=${data.site.suspended ? 'suspended' : 'active'} expires=${data.site.expiresAt || 'never'} spa=${data.site.spa} tags=${(data.site.tags || []).join(',') || '-'} redirects=${data.site.redirects.length} headers=${data.site.headers.length}`);
+      console.log(`updated ${data.site.id} (${data.site.name}) status=${data.site.suspended ? 'suspended' : 'active'} expires=${data.site.expiresAt || 'never'} max_versions=${data.site.maxVersions ?? 'global'} spa=${data.site.spa} tags=${(data.site.tags || []).join(',') || '-'} redirects=${data.site.redirects.length} headers=${data.site.headers.length}`);
     }
     return;
   }
@@ -743,7 +789,10 @@ async function main() {
     const options = {
       action: typeof opts.action === 'string' ? opts.action : undefined,
       subjectId: typeof opts.subject === 'string' ? opts.subject : undefined,
+      from: typeof opts.from === 'string' ? opts.from : undefined,
+      to: typeof opts.to === 'string' ? opts.to : undefined,
       limit: numberOpt(opts, 'limit', 'limit'),
+      offset: numberOpt(opts, 'offset', 'offset'),
     };
     if (opts.csv) {
       const csv = await pages.exportAuditCsv(options);
@@ -760,6 +809,7 @@ async function main() {
     if (wantsJson) {
       console.log(JSON.stringify(data, null, 2));
     } else {
+      console.log(`total=${data.total} limit=${data.limit} offset=${data.offset}${data.from ? ` from=${data.from}` : ''}${data.to ? ` to=${data.to}` : ''}`);
       for (const e of data.events) {
         console.log(`${e.id}\t${e.at}\t${e.action}\t${e.subjectType}\t${e.subjectId}\t${JSON.stringify(e.detail || {})}`);
       }
@@ -775,7 +825,7 @@ async function main() {
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
       else {
         for (const w of data.webhooks) {
-          console.log(`${w.id}\t${w.enabled ? 'enabled' : 'disabled'}\t${(w.events || []).join(',')}\t${w.url}\tsecretHint=${w.secretHint || '-'}`);
+          console.log(`${w.id}\t${w.enabled ? 'enabled' : 'disabled'}\t${(w.events || []).join(',')}\t${w.url}\tsites=${(w.siteIds || []).join(',') || 'all'}\tsecretHint=${w.secretHint || '-'}`);
         }
       }
       return;
@@ -793,12 +843,14 @@ async function main() {
         events,
         enabled: opts.disabled ? false : undefined,
         secret: typeof opts.secret === 'string' ? opts.secret : undefined,
+        siteIds: siteIdsOpt(opts),
       });
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
       else {
         console.log(`webhook: ${data.webhook.id}`);
         console.log(`url: ${data.webhook.url}`);
         console.log(`events: ${(data.webhook.events || []).join(',')}`);
+        console.log(`site_ids: ${(data.webhook.siteIds || []).join(',') || 'all'}`);
         console.log(`enabled: ${data.webhook.enabled}`);
         console.log(`secret: ${data.webhook.secret}  (shown once, save it now)`);
       }
@@ -813,11 +865,13 @@ async function main() {
       if (typeof opts.events === 'string') {
         patch.events = opts.events.trim() === '*' ? ['*'] : opts.events.split(',').map((s) => s.trim()).filter(Boolean);
       }
+      const siteIds = siteIdsOpt(opts);
+      if (siteIds !== undefined) patch.siteIds = siteIds;
       if (opts.enable) patch.enabled = true;
       if (opts.disable) patch.enabled = false;
       const data = await pages.updateWebhook(id, patch);
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
-      else console.log(`updated webhook ${data.webhook.id} enabled=${data.webhook.enabled} events=${data.webhook.events.join(',')}`);
+      else console.log(`updated webhook ${data.webhook.id} enabled=${data.webhook.enabled} events=${data.webhook.events.join(',')} site_ids=${(data.webhook.siteIds || []).join(',') || 'all'}`);
       return;
     }
     if (sub === 'delete') {

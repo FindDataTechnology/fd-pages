@@ -41,12 +41,12 @@ test('fd-pages CLI publishes html/directory, lists, rotates, clones, exports, QR
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.12.0');
+  assert.equal(r.stdout.trim(), '0.13.0');
 
   r = await runCli(['meta', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
   const meta = JSON.parse(r.stdout);
-  assert.equal(meta.version, '0.12.0');
+  assert.equal(meta.version, '0.13.0');
   assert.ok(meta.capabilities.includes('upload.html'));
 
   const htmlPath = path.join(tmp, 'landing.html');
@@ -604,7 +604,7 @@ test('fd-pages CLI v0.11: draft version upload, manifest, suspend/resume, clone 
 
   r = await runCli(['version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.12.0');
+  assert.equal(r.stdout.trim(), '0.13.0');
 });
 
 test('fd-pages CLI v0.12: share create/update policy flags and share CSV export', async (t) => {
@@ -660,12 +660,12 @@ test('fd-pages CLI v0.12: share create/update policy flags and share CSV export'
   assert.equal(r.status, 0, r.stderr);
   const csv = await fsp.readFile(csvOut, 'utf8');
   const csvLines = csv.trimEnd().split('\n');
-  assert.equal(csvLines[0], 'id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version');
+  assert.equal(csvLines[0], 'id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text');
   assert.equal(csvLines.length, 2);
   assert.ok(csvLines[1].includes('cli-policy-share'));
   assert.ok(csvLines[1].includes(',cli policy,'));
   assert.ok(csvLines[1].includes('203.0.113.0/24;198.51.100.7/32'));
-  assert.ok(csvLines[1].endsWith(',1'));
+  assert.ok(csvLines[1].endsWith(',1,,'));
   assert.ok(csvLines[1].includes('/p/cli-policy-share/'));
 
   r = await runCli(['shares', '--q', 'cli-policy-share', '--json'], env, tmp);
@@ -695,6 +695,110 @@ test('fd-pages CLI v0.12: share create/update policy flags and share CSV export'
   r = await runCli(['share', 'update', siteId, created.id, '--pinned-version', 'abc'], env, tmp);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /pinned-version/);
+
+  r = await runCli(['delete', siteId], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('fd-pages CLI v0.13: schedule/banner shares, site max-versions, audit range/offset and webhook site filter', async (t) => {
+  const { baseUrl } = await startTestServer(t, { trustProxy: true });
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fd-pages-cli-v13-test-'));
+  t.after(async () => { await fsp.rm(tmp, { recursive: true, force: true }); });
+  const env = {
+    FD_PAGES_URL: baseUrl,
+    FD_PAGES_PUBLIC_URL: baseUrl,
+    PAGES_API_TOKEN: TEST_TOKEN,
+  };
+
+  const htmlPath = path.join(tmp, 'v13.html');
+  await fsp.writeFile(htmlPath, '<html><body><h1>cli v13 page</h1></body></html>', 'utf8');
+  let r = await runCli(['publish', htmlPath, '--name', 'cli-v13-site', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const pub = JSON.parse(r.stdout);
+  const siteId = pub.site.id;
+
+  r = await runCli([
+    'share', 'create', siteId, '--label', 'cli-sched',
+    '--starts-at', new Date(Date.now() + 3600 * 1000).toISOString(),
+    '--banner-text', 'CLI Review Banner', '--json',
+  ], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const sched = JSON.parse(r.stdout).share;
+  assert.equal(sched.status, 'scheduled');
+  assert.ok(sched.startsAt);
+  assert.equal(sched.bannerText, 'CLI Review Banner');
+  assert.equal((await fetch(`${baseUrl}/p/${sched.token}/`)).status, 404);
+
+  r = await runCli(['shares', '--status', 'scheduled', '--q', 'cli-v13-site', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const schedList = JSON.parse(r.stdout);
+  assert.equal(schedList.total, 1);
+  assert.equal(schedList.shares[0].id, sched.id);
+
+  r = await runCli(['share', 'update', siteId, sched.id, '--starts-at', 'none', '--banner-text', 'none', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const updated = JSON.parse(r.stdout).share;
+  assert.equal(updated.status, 'active');
+  assert.equal(updated.startsAt, null);
+  assert.equal(updated.bannerText, '');
+  let page = await fetch(`${baseUrl}/p/${sched.token}/`);
+  assert.equal(page.status, 200);
+  assert.ok(!(await page.text()).includes('id="fd-pages-banner"'));
+
+  r = await runCli(['share', 'update', siteId, sched.id, '--banner-text', 'CLI Banner <b>&</b>', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).share.bannerText, 'CLI Banner <b>&</b>');
+  page = await fetch(`${baseUrl}/p/${sched.token}/`);
+  const pageHtml = await page.text();
+  assert.ok(pageHtml.includes('id="fd-pages-banner"'));
+  assert.ok(pageHtml.includes('CLI Banner &lt;b&gt;&amp;&lt;/b&gt;'));
+
+  r = await runCli(['share', 'update', siteId, sched.id, '--banner-text', 'none', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).share.bannerText, '');
+
+  r = await runCli(['update', siteId, '--max-versions', '2', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).site.maxVersions, 2);
+  r = await runCli(['update', siteId, '--max-versions', 'none', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).site.maxVersions, null);
+  r = await runCli(['update', siteId, '--max-versions', 'abc'], env, tmp);
+  assert.notEqual(r.status, 0);
+
+  r = await runCli(['audit', '--limit', '2', '--offset', '1', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const audit = JSON.parse(r.stdout);
+  assert.equal(audit.limit, 2);
+  assert.equal(audit.offset, 1);
+  assert.ok(audit.total >= 3);
+  assert.equal(audit.events.length, 2);
+  assert.ok(Array.isArray(audit.events));
+  r = await runCli(['audit', '--from', '2099-01-01', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).total, 0);
+  r = await runCli(['audit', '--from', 'bad-date', '--json'], env, tmp);
+  assert.notEqual(r.status, 0);
+  r = await runCli(['audit', '--from', '2000-01-01', '--to', '2099-01-01', '--limit', '1', '--offset', '0', '--csv'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const auditCsv = r.stdout.trimEnd().split('\n');
+  assert.equal(auditCsv[0], 'id,at,action,subject_type,subject_id,detail');
+  assert.equal(auditCsv.length, 2);
+
+  r = await runCli(['webhook', 'create', 'https://example.com/hook', '--events', 'share.created', '--site-ids', siteId, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const wh = JSON.parse(r.stdout).webhook;
+  assert.deepEqual(wh.siteIds, [siteId]);
+  r = await runCli(['webhook', 'update', wh.id, '--site-ids', 'none', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).webhook.siteIds, []);
+  r = await runCli(['webhook', 'update', wh.id, '--site-ids', 'bad id!', '--json'], env, tmp);
+  assert.notEqual(r.status, 0);
+  r = await runCli(['webhook', 'list', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).webhooks.find((w) => w.id === wh.id).siteIds, []);
+  r = await runCli(['webhook', 'delete', wh.id], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
 
   r = await runCli(['delete', siteId], env, tmp);
   assert.equal(r.status, 0, r.stderr);

@@ -44,6 +44,7 @@ export class MemoryStore {
       status: 'active',
       spa: Boolean(site.spa),
       currentVersion: Number(site.currentVersion || 0),
+      maxVersions: site.maxVersions === undefined || site.maxVersions === null ? null : Number(site.maxVersions),
       owner: site.owner || '',
       projectId: site.projectId || '',
       taskId: site.taskId || '',
@@ -107,6 +108,9 @@ export class MemoryStore {
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'suspendReason')) {
       row.suspendReason = patch.suspendReason || '';
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'maxVersions')) {
+      row.maxVersions = patch.maxVersions === undefined || patch.maxVersions === null ? null : Number(patch.maxVersions);
     }
     return { ...row };
   }
@@ -334,6 +338,8 @@ export class MemoryStore {
       lastViewedAt: null,
       allowedCidrs: Array.isArray(share.allowedCidrs) ? [...share.allowedCidrs] : [],
       pinnedVersion: share.pinnedVersion === undefined || share.pinnedVersion === null ? null : Number(share.pinnedVersion),
+      startsAt: share.startsAt ? new Date(share.startsAt) : null,
+      bannerText: share.bannerText ? String(share.bannerText) : '',
     };
     this.shares.set(row.id, row);
     this.sharesByToken.set(row.token, row.id);
@@ -396,6 +402,12 @@ export class MemoryStore {
     for (const key of ['label', 'title', 'description', 'expiresAt', 'accessCodeHash', 'maxViews', 'allowedCidrs', 'pinnedVersion']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = Array.isArray(patch[key]) ? [...patch[key]] : patch[key];
     }
+    if (Object.prototype.hasOwnProperty.call(patch, 'startsAt')) {
+      row.startsAt = patch.startsAt ? new Date(patch.startsAt) : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'bannerText')) {
+      row.bannerText = patch.bannerText ? String(patch.bannerText) : '';
+    }
     return { ...row };
   }
 
@@ -412,9 +424,13 @@ export class MemoryStore {
   } = {}) {
     const now = Date.now();
     const matchesStatus = (share) => {
-      if (status === 'active') return !share.revokedAt && (!share.expiresAt || new Date(share.expiresAt).getTime() > now);
-      if (status === 'expired') return !share.revokedAt && Boolean(share.expiresAt) && new Date(share.expiresAt).getTime() <= now;
-      if (status === 'revoked') return Boolean(share.revokedAt);
+      const revoked = Boolean(share.revokedAt);
+      const expired = Boolean(share.expiresAt) && new Date(share.expiresAt).getTime() <= now;
+      const scheduled = Boolean(share.startsAt) && new Date(share.startsAt).getTime() > now;
+      if (status === 'active') return !revoked && !expired && !scheduled;
+      if (status === 'scheduled') return !revoked && !expired && scheduled;
+      if (status === 'expired') return !revoked && expired;
+      if (status === 'revoked') return revoked;
       return true;
     };
     const rows = [];
@@ -746,15 +762,40 @@ export class MemoryStore {
     this.auditLog.push({ id: this.auditSeq++, action, subjectType, subjectId, detail, at: new Date() });
   }
 
-  async listAudit({ limit = 100, action = null, subjectId = null, maxLimit = 500 } = {}) {
+  async listAudit({ limit = 100, action = null, subjectId = null, from = null, to = null, offset = 0, maxLimit = 500 } = {}) {
     const cap = Math.max(1, Number(maxLimit) || 500);
     const max = Math.min(Math.max(Number(limit) || 100, 1), cap);
-    return this.auditLog
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+    const fromMs = from ? new Date(from).getTime() : null;
+    const toMs = to ? new Date(to).getTime() : null;
+    const filtered = this.auditLog
       .filter((e) => (!action || e.action === action) && (!subjectId || e.subjectId === subjectId))
+      .filter((e) => {
+        const at = new Date(e.at).getTime();
+        if (fromMs !== null && at < fromMs) return false;
+        if (toMs !== null && at > toMs) return false;
+        return true;
+      })
       .slice()
-      .reverse()
-      .slice(0, max)
+      .reverse();
+    return filtered
+      .slice(start, start + max)
       .map((e) => ({ ...e, detail: { ...(e.detail || {}) } }));
+  }
+
+  async countAudit({ action = null, subjectId = null, from = null, to = null } = {}) {
+    const fromMs = from ? new Date(from).getTime() : null;
+    const toMs = to ? new Date(to).getTime() : null;
+    let total = 0;
+    for (const e of this.auditLog) {
+      if (action && e.action !== action) continue;
+      if (subjectId && e.subjectId !== subjectId) continue;
+      const at = new Date(e.at).getTime();
+      if (fromMs !== null && at < fromMs) continue;
+      if (toMs !== null && at > toMs) continue;
+      total += 1;
+    }
+    return total;
   }
 
   // --- scoped API tokens ------------------------------------------------
@@ -826,24 +867,25 @@ export class MemoryStore {
       url: row.url,
       description: row.description || '',
       events: Array.isArray(row.events) ? [...row.events] : ['*'],
+      siteIds: Array.isArray(row.siteIds) ? [...row.siteIds] : [],
       secret: row.secret,
       enabled: row.enabled === undefined ? true : Boolean(row.enabled),
       createdAt: now,
       updatedAt: now,
     };
     this.webhooks.set(record.id, record);
-    return { ...record, events: [...record.events] };
+    return { ...record, events: [...record.events], siteIds: [...record.siteIds] };
   }
 
   async getWebhook(id) {
     const row = this.webhooks.get(id);
-    return row ? { ...row, events: [...row.events] } : null;
+    return row ? { ...row, events: [...row.events], siteIds: [...(row.siteIds || [])] } : null;
   }
 
   async listWebhooks() {
     return [...this.webhooks.values()]
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-      .map((row) => ({ ...row, events: [...row.events] }));
+      .map((row) => ({ ...row, events: [...row.events], siteIds: [...(row.siteIds || [])] }));
   }
 
   async updateWebhook(id, patch = {}) {
@@ -855,9 +897,12 @@ export class MemoryStore {
     if (Object.prototype.hasOwnProperty.call(patch, 'events')) {
       row.events = Array.isArray(patch.events) ? [...patch.events] : ['*'];
     }
+    if (Object.prototype.hasOwnProperty.call(patch, 'siteIds')) {
+      row.siteIds = Array.isArray(patch.siteIds) ? [...patch.siteIds] : [];
+    }
     if (Object.prototype.hasOwnProperty.call(patch, 'enabled')) row.enabled = Boolean(patch.enabled);
     row.updatedAt = new Date();
-    return { ...row, events: [...row.events] };
+    return { ...row, events: [...row.events], siteIds: [...(row.siteIds || [])] };
   }
 
   async deleteWebhook(id) {

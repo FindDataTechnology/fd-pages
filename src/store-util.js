@@ -30,6 +30,7 @@ export function serializeSite(row) {
     status: row.status || 'active',
     spa: Boolean(row.spa),
     currentVersion: Number(row.currentVersion ?? 0),
+    maxVersions: row.maxVersions === null || row.maxVersions === undefined ? null : Number(row.maxVersions),
     owner: row.owner || '',
     projectId: row.projectId || '',
     taskId: row.taskId || '',
@@ -87,9 +88,23 @@ export function serializeShare(row, { includeToken = true } = {}) {
     hasAccessCode: Boolean(row.accessCodeHash),
     allowedCidrs: Array.isArray(row.allowedCidrs) ? row.allowedCidrs.map((v) => String(v)) : [],
     pinnedVersion: row.pinnedVersion === null || row.pinnedVersion === undefined ? null : Number(row.pinnedVersion),
+    startsAt: iso(row.startsAt),
+    bannerText: row.bannerText || '',
   };
   if (includeToken) out.token = row.token;
   return out;
+}
+
+/**
+ * Derived share lifecycle state. Priority: revoked > expired > scheduled >
+ * active. Kept in sync with the store list filters (Memory/Pg).
+ */
+export function shareStateOf(row, nowMs = Date.now()) {
+  if (!row) return 'missing';
+  if (row.revokedAt) return 'revoked';
+  if (row.expiresAt && new Date(row.expiresAt).getTime() <= nowMs) return 'expired';
+  if (row.startsAt && new Date(row.startsAt).getTime() > nowMs) return 'scheduled';
+  return 'active';
 }
 
 export function serializeReport(row) {
@@ -163,6 +178,7 @@ export function serializeWebhook(row, { includeSecret = false } = {}) {
     description: row.description || '',
     events,
     enabled: Boolean(row.enabled),
+    siteIds: Array.isArray(row.siteIds) ? row.siteIds.map((id) => String(id)) : [],
     secretHint: row.secret ? String(row.secret).slice(-4) : '',
     createdAt: iso(row.createdAt),
     updatedAt: iso(row.updatedAt),
