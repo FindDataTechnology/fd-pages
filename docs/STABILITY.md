@@ -34,6 +34,14 @@
 - 告警投递复用集群 `fd-prod` Secret `mattermost-alert-webhook` 的 `url`（通过受限 SA kubeconfig 读取，不落日志/仓库）；同一告警报文 30 分钟重复提醒，恢复时发一次恢复通知；指标缺失判 UNKNOWN 并保留上次 firing 状态，不伪造恢复。
 - 备份与恢复仍有独立兜底：cron 每日 `check` 校验心跳/远端最新 bundle/磁盘余量，失败也直接 POST Mattermost。
 
+生产验收（2026-12-30，v0.20.0 / 代码 `3a0f08d` / 镜像 `sha-3a0f08d`）：
+- 应用公网 `/healthz` 返回 `0.20.0`；内部 `http://127.0.0.1:31924/metrics` 实测含上述全部新指标（配额 `4294967296`、数据盘 free/total、请求计数与直方图、积压指标等），且请求标签仅有限 route/status_class，不含分享 token。
+- cheap3 dry-run 14 条规则：`service-public`、`service-internal`、`metrics-scrape`、`storage-disk`（15.3GiB/29.9GiB，51.1% 空闲）、`storage-quota`（0/4GiB）、`backup-heartbeat`（bundle `20261229T221713Z`）、`restore-drill`、`scheduled-backlog`、`webhook-backlog`、`webhook-failures`、`domain-cert-expiry`（无 active 域名）、`gc-stalled` 均 OK；`http-5xx-rate` 与 `admin-latency-p95` 仅首次基线 UNKNOWN，符合设计。
+- cron 首次自动执行（07:30:01 CST）进入日志 `/var/log/fd-pages-alerts.log`：`evaluated=14 firing=0 unknown=2 delivery_failures=0`；状态 `/var/lib/fd-pages-alerts.state.json` 落盘。
+- 真实告警闭环：用临时状态 + 不存在的备份心跳路径触发 `[fd-pages][告警] 备份心跳异常`，Mattermost webhook 返回成功；同状态立即重跑 `sent=0`（去重有效）；恢复正常心跳后发出 `[fd-pages][恢复] 备份心跳异常`，临时状态清理。
+- 证书与规则红测：临时自签证书 60 天判 OK、5 天判 FIRING；本地 mock 验证 5xx 比例、管理接口 P95、`/metrics` 失败与 `/readyz` 失败告警，且指标缺失时保持原 firing 状态、不误发恢复；其余容量/配额/积压/GC/备份 verify 异常/演练失败判定由单元级断言覆盖。
+- 镜像发布注意：`sha-3a0f08d` 首次在 ccr 尚未回灌时触发 `ImagePullBackOff`，已回滚保服务并在确认 ccr 可拉（一次性 Pod `pull-ok`）后重新部署；同时把 `finddata-business/fd-pages` 补入部署仓 `tools/relay/repos.conf` 并部署到 cheap9，后续构建的 `sha-*` tag 会自动回灌。
+
 ## 3. 全球访问（CDN）方案
 
 现状：所有请求回源到单点 cheap 集群（中国国内），无 CDN，境外访问延迟与可用性无保障。
