@@ -114,14 +114,16 @@ X-FD-Pages-Edge-Token: <PAGES_EDGE_ASK_TOKEN>
 - CLI：`fd-pages domain list <siteId>|--all`、`domain add <siteId> <hostname>`（输出 TXT、CNAME 与边缘 A 指引）、`domain verify`、`domain check`、`domain activate <siteId> <domainId> [--json]`（轮询到终态：`active` 退出码 0、`blocked` 退出码 2；`--json` 输出终态域名视图）、`domain delete`。
 - SDK：`listDomains` / `addDomain` / `verifyDomain` / `checkDomain` / `getDomain(siteId, domainId)` / `activateDomain(siteId, domainId)`（`202` provisioning 响应对应或已 `active` 时 `200`）/ `deleteDomain`。
 
-## 4. 部署仓边缘配置与回滚草案（v0.18）
+## 4. 部署仓边缘配置与回滚（v0.18）
 
 自定义域名边缘是**独立入口**，与既有 `pages.finddatatech.cloud` → SafeLine 雷池 → cheap-1 Caddy → fd-pages 主站链路隔离，**不修改 SafeLine 主站配置与既有证书**。
 
-- 部署仓路径（fd-infra-deploy）：`edge/custom-domains/Caddyfile`（Caddy 自定义域名边缘配置：`on_demand_tls { ask http://<fd-pages 内网地址>/v1/edge/ask }` 或等价的按域 ask 回调 + `X-FD-Pages-Edge-Token` 请求头；ACME 存储持久化目录；按 Host 反代到 tailnet 内 fd-pages NodePort；透传 `X-FD-Pages-Edge` 等响应头）与 `tools/host/custom-domain-edge/`（安装/校验/健康检查/回滚脚本、systemd 或容器编排与证书存储路径说明）。
-- 边缘故障/异常策略：ask 回调超时（建议 2s）、非 `200`、非 JSON、`allowed!=true` 一律拒绝签发/复用；不绕过 fd-pages 的 TXT 归属验证、保留后缀与 owner 隔离。
-- 健康与可观测：边缘健康检查脚本检查 Caddy 进程/监听、ask 回调连通与对示例保留域的拒绝行为、证书存储可写与证书到期时间（过期前 ≥ 30 天告警）；日志只记录 hostname/decision/reason，不记录 `PAGES_EDGE_ASK_TOKEN`。
-- 部署/校验/回滚流程：1) 在部署仓应用 `edge/custom-domains/Caddyfile` 与 `tools/host/custom-domain-edge/` 变更并执行配置校验（`caddy validate` 或脚本 `check`）；2) 灰度验证保留后缀被拒绝、一个测试域名 TXT→DNS→自动签发→激活 active→暂停/删除撤销返回 410/404；3) 确认 `pages.finddatatech.cloud`（SafeLine 主站）健康检查与证书不受影响；4) **回滚**：保留上一版 Caddyfile 与边缘配置备份（部署仓 git 回滚 + `tools/host/custom-domain-edge/` 提供的 rollback 命令），恢复后重载边缘服务并复验主站；fd-pages 侧可删除域名/暂停站点立即撤销按域授权，必要时清空 `PAGES_EDGE_ASK_TOKEN` 使 ask 端点 fail-closed。本工作树只包含 fd-pages 应用层实现与配置契约；部署仓文件与主机侧安装需在部署阶段按上述路径落地并记录实测证据。
+- 部署仓路径（fd-infra-deploy）：`edge/custom-domains/Caddyfile`（Caddy v2.11 on-demand TLS，`:443` 用 TLS-ALPN-01；证书存储 `/var/lib/custom-domain-edge/caddy-data`；按 Host 反代到 tailnet 内 fd-pages NodePort `100.64.0.11/100.64.0.12:31924`，保留原始 Host 与 `X-FD-Pages-Edge: custom-domain`）与 `tools/host/custom-domain-edge/`（`ask-shim.py`、两个 systemd 单元、`install.sh install|check|health|rollback`、README）。Caddy 的 `on_demand_tls ask` 回调不能附加自定义请求头，因此由边缘本机 `127.0.0.1:20199` 的 `ask-shim.py` 接收 `?domain=`，再以 `X-FD-Pages-Edge-Token` 调用 fd-pages `GET /v1/edge/ask`；仅当上游返回 `200` 且 JSON `allowed=true` 时回 `200`，超时（2s）/非 200/非 JSON/`allowed!=true` 一律 `403`（fail-closed）。shim 日志只记录 hostname/decision/reason，不记录令牌。
+- 主机侧现状（cheap3，`103.236.94.60`）：Caddy v2.11.4 安装到 `/usr/local/bin/caddy`，配置 `/etc/custom-domain-edge/Caddyfile`，令牌在 root 0600 `/etc/custom-domain-edge/edge.env`，`custom-domain-caddy.service` + `custom-domain-ask-shim.service` 以 `custom-edge` 用户运行；`:443` 监听，`http_port 18080`（cheap3 的 80 被既有 `dl-caddy` docker-proxy 占用，未改动）。
+- 边缘故障/异常策略：ask 回调超时（2s）、非 `200`、非 JSON、`allowed!=true` 一律拒绝签发/复用；不绕过 fd-pages 的 TXT 归属验证、保留后缀与 owner 隔离。
+- 健康与可观测：`install.sh check` 检查两个 systemd 单元、`:443`/`127.0.0.1:20199` 监听、ask shim 健康、保留域被拒绝（`403`）、fd-pages `/v1/edge/ask` 直连契约（`allowed=false` 且响应不含令牌）、Caddy 数据目录可写、可选 hostname 证书到期 ≥ 30 天，以及 `https://pages.finddatatech.cloud/healthz` 主站仍 `200`。
+- 部署/校验/回滚：1) 部署仓变更应用并 `caddy validate`；2) 灰度验证保留后缀拒绝、测试域名 TXT→DNS→自动签发→激活 active→暂停/删除撤销返回 410/404；3) 确认主站健康与证书不受影响；4) 回滚由 `install.sh rollback [backup-ts]` 恢复 `/var/lib/custom-domain-edge/backups/<ts>` 中上一版 Caddyfile/单元/shim 并重启两单元、复用 `check`；fd-pages 侧删除域名/暂停站点立即撤销按域授权，必要时清空 `PAGES_EDGE_ASK_TOKEN` 使 ask 端点 fail-closed。
+- 已知网络约束（2026-12-30 实测）：cheap3 为国内节点，未备案测试域名（`*.sslip.io`）从境外 ACME 验证端访问会被跨境/SafeLine 前链路重置（Let's Encrypt TLS-ALPN/HTTP-01 与 ZeroSSL HTTP-01 均 `Connection reset by peer`，且 80 端口由既有 `dl-caddy` 占用）；国内访问该未备案域名可到达 Caddy。因此「任意未备案客户域名自动签发公共可信证书」在国内边缘无法完成生产验收，需要 ICP 备案域名入口或境外边缘主机；部署仓 README 已记录该限制与后续安装步骤。
 
 ## 5. 后续自动化条件
 
