@@ -1,4 +1,4 @@
-export function adminConsoleHtml({ version = '0.11.0', publicBaseUrl = '' } = {}) {
+export function adminConsoleHtml({ version = '0.12.0', publicBaseUrl = '' } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -143,6 +143,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
           <select id="shares-status"><option value="all">全部</option><option value="active">有效</option><option value="expired">已过期</option><option value="revoked">已撤销</option></select>
           <input id="shares-q" placeholder="搜索标签 / slug / 站点名">
           <button id="shares-search-btn" class="primary" type="button">查询</button>
+          <button id="shares-export-btn" type="button">导出 CSV</button>
         </div>
         <div id="shares-list"></div>
       </div>
@@ -342,7 +343,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       '<div class="k">版本</div><div>' + esc(meta.version) + '</div>' +
       '<div class="k">公开地址</div><div>' + esc(meta.publicBaseUrl) + '</div>' +
       '<div class="k">能力</div><div>' + (meta.capabilities || []).map(function (c) { return '<span class="tag">' + esc(c) + '</span>'; }).join('') + '</div>' +
-      '<div class="k">配额</div><div>站点 ' + esc(meta.limits.maxSites) + ' 个 · 总容量 ' + esc(fmtBytes(meta.limits.maxTotalBytes)) + ' · 标签上限 ' + esc(meta.limits.maxTags) + ' · Webhook ' + esc(meta.limits.maxWebhooks) + ' 个 · API 令牌 ' + esc(meta.limits.maxApiTokens) + ' 个</div>' +
+      '<div class="k">配额</div><div>站点 ' + esc(meta.limits.maxSites) + ' 个 · 总容量 ' + esc(fmtBytes(meta.limits.maxTotalBytes)) + ' · 标签上限 ' + esc(meta.limits.maxTags) + ' · 分享 IP 上限 ' + esc(meta.limits.maxAllowedCidrs) + ' 条 · Webhook ' + esc(meta.limits.maxWebhooks) + ' 个 · API 令牌 ' + esc(meta.limits.maxApiTokens) + ' 个</div>' +
       '<div class="k">Webhook 事件</div><div>' + (meta.webhookEvents || []).map(function (e) { return '<span class="tag">' + esc(e) + '</span>'; }).join('') + '</div>' +
       '<div class="k">GC</div><div>周期 ' + esc(stats.gc.intervalMs) + ' ms · 流量保留 ' + esc(stats.gc.analyticsRetentionDays) + ' 天 · Webhook 投递保留 ' + esc(stats.gc.webhookDeliveryRetentionDays) + ' 天</div>' +
       '</div>';
@@ -392,7 +393,10 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       return '<li>v' + esc(v.version) + (v.isCurrent ? '（当前）' : '（草稿/历史）') + (v.spa ? ' · SPA' : '') + ' · ' + esc(fmtBytes(v.totalBytes)) + ' · ' + esc(v.fileCount) + ' 文件 · ' + esc(v.note || '') + ' · ' + esc(fmtTime(v.createdAt)) + '</li>';
     }).join('');
     var shares = (data.shares || []).map(function (sh) {
-      return '<li>' + esc(sh.url || sh.slug || sh.token) + ' · 访问 ' + esc(sh.viewCount) + (sh.revokedAt ? ' · 已撤销' : '') + '</li>';
+      var meta = [];
+      if (sh.pinnedVersion) meta.push('固定 v' + sh.pinnedVersion);
+      if ((sh.allowedCidrs || []).length) meta.push('IP 白名单 ' + sh.allowedCidrs.length + ' 条');
+      return '<li>' + esc(sh.url || sh.slug || sh.token) + ' · 访问 ' + esc(sh.viewCount) + (meta.length ? ' · ' + esc(meta.join(' · ')) : '') + (sh.revokedAt ? ' · 已撤销' : '') + '</li>';
     }).join('');
     $('site-detail').innerHTML = '<div class="card" style="margin-top:12px"><h3>站点详情 ' + esc(data.site.name) + '</h3>' +
       '<div class="small muted">ID: <code>' + esc(data.site.id) + '</code> · 状态：' + (data.site.suspended ? ('已暂停（' + esc(data.site.suspendReason || '无原因') + '）') : '正常') + ' · 规则：重定向 ' + esc((data.site.redirects || []).length) + ' 条，自定义头 ' + esc((data.site.headers || []).length) + ' 组</div>' +
@@ -416,19 +420,25 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     if (!data.shares.length) { $('shares-list').innerHTML = '<div class="muted">暂无分享。</div>'; return; }
     var rows = data.shares.map(function (sh) {
       var st = shareStatus(sh);
+      var policy = [];
+      if (sh.pinnedVersion) policy.push('<div>固定 v' + esc(sh.pinnedVersion) + '</div>');
+      if ((sh.allowedCidrs || []).length) policy.push('<div class="small muted" title="' + esc(sh.allowedCidrs.join(', ')) + '">IP 白名单 ' + esc(sh.allowedCidrs.length) + ' 条</div>');
+      var cidrsAttr = (sh.allowedCidrs || []).join(',');
       return '<tr>' +
         '<td><div>' + esc(sh.site && sh.site.name || '-') + '</div><div class="small muted"><code>' + esc(sh.id) + '</code></div></td>' +
         '<td>' + esc(sh.label || sh.title || '-') + '<div class="small muted">' + esc(sh.slug || 'token') + '</div></td>' +
         '<td class="small" style="word-break:break-all">' + esc(sh.url || '') + '</td>' +
+        '<td class="small">' + (policy.length ? policy.join('') : '<span class="muted">公开</span>') + '</td>' +
         '<td><span class="status ' + st.cls + '">' + st.text + '</span><div class="small muted">访问 ' + esc(sh.viewCount) + '</div></td>' +
         '<td><div class="row">' +
         (sh.url ? '<button class="small" data-action="copy-text" data-text="' + esc(sh.url) + '">复制链接</button>' : '') +
+        (st.text === '有效' ? '<button class="small" data-action="share-edit" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-cidrs="' + esc(cidrsAttr) + '" data-pinned="' + esc(sh.pinnedVersion || '') + '">编辑策略</button>' : '') +
         (st.text === '有效' ? '<button class="small" data-action="share-rotate" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '">轮换 token</button>' : '') +
         (st.text === '有效' ? '<button class="small danger" data-action="share-revoke" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-label="' + esc(sh.label || sh.slug || sh.id) + '">撤销</button>' : '') +
         '</div></td></tr>';
     }).join('');
     $('shares-list').innerHTML = '<div class="small muted" style="margin-bottom:6px">共 ' + esc(data.total) + ' 条</div>' +
-      '<div class="table-wrap"><table><thead><tr><th>站点</th><th>分享</th><th>链接</th><th>状态</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+      '<div class="table-wrap"><table><thead><tr><th>站点</th><th>分享</th><th>链接</th><th>策略</th><th>状态</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
   }
 
   function reportStatusClass(status) {
@@ -714,6 +724,15 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     } catch (err) { notice('quota-result', '保存失败：' + err.message, 'error'); }
   });
   $('shares-search-btn').addEventListener('click', function () { loadShares().catch(showGlobalError); });
+  $('shares-export-btn').addEventListener('click', async function () {
+    try {
+      var qs = new URLSearchParams();
+      qs.set('status', $('shares-status').value);
+      var q = $('shares-q').value.trim();
+      if (q) qs.set('q', q);
+      await downloadCsv('/v1/shares/export.csv?' + qs.toString(), 'fd-pages-shares.csv');
+    } catch (err) { showGlobalError(err); }
+  });
   $('analytics-load-btn').addEventListener('click', function () { loadAnalytics().catch(showGlobalError); });
   $('analytics-export-btn').addEventListener('click', async function () {
     try {
@@ -813,6 +832,27 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       else if (action === 'share-rotate') {
         var rotated = await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-site-id')) + '/shares/' + encodeURIComponent(btn.getAttribute('data-id')) + '/rotate-token', { method: 'POST' });
         notice('global-notice', 'Token 已轮换，新链接：' + rotated.share.url, 'ok');
+        await loadShares();
+      }
+      else if (action === 'share-edit') {
+        var nextCidrs = prompt('IP/CIDR 白名单（逗号分隔；留空清除，例如 203.0.113.0/24,198.51.100.7）', btn.getAttribute('data-cidrs') || '');
+        if (nextCidrs === null) return;
+        var nextPinned = prompt('固定版本号（留空跟随当前版本；输入版本号如 2 固定该版本）', btn.getAttribute('data-pinned') || '');
+        if (nextPinned === null) return;
+        var policyPatch = {};
+        policyPatch.allowed_cidrs = nextCidrs.trim() === '' ? null : nextCidrs.trim();
+        var pinnedText = nextPinned.trim().toLowerCase();
+        if (pinnedText === '' || pinnedText === 'none') policyPatch.pinned_version = null;
+        else {
+          var pinnedNum = Number(pinnedText);
+          if (!Number.isInteger(pinnedNum) || pinnedNum < 1) throw new Error('固定版本号必须是正整数，或留空');
+          policyPatch.pinned_version = pinnedNum;
+        }
+        var updatedShare = await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-site-id')) + '/shares/' + encodeURIComponent(btn.getAttribute('data-id')), { method: 'PATCH', body: policyPatch });
+        var policyMsg = '分享策略已更新';
+        if (updatedShare.share.pinnedVersion) policyMsg += ' · 固定 v' + updatedShare.share.pinnedVersion;
+        policyMsg += ' · IP 白名单 ' + (updatedShare.share.allowedCidrs || []).length + ' 条';
+        notice('global-notice', policyMsg, 'ok');
         await loadShares();
       }
       else if (action === 'report-takedown') {

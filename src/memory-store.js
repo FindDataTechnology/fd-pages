@@ -332,6 +332,8 @@ export class MemoryStore {
       createdAt: new Date(),
       viewCount: 0,
       lastViewedAt: null,
+      allowedCidrs: Array.isArray(share.allowedCidrs) ? [...share.allowedCidrs] : [],
+      pinnedVersion: share.pinnedVersion === undefined || share.pinnedVersion === null ? null : Number(share.pinnedVersion),
     };
     this.shares.set(row.id, row);
     this.sharesByToken.set(row.token, row.id);
@@ -391,8 +393,8 @@ export class MemoryStore {
       row.token = nextToken;
       if (nextToken) this.sharesByToken.set(nextToken, row.id);
     }
-    for (const key of ['label', 'title', 'description', 'expiresAt', 'accessCodeHash', 'maxViews']) {
-      if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = patch[key];
+    for (const key of ['label', 'title', 'description', 'expiresAt', 'accessCodeHash', 'maxViews', 'allowedCidrs', 'pinnedVersion']) {
+      if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = Array.isArray(patch[key]) ? [...patch[key]] : patch[key];
     }
     return { ...row };
   }

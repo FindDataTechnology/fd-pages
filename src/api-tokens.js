@@ -57,6 +57,7 @@ export function requiredScopesFor(method, pathname) {
   if (pathname === '/v1/sites/batch') return ['sites:write'];
   if (pathname === '/v1/sites/export.csv') return ['sites:read'];
   if (pathname === '/v1/shares') return ['shares:read'];
+  if (pathname === '/v1/shares/export.csv') return ['shares:read'];
   if (pathname === '/v1/shares/batch') return ['shares:write'];
   const sitePart = /^\/v1\/sites\/([A-Za-z0-9_]+)(?:\/|$)/.exec(pathname);
   if (sitePart) {

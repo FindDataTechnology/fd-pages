@@ -33,6 +33,12 @@ import {
   requiredScopesFor,
 } from './api-tokens.js';
 import {
+  AccessPolicyError,
+  MAX_ALLOWED_CIDRS,
+  clientIpAllowed,
+  parseAllowedCidrs,
+} from './access-policy.js';
+import {
   MAX_SITE_TAGS,
   SiteTagError,
   normalizeTagFilter,
@@ -449,6 +455,38 @@ function parseMaxViews(value) {
   return n;
 }
 
+function parsePinnedVersionInput(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  let n = value;
+  if (typeof n === 'string') {
+    const text = n.trim().toLowerCase();
+    if (text === '' || text === 'none') return null;
+    if (!/^\d+$/.test(text)) {
+      throw new HttpError(400, 'invalid_pinned_version', 'pinned_version must be a positive integer version or null to clear');
+    }
+    n = Number(text);
+  }
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || !Number.isSafeInteger(n)) {
+    throw new HttpError(400, 'invalid_pinned_version', 'pinned_version must be a positive integer version or null to clear');
+  }
+  return n;
+}
+
+function parseAllowedCidrsInput(value, config) {
+  try {
+    return parseAllowedCidrs(value, { max: config.maxAllowedCidrs || MAX_ALLOWED_CIDRS });
+  } catch (err) {
+    if (err instanceof AccessPolicyError) throw new HttpError(400, err.code, err.message);
+    throw err;
+  }
+}
+
+function shareIsActive(share, nowMs = Date.now()) {
+  return Boolean(share) && !share.revokedAt
+    && (!share.expiresAt || new Date(share.expiresAt).getTime() > nowMs);
+}
+
 function analyticsRange(rawDays, defaultDays = 7) {
   const raw = Number(rawDays || defaultDays);
   const days = Number.isFinite(raw) ? Math.min(Math.max(Math.floor(raw), 1), 90) : defaultDays;
@@ -657,6 +695,24 @@ function suspendedHtml() {
     '<h1 style="font-size:22px;margin:0 0 12px">站点已暂停访问</h1>' +
       '<p style="color:#4b5563">该站点已被平台暂停对外访问。</p>' +
       '<p style="color:#6b7280;font-size:13px">This site has been suspended and is temporarily unavailable.</p>',
+  );
+}
+
+function ipBlockedHtml() {
+  return pageShell(
+    '访问受限 · 403',
+    '<h1 style="font-size:22px;margin:0 0 12px">访问受限</h1>' +
+      '<p style="color:#4b5563">该分享链接配置了 IP 白名单，当前访问地址不在允许范围内。</p>' +
+      '<p style="color:#6b7280;font-size:13px">This share only allows access from specific IP ranges.</p>',
+  );
+}
+
+function pinnedVersionUnavailableHtml() {
+  return pageShell(
+    '固定版本不可用 · 410',
+    '<h1 style="font-size:22px;margin:0 0 12px">固定版本不可用</h1>' +
+      '<p style="color:#4b5563">该分享固定到的站点版本已不存在，请联系分享创建者重新指定版本。</p>' +
+      '<p style="color:#6b7280;font-size:13px">The site version pinned by this share is no longer available.</p>',
   );
 }
 
@@ -1068,6 +1124,12 @@ export function createApp({ store, config, logger = console }) {
     const versions = await store.listSiteVersions(siteId);
     const keep = new Set(versions.slice(0, maxKeep).map((v) => Number(v.version)));
     keep.add(Number(currentVersion));
+    const shares = await store.listShares(siteId);
+    for (const sh of shares) {
+      if (shareIsActive(sh) && sh.pinnedVersion !== null && sh.pinnedVersion !== undefined) {
+        keep.add(Number(sh.pinnedVersion));
+      }
+    }
     for (const v of versions) {
       const num = Number(v.version);
       if (keep.has(num)) continue;
@@ -1389,6 +1451,17 @@ export function createApp({ store, config, logger = console }) {
       if (wantsJson) return sendError(res, 410, 'site_suspended', 'site is suspended');
       return sendHtml(res, 410, suspendedHtml(), { 'Cache-Control': 'no-store' });
     }
+    if (!clientIpAllowed(share.allowedCidrs, clientIp(req, config))) {
+      if (wantsJson) return sendError(res, 403, 'ip_not_allowed', 'client IP is not allowed to access this share');
+      return sendHtml(res, 403, ipBlockedHtml(), { 'Cache-Control': 'no-store' });
+    }
+    if (share.pinnedVersion !== null && share.pinnedVersion !== undefined) {
+      const pinned = await store.getSiteVersion(share.siteId, Number(share.pinnedVersion));
+      if (!pinned) {
+        if (wantsJson) return sendError(res, 410, 'pinned_version_unavailable', 'pinned site version is no longer available');
+        return sendHtml(res, 410, pinnedVersionUnavailableHtml(), { 'Cache-Control': 'no-store' });
+      }
+    }
     if (!share.accessCodeHash) {
       if (wantsJson) return sendJson(res, 200, { ok: true, unlocked: true, share: serializeShare(share, { includeToken: false }) });
       res.writeHead(303, { Location: `/p/${ident}/`, 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
@@ -1491,6 +1564,16 @@ export function createApp({ store, config, logger = console }) {
     if (isSiteSuspended(site)) {
       return sendHtml(res, 410, suspendedHtml(), { 'Cache-Control': 'no-store' });
     }
+    if (!clientIpAllowed(share.allowedCidrs, clientIp(req, config))) {
+      return sendHtml(res, 403, ipBlockedHtml(), { 'Cache-Control': 'no-store' });
+    }
+    let pinnedRow = null;
+    if (share.pinnedVersion !== null && share.pinnedVersion !== undefined) {
+      pinnedRow = await store.getSiteVersion(site.id, Number(share.pinnedVersion));
+      if (!pinnedRow) {
+        return sendHtml(res, 410, pinnedVersionUnavailableHtml(), { 'Cache-Control': 'no-store' });
+      }
+    }
     if (tail === 'qr.svg' || tail === 'qr.png') {
       const qrUrl = new URL(req.url || pathname, 'http://localhost');
       const rawSize = qrUrl.searchParams.get('size');
@@ -1563,9 +1646,14 @@ export function createApp({ store, config, logger = console }) {
       return res.end();
     }
 
-    const siteDir = siteContentDir(sitesDir, site);
+    const siteDir = pinnedRow
+      ? siteVersionDir(sitesDir, site.id, Number(share.pinnedVersion))
+      : siteContentDir(sitesDir, site);
+    const effectiveSpa = pinnedRow && pinnedRow.spa !== null && pinnedRow.spa !== undefined
+      ? Boolean(pinnedRow.spa)
+      : Boolean(site.spa);
     let resolved = await resolveSiteFile(siteDir, segments);
-    if (!resolved && site.spa) {
+    if (!resolved && effectiveSpa) {
       const last = segments[segments.length - 1] || '';
       if (!last.includes('.')) resolved = await resolveSiteFile(siteDir, ['index.html']);
     }
@@ -1769,6 +1857,10 @@ export function createApp({ store, config, logger = console }) {
           'sites.draft_versions',
           'sites.manifest',
           'sites.clone_version',
+          'shares.pinned_version',
+          'shares.ip_allowlist',
+          'shares.batch_access',
+          'shares.export_csv',
           'admin_console',
           'upload.html',
           'unlock.json',
@@ -1787,6 +1879,7 @@ export function createApp({ store, config, logger = console }) {
           maxHeaderRules: MAX_HEADER_RULES,
           analyticsRetentionDays: config.analyticsRetentionDays,
           maxTags: MAX_SITE_TAGS,
+          maxAllowedCidrs: config.maxAllowedCidrs || MAX_ALLOWED_CIDRS,
           maxWebhooks: config.maxWebhooks,
           maxWebhookEvents: MAX_WEBHOOK_EVENTS,
           webhookMaxAttempts: config.webhookMaxAttempts,
@@ -2218,6 +2311,66 @@ export function createApp({ store, config, logger = console }) {
       await audit('sites.batch', 'system', action, { action, total: ids.length, succeeded, failed });
       return sendJson(res, 200, { action, total: ids.length, succeeded, failed, results });
     }
+    if (pathname === '/v1/shares/export.csv' && method === 'GET') {
+      const rawStatus = url.searchParams.get('status');
+      if (rawStatus && rawStatus !== 'all' && !SHARE_STATUSES.has(rawStatus)) {
+        throw new HttpError(400, 'invalid_status', 'status must be one of active, expired, revoked, all');
+      }
+      const status = rawStatus && rawStatus !== 'all' ? rawStatus : null;
+      const rawLimit = Number(url.searchParams.get('limit') || 5000);
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 10000) : 5000;
+      const { rows } = await store.listAllShares({
+        status,
+        siteId: url.searchParams.get('site_id') || null,
+        owner: url.searchParams.get('owner') || null,
+        projectId: url.searchParams.get('project_id') || null,
+        taskId: url.searchParams.get('task_id') || null,
+        source: url.searchParams.get('source') || null,
+        q: (url.searchParams.get('q') || '').trim().slice(0, 100) || null,
+        limit,
+        offset: 0,
+      });
+      const nowMs = Date.now();
+      const lines = ['id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version'];
+      for (const row of rows) {
+        const active = shareIsActive(row, nowMs);
+        const derivedStatus = row.revokedAt
+          ? 'revoked'
+          : (row.expiresAt && new Date(row.expiresAt).getTime() <= nowMs ? 'expired' : 'active');
+        lines.push([
+          row.id,
+          row.siteId,
+          row.siteName || '',
+          row.siteOwner || '',
+          row.siteProjectId || '',
+          row.siteTaskId || '',
+          row.siteSource || '',
+          row.slug || '',
+          row.label || '',
+          row.title || '',
+          derivedStatus,
+          active ? shareUrl(config, row.token, row.slug) : '',
+          row.createdAt ? new Date(row.createdAt).toISOString() : '',
+          row.expiresAt ? new Date(row.expiresAt).toISOString() : '',
+          row.revokedAt ? new Date(row.revokedAt).toISOString() : '',
+          Number(row.viewCount || 0),
+          row.maxViews === null || row.maxViews === undefined ? '' : Number(row.maxViews),
+          row.accessCodeHash ? 'true' : 'false',
+          Array.isArray(row.allowedCidrs) ? row.allowedCidrs.join(';') : '',
+          row.pinnedVersion === null || row.pinnedVersion === undefined ? '' : Number(row.pinnedVersion),
+        ].map(csvCell).join(','));
+      }
+      const body = Buffer.from(`${lines.join('\n')}\n`, 'utf8');
+      const day = new Date().toISOString().slice(0, 10);
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="fd-pages-shares-${day}.csv"`,
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(body);
+    }
     if (pathname === '/v1/shares' && method === 'GET') {
       const rawStatus = url.searchParams.get('status');
       if (rawStatus && rawStatus !== 'all' && !SHARE_STATUSES.has(rawStatus)) {
@@ -2252,8 +2405,8 @@ export function createApp({ store, config, logger = console }) {
     if (pathname === '/v1/shares/batch' && method === 'POST') {
       const body = await readJsonBody(req, 16 * 1024);
       const action = body.action;
-      if (action !== 'revoke' && action !== 'renew') {
-        throw new HttpError(400, 'invalid_action', 'action must be one of revoke, renew');
+      if (action !== 'revoke' && action !== 'renew' && action !== 'set_access') {
+        throw new HttpError(400, 'invalid_action', 'action must be one of revoke, renew, set_access');
       }
       const rawIds = body.share_ids;
       if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 100) {
@@ -2273,6 +2426,19 @@ export function createApp({ store, config, logger = console }) {
           throw new HttpError(400, 'invalid_ttl', `ttl_hours is required (1-${config.maxTtlHours})`);
         }
         ttlHours = validateTtl(body.ttl_hours, config);
+      }
+      const hasAllowed = Object.prototype.hasOwnProperty.call(body, 'allowed_cidrs');
+      const hasPinnedField = Object.prototype.hasOwnProperty.call(body, 'pinned_version');
+      const hasVersionAlias = Object.prototype.hasOwnProperty.call(body, 'version');
+      const hasPinned = hasPinnedField || hasVersionAlias;
+      let batchAllowedCidrs;
+      let batchPinnedVersion;
+      if (action === 'set_access') {
+        if (!hasAllowed && !hasPinned) {
+          throw new HttpError(400, 'empty_update', 'set_access requires allowed_cidrs and/or pinned_version');
+        }
+        if (hasAllowed) batchAllowedCidrs = parseAllowedCidrsInput(body.allowed_cidrs, config);
+        if (hasPinned) batchPinnedVersion = parsePinnedVersionInput(hasPinnedField ? body.pinned_version : body.version);
       }
       const results = [];
       let succeeded = 0;
@@ -2307,9 +2473,50 @@ export function createApp({ store, config, logger = console }) {
           failed += 1;
           continue;
         }
-        const row = await store.updateShare(share.siteId, share.id, {
-          expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000),
-        });
+        if (action === 'renew') {
+          const row = await store.updateShare(share.siteId, share.id, {
+            expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000),
+          });
+          if (!row) {
+            results.push({ shareId, ok: false, code: 'share_not_found' });
+            failed += 1;
+            continue;
+          }
+          await audit('share.update', 'share', row.id, {
+            siteId: row.siteId,
+            fields: ['expiresAt'],
+            ttlHours,
+            batch: true,
+          });
+          await emitEvent('share.updated', {
+            share: shareView(config, row),
+            fields: ['expiresAt'],
+            ttlHours,
+            batch: true,
+          });
+          results.push({ shareId, ok: true, share: shareView(config, row) });
+          succeeded += 1;
+          continue;
+        }
+        const patch = {};
+        const fields = [];
+        if (hasAllowed) {
+          patch.allowedCidrs = batchAllowedCidrs;
+          fields.push('allowedCidrs');
+        }
+        if (hasPinned) {
+          if (batchPinnedVersion !== null) {
+            const versionRow = await store.getSiteVersion(share.siteId, batchPinnedVersion);
+            if (!versionRow) {
+              results.push({ shareId, ok: false, code: 'version_not_found' });
+              failed += 1;
+              continue;
+            }
+          }
+          patch.pinnedVersion = batchPinnedVersion;
+          fields.push('pinnedVersion');
+        }
+        const row = await store.updateShare(share.siteId, share.id, patch);
         if (!row) {
           results.push({ shareId, ok: false, code: 'share_not_found' });
           failed += 1;
@@ -2317,8 +2524,14 @@ export function createApp({ store, config, logger = console }) {
         }
         await audit('share.update', 'share', row.id, {
           siteId: row.siteId,
-          fields: ['expiresAt'],
-          ttlHours,
+          fields,
+          batch: true,
+          ...(hasAllowed ? { allowedCidrs: row.allowedCidrs || [] } : {}),
+          ...(hasPinned ? { pinnedVersion: row.pinnedVersion ?? null } : {}),
+        });
+        await emitEvent('share.updated', {
+          share: shareView(config, row),
+          fields,
           batch: true,
         });
         results.push({ shareId, ok: true, share: shareView(config, row) });
@@ -3030,6 +3243,12 @@ export function createApp({ store, config, logger = console }) {
       }
       const row = await store.getSiteVersion(site.id, version);
       if (!row) return sendError(res, 404, 'version_not_found', 'site version not found');
+      const pinnedShares = (await store.listShares(site.id)).filter(
+        (sh) => shareIsActive(sh) && Number(sh.pinnedVersion) === version,
+      );
+      if (pinnedShares.length > 0) {
+        throw new HttpError(409, 'version_pinned_by_share', `version is pinned by ${pinnedShares.length} active share(s)`);
+      }
       await store.deleteSiteVersion(site.id, version);
       await fsp.rm(siteVersionDir(sitesDir, site.id, version), { recursive: true, force: true }).catch(() => {});
       await audit('site.version.delete', 'site', site.id, { version });
@@ -3049,6 +3268,18 @@ export function createApp({ store, config, logger = console }) {
       const accessCodeHash = accessCode ? hashAccessCode(accessCode) : '';
       const maxViews = parseMaxViews(body.max_views);
       const slug = parseSlug(body.slug);
+      const rawPinned = Object.prototype.hasOwnProperty.call(body, 'pinned_version')
+        ? body.pinned_version
+        : body.version;
+      let pinnedVersion = parsePinnedVersionInput(rawPinned);
+      if (pinnedVersion === undefined) pinnedVersion = null;
+      if (pinnedVersion !== null) {
+        const versionRow = await store.getSiteVersion(site.id, pinnedVersion);
+        if (!versionRow) return sendError(res, 404, 'version_not_found', 'site version not found');
+      }
+      const allowedCidrs = Object.prototype.hasOwnProperty.call(body, 'allowed_cidrs')
+        ? parseAllowedCidrsInput(body.allowed_cidrs, config)
+        : [];
       await assertSlugAvailable(store, slug);
       await assertOwnerQuota(site.owner, { additionalShares: 1 });
       const expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000);
@@ -3065,6 +3296,8 @@ export function createApp({ store, config, logger = console }) {
           accessCodeHash,
           maxViews,
           expiresAt,
+          allowedCidrs,
+          pinnedVersion,
         });
       } catch (err) {
         rethrowSlugConflict(err);
@@ -3078,6 +3311,8 @@ export function createApp({ store, config, logger = console }) {
         slug,
         hasAccessCode: Boolean(accessCodeHash),
         maxViews,
+        allowedCidrs,
+        pinnedVersion,
       });
       await emitEvent('share.created', {
         site: { id: site.id, name: site.name },
@@ -3145,8 +3380,23 @@ export function createApp({ store, config, logger = console }) {
           await assertSlugAvailable(store, patch.slug, existing.id);
         }
       }
+      const hasPinnedField = Object.prototype.hasOwnProperty.call(body, 'pinned_version');
+      const hasVersionAlias = Object.prototype.hasOwnProperty.call(body, 'version');
+      if (hasPinnedField || hasVersionAlias) {
+        const rawPinned = hasPinnedField ? body.pinned_version : body.version;
+        const parsedPinned = parsePinnedVersionInput(rawPinned);
+        const pinnedVersion = parsedPinned === undefined ? null : parsedPinned;
+        if (pinnedVersion !== null) {
+          const versionRow = await store.getSiteVersion(existing.siteId, pinnedVersion);
+          if (!versionRow) return sendError(res, 404, 'version_not_found', 'site version not found');
+        }
+        patch.pinnedVersion = pinnedVersion;
+      }
+      if (Object.prototype.hasOwnProperty.call(body, 'allowed_cidrs')) {
+        patch.allowedCidrs = parseAllowedCidrsInput(body.allowed_cidrs, config);
+      }
       if (Object.keys(patch).length === 0) {
-        throw new HttpError(400, 'empty_update', 'provide at least one of ttl_hours, label, title, description, access_code, max_views, slug');
+        throw new HttpError(400, 'empty_update', 'provide at least one of ttl_hours, label, title, description, access_code, max_views, slug, allowed_cidrs, pinned_version');
       }
       let row;
       try {
@@ -3155,12 +3405,19 @@ export function createApp({ store, config, logger = console }) {
         rethrowSlugConflict(err);
       }
       if (!row) return sendError(res, 409, 'share_not_found', 'share was revoked or removed');
+      const updatedFields = Object.keys(patch).filter((k) => k !== 'accessCodeHash');
       await audit('share.update', 'share', row.id, {
         siteId: row.siteId,
-        fields: Object.keys(patch).filter((k) => k !== 'accessCodeHash'),
+        fields: updatedFields,
         slug: row.slug || null,
         hasAccessCode: Boolean(row.accessCodeHash),
         maxViews: row.maxViews === null || row.maxViews === undefined ? null : Number(row.maxViews),
+        allowedCidrs: row.allowedCidrs || [],
+        pinnedVersion: row.pinnedVersion === null || row.pinnedVersion === undefined ? null : Number(row.pinnedVersion),
+      });
+      await emitEvent('share.updated', {
+        share: shareView(config, row),
+        fields: updatedFields,
       });
       return sendJson(res, 200, { share: shareView(config, row) });
     }

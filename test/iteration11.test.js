@@ -346,7 +346,7 @@ test('site suspension: reversible pause/resume, public 410, deploy/clone blocks,
   assert.ok(html.includes('id="sites-suspended"'));
   assert.ok(html.includes('data-action="site-suspend"'));
   assert.ok(html.includes('data-scope="suspend"'));
-  assert.ok(html.includes('v0.11.0'));
+  assert.ok(html.includes('v0.12.0'));
   const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch);
   assert.doesNotThrow(() => new Function(scriptMatch[1]));

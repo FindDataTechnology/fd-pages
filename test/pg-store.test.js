@@ -224,8 +224,12 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       label: 'before',
       accessCodeHash: 'scrypt$salt$hash',
       expiresAt: new Date(Date.now() + 3600_000),
+      allowedCidrs: ['203.0.113.0/24', '2001:db8::/32'],
+      pinnedVersion: 1,
     });
     assert.equal(vShare.accessCodeHash, 'scrypt$salt$hash');
+    assert.deepEqual(vShare.allowedCidrs, ['203.0.113.0/24', '2001:db8::/32']);
+    assert.equal(Number(vShare.pinnedVersion), 1);
     assert.equal((await store.getShare('sit_ver', 'sh_ver')).label, 'before');
     assert.equal(await store.getShare('sit_ver', 'missing'), null);
     const newExpiry = new Date(Date.now() + 7200_000);
@@ -233,9 +237,23 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       label: 'after',
       expiresAt: newExpiry,
       accessCodeHash: '',
+      allowedCidrs: ['198.51.100.7/32'],
+      pinnedVersion: 2,
     });
     assert.equal(updatedVShare.label, 'after');
     assert.equal(updatedVShare.accessCodeHash, '');
+    assert.deepEqual(updatedVShare.allowedCidrs, ['198.51.100.7/32']);
+    assert.equal(Number(updatedVShare.pinnedVersion), 2);
+    const clearedPolicy = await store.updateShare('sit_ver', 'sh_ver', { allowedCidrs: [], pinnedVersion: null });
+    assert.deepEqual(clearedPolicy.allowedCidrs, []);
+    assert.equal(clearedPolicy.pinnedVersion, null);
+    const rePinned = await store.updateShare('sit_ver', 'sh_ver', { allowedCidrs: ['203.0.113.9/32'], pinnedVersion: 1 });
+    assert.deepEqual(rePinned.allowedCidrs, ['203.0.113.9/32']);
+    assert.equal(Number(rePinned.pinnedVersion), 1);
+    const listedPolicy = await store.listAllShares({ siteId: 'sit_ver' });
+    assert.equal(listedPolicy.rows.length, 1);
+    assert.deepEqual(listedPolicy.rows[0].allowedCidrs, ['203.0.113.9/32']);
+    assert.equal(Number(listedPolicy.rows[0].pinnedVersion), 1);
     assert.ok(updatedVShare.expiresAt instanceof Date);
     await store.recordView('sh_ver');
     await store.recordView('sh_ver');

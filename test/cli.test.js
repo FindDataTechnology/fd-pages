@@ -41,12 +41,12 @@ test('fd-pages CLI publishes html/directory, lists, rotates, clones, exports, QR
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.11.0');
+  assert.equal(r.stdout.trim(), '0.12.0');
 
   r = await runCli(['meta', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
   const meta = JSON.parse(r.stdout);
-  assert.equal(meta.version, '0.11.0');
+  assert.equal(meta.version, '0.12.0');
   assert.ok(meta.capabilities.includes('upload.html'));
 
   const htmlPath = path.join(tmp, 'landing.html');
@@ -604,5 +604,98 @@ test('fd-pages CLI v0.11: draft version upload, manifest, suspend/resume, clone 
 
   r = await runCli(['version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.11.0');
+  assert.equal(r.stdout.trim(), '0.12.0');
+});
+
+test('fd-pages CLI v0.12: share create/update policy flags and share CSV export', async (t) => {
+  const { baseUrl } = await startTestServer(t, { trustProxy: true });
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fd-pages-cli-v12-test-'));
+  t.after(async () => { await fsp.rm(tmp, { recursive: true, force: true }); });
+  const env = {
+    FD_PAGES_URL: baseUrl,
+    FD_PAGES_PUBLIC_URL: baseUrl,
+    PAGES_API_TOKEN: TEST_TOKEN,
+  };
+
+  const htmlV1 = path.join(tmp, 'v1.html');
+  const htmlV2 = path.join(tmp, 'v2.html');
+  const htmlV3 = path.join(tmp, 'v3.html');
+  await fsp.writeFile(htmlV1, '<html><body><h1>cli policy v1</h1></body></html>', 'utf8');
+  await fsp.writeFile(htmlV2, '<html><body><h1>cli policy v2</h1></body></html>', 'utf8');
+  await fsp.writeFile(htmlV3, '<html><body><h1>cli policy v3</h1></body></html>', 'utf8');
+
+  let r = await runCli(['publish', htmlV1, '--name', 'cli-v12', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const pub = JSON.parse(r.stdout);
+  const siteId = pub.site.id;
+
+  r = await runCli(['version', 'upload', siteId, htmlV2, '--note', 'cli v2', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+
+  r = await runCli([
+    'share', 'create', siteId,
+    '--pinned-version', '1',
+    '--allowed-cidrs', '203.0.113.0/24,198.51.100.7',
+    '--label', 'cli policy',
+    '--slug', 'cli-policy-share',
+    '--title', 'CLI policy preview',
+    '--max-views', '9',
+    '--json',
+  ], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const created = JSON.parse(r.stdout).share;
+  assert.equal(created.pinnedVersion, 1);
+  assert.deepEqual(created.allowedCidrs, ['203.0.113.0/24', '198.51.100.7/32']);
+  assert.equal(created.slug, 'cli-policy-share');
+  assert.equal(created.maxViews, 9);
+
+  let page = await fetch(`${baseUrl}/p/cli-policy-share/`, { headers: { 'X-Forwarded-For': '203.0.113.50' } });
+  assert.equal(page.status, 200);
+  assert.ok((await page.text()).includes('cli policy v1'));
+  page = await fetch(`${baseUrl}/p/cli-policy-share/`, { headers: { 'X-Forwarded-For': '203.0.114.50' } });
+  assert.equal(page.status, 403);
+
+  const csvOut = path.join(tmp, 'shares.csv');
+  r = await runCli(['shares', '--status', 'active', '--q', 'cli-policy-share', '--csv', '--out', csvOut], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const csv = await fsp.readFile(csvOut, 'utf8');
+  const csvLines = csv.trimEnd().split('\n');
+  assert.equal(csvLines[0], 'id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version');
+  assert.equal(csvLines.length, 2);
+  assert.ok(csvLines[1].includes('cli-policy-share'));
+  assert.ok(csvLines[1].includes(',cli policy,'));
+  assert.ok(csvLines[1].includes('203.0.113.0/24;198.51.100.7/32'));
+  assert.ok(csvLines[1].endsWith(',1'));
+  assert.ok(csvLines[1].includes('/p/cli-policy-share/'));
+
+  r = await runCli(['shares', '--q', 'cli-policy-share', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const listed = JSON.parse(r.stdout).shares[0];
+  assert.equal(listed.pinnedVersion, 1);
+  assert.equal(listed.allowedCidrs.length, 2);
+
+  r = await runCli(['share', 'update', siteId, created.id, '--pinned-version', '2', '--allowed-cidrs', 'none', '--label', 'updated policy', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const updated = JSON.parse(r.stdout).share;
+  assert.equal(updated.pinnedVersion, 2);
+  assert.deepEqual(updated.allowedCidrs, []);
+  assert.equal(updated.label, 'updated policy');
+  page = await fetch(`${baseUrl}/p/cli-policy-share/`);
+  assert.equal(page.status, 200);
+  assert.ok((await page.text()).includes('cli policy v2'));
+
+  r = await runCli(['share', 'update', siteId, created.id, '--version', 'none', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).share.pinnedVersion, null);
+  await runCli(['version', 'upload', siteId, htmlV3, '--note', 'cli v3', '--json'], env, tmp);
+  page = await fetch(`${baseUrl}/p/cli-policy-share/`);
+  assert.equal(page.status, 200);
+  assert.ok((await page.text()).includes('cli policy v3'));
+
+  r = await runCli(['share', 'update', siteId, created.id, '--pinned-version', 'abc'], env, tmp);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /pinned-version/);
+
+  r = await runCli(['delete', siteId], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
 });

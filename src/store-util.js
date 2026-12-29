@@ -85,6 +85,8 @@ export function serializeShare(row, { includeToken = true } = {}) {
     remainingViews: maxViews === null ? null : Math.max(0, maxViews - viewCount),
     lastViewedAt: iso(row.lastViewedAt),
     hasAccessCode: Boolean(row.accessCodeHash),
+    allowedCidrs: Array.isArray(row.allowedCidrs) ? row.allowedCidrs.map((v) => String(v)) : [],
+    pinnedVersion: row.pinnedVersion === null || row.pinnedVersion === undefined ? null : Number(row.pinnedVersion),
   };
   if (includeToken) out.token = row.token;
   return out;

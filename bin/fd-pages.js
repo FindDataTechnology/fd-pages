@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
 
-const CLI_VERSION = '0.11.0';
+const CLI_VERSION = '0.12.0';
 const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled', 'no-activate', 'suspended', 'active']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 
@@ -28,7 +28,15 @@ Usage:
                  [--active|--suspended] [--csv] [--out sites.csv] [--json]
   fd-pages shares [--q Q] [--status active|expired|revoked|all] [--site ID]
                   [--owner O] [--project P] [--task T] [--source S]
-                  [--limit N] [--offset N] [--json]
+                  [--limit N] [--offset N] [--csv] [--out shares.csv] [--json]
+  fd-pages share create <siteId> [--ttl-hours H] [--label L] [--title T] [--description D]
+                               [--access-code C] [--max-views N] [--slug S]
+                               [--pinned-version N] [--allowed-cidrs CIDR1,CIDR2]
+                               [--json]
+  fd-pages share update <siteId> <shareId> [--ttl-hours H] [--label L] [--title T]
+                               [--description D] [--access-code C] [--max-views N]
+                               [--slug S] [--pinned-version N|none]
+                               [--allowed-cidrs CIDR1,CIDR2|none] [--json]
   fd-pages rotate <siteId> <shareId>
   fd-pages revoke <siteId> <shareId>
   fd-pages delete <siteId>
@@ -84,7 +92,8 @@ function parseArgs(argv) {
     if (token === '-v') { opts.version = true; continue; }
     if (token === '--version') {
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('-') && !/^[A-Za-z]/.test(next)) {
+      const isNone = typeof next === 'string' && next.toLowerCase() === 'none';
+      if (next !== undefined && !next.startsWith('-') && (!/^[A-Za-z]/.test(next) || isNone)) {
         opts.version = next;
         i += 1;
       } else {
@@ -118,6 +127,39 @@ function numberOpt(opts, key, name) {
   const n = Number(opts[key]);
   if (!Number.isFinite(n)) throw new Error(`--${name || key} must be a number`);
   return n;
+}
+
+function pinnedOpt(opts) {
+  const value = opts['pinned-version'] !== undefined ? opts['pinned-version'] : opts.version;
+  if (value === undefined) return undefined;
+  if (value === true) throw new Error('--pinned-version requires a version number or none');
+  const text = String(value).trim().toLowerCase();
+  if (text === 'none' || text === '') return null;
+  if (!/^\d+$/.test(text) || Number(text) < 1) {
+    throw new Error('--pinned-version must be a positive integer or none');
+  }
+  return Number(text);
+}
+
+function allowedCidrsOpt(opts) {
+  const value = opts['allowed-cidrs'] !== undefined ? opts['allowed-cidrs'] : opts['allow-cidrs'];
+  if (value === undefined) return undefined;
+  if (value === true) throw new Error('--allowed-cidrs requires a comma-separated CIDR list or none');
+  const text = String(value).trim();
+  if (text === '' || text.toLowerCase() === 'none') return null;
+  return text;
+}
+
+function shareFiltersFrom(opts) {
+  return {
+    status: typeof opts.status === 'string' ? opts.status : undefined,
+    siteId: typeof opts.site === 'string' ? opts.site : undefined,
+    owner: typeof opts.owner === 'string' ? opts.owner : undefined,
+    projectId: typeof opts.project === 'string' ? opts.project : (typeof opts['project-id'] === 'string' ? opts['project-id'] : undefined),
+    taskId: typeof opts.task === 'string' ? opts.task : (typeof opts['task-id'] === 'string' ? opts['task-id'] : undefined),
+    source: typeof opts.source === 'string' ? opts.source : undefined,
+    q: typeof opts.q === 'string' ? opts.q : undefined,
+  };
 }
 
 function siteOptionsFrom(opts, defaultName) {
@@ -357,14 +399,23 @@ async function main() {
   }
 
   if (cmd === 'shares') {
+    const filters = shareFiltersFrom(opts);
+    if (opts.csv) {
+      const csv = await pages.exportSharesCsv({
+        ...filters,
+        limit: numberOpt(opts, 'limit', 'limit'),
+      });
+      if (typeof opts.out === 'string') {
+        await fsp.writeFile(opts.out, csv);
+        if (wantsJson) console.log(JSON.stringify({ file: opts.out, bytes: Buffer.byteLength(csv) }, null, 2));
+        else console.log(`wrote ${opts.out} (${Buffer.byteLength(csv)} bytes)`);
+      } else {
+        process.stdout.write(csv);
+      }
+      return;
+    }
     const data = await pages.listShares({
-      status: typeof opts.status === 'string' ? opts.status : undefined,
-      siteId: typeof opts.site === 'string' ? opts.site : undefined,
-      owner: typeof opts.owner === 'string' ? opts.owner : undefined,
-      projectId: typeof opts.project === 'string' ? opts.project : (typeof opts['project-id'] === 'string' ? opts['project-id'] : undefined),
-      taskId: typeof opts.task === 'string' ? opts.task : (typeof opts['task-id'] === 'string' ? opts['task-id'] : undefined),
-      source: typeof opts.source === 'string' ? opts.source : undefined,
-      q: typeof opts.q === 'string' ? opts.q : undefined,
+      ...filters,
       limit: numberOpt(opts, 'limit', 'limit'),
       offset: numberOpt(opts, 'offset', 'offset'),
     });
@@ -373,10 +424,76 @@ async function main() {
     } else {
       console.log(`total=${data.total} limit=${data.limit} offset=${data.offset}`);
       for (const s of data.shares) {
-        console.log(`${s.id}\t${s.siteId}\t${s.slug || '-'}\t${s.label || '-'}\t${s.url || '(inactive)'}`);
+        const extra = [
+          s.pinnedVersion ? `pin=v${s.pinnedVersion}` : '',
+          (s.allowedCidrs || []).length ? `allow=${s.allowedCidrs.length}` : '',
+        ].filter(Boolean).join(' ');
+        console.log(`${s.id}\t${s.siteId}\t${s.slug || '-'}\t${s.label || '-'}\t${s.url || '(inactive)'}${extra ? `\t${extra}` : ''}`);
       }
     }
     return;
+  }
+
+  if (cmd === 'share') {
+    const sub = positionals[1];
+    if (sub === 'create') {
+      const siteId = positionals[2];
+      if (!siteId) throw usageError('share create requires <siteId>');
+      const createOpts = {
+        ttlHours: numberOpt(opts, 'ttl-hours', 'ttl-hours'),
+        label: typeof opts.label === 'string' ? opts.label : undefined,
+        title: typeof opts.title === 'string' ? opts.title : undefined,
+        description: typeof opts.description === 'string' ? opts.description : undefined,
+        accessCode: typeof opts['access-code'] === 'string' ? opts['access-code'] : undefined,
+        maxViews: numberOpt(opts, 'max-views', 'max-views'),
+        slug: typeof opts.slug === 'string' ? opts.slug : undefined,
+        pinnedVersion: pinnedOpt(opts),
+        allowedCidrs: allowedCidrsOpt(opts),
+      };
+      const data = await pages.createShare(siteId, createOpts);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        console.log(`share created: ${data.share.id}`);
+        console.log(`url=${data.share.url || '(inactive)'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'}`);
+      }
+      return;
+    }
+    if (sub === 'update') {
+      const siteId = positionals[2];
+      const shareId = positionals[3];
+      if (!siteId || !shareId) throw usageError('share update requires <siteId> <shareId>');
+      const patch = {};
+      const ttlHours = numberOpt(opts, 'ttl-hours', 'ttl-hours');
+      if (ttlHours !== undefined) patch.ttlHours = ttlHours;
+      if (typeof opts.label === 'string') patch.label = opts.label;
+      if (typeof opts.title === 'string') patch.title = opts.title;
+      if (typeof opts.description === 'string') patch.description = opts.description;
+      if (typeof opts['access-code'] === 'string') patch.accessCode = opts['access-code'];
+      if (opts['max-views'] !== undefined) {
+        const raw = String(opts['max-views']).trim().toLowerCase();
+        if (raw === 'none' || raw === '') patch.maxViews = null;
+        else patch.maxViews = numberOpt(opts, 'max-views', 'max-views');
+      }
+      if (opts.slug !== undefined) {
+        const raw = String(opts.slug).trim().toLowerCase();
+        patch.slug = raw === 'none' || raw === '' ? '' : opts.slug;
+      }
+      const pinnedVersion = pinnedOpt(opts);
+      if (pinnedVersion !== undefined) patch.pinnedVersion = pinnedVersion;
+      const allowedCidrs = allowedCidrsOpt(opts);
+      if (allowedCidrs !== undefined) patch.allowedCidrs = allowedCidrs;
+      if (Object.keys(patch).length === 0) {
+        throw usageError('share update requires at least one option to change');
+      }
+      const data = await pages.updateShare(siteId, shareId, patch);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        console.log(`share updated: ${data.share.id}`);
+        console.log(`url=${data.share.url || '(inactive)'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'}`);
+      }
+      return;
+    }
+    throw usageError('share requires create or update');
   }
 
   if (cmd === 'deploy-token') {
