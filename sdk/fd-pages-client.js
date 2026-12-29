@@ -541,6 +541,88 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
+    async exportSitesCsv({ owner, projectId, taskId, source, q, tag, sort } = {}) {
+      const query = buildQuery({
+        owner,
+        project_id: projectId,
+        task_id: taskId,
+        source,
+        q,
+        tag,
+        sort,
+      });
+      const res = await fetchImpl(`${base}/v1/sites/export.csv${query}`, { headers: authHeaders });
+      const text = await res.text();
+      if (!res.ok) {
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = null;
+        }
+        throw new PagesApiError(
+          res.status,
+          data?.error?.code || `http_${res.status}`,
+          data?.error?.message || text || res.statusText,
+        );
+      }
+      return text;
+    },
+
+    listApiTokens() {
+      return request('/v1/tokens');
+    },
+
+    createApiToken({ name, scopes, ttlHours } = {}) {
+      const body = { name, scopes };
+      if (ttlHours !== undefined) body.ttl_hours = ttlHours;
+      return request('/v1/tokens', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        contentType: 'application/json',
+      });
+    },
+
+    getApiToken(tokenId) {
+      return request(`/v1/tokens/${encodeURIComponent(tokenId)}`);
+    },
+
+    rotateApiToken(tokenId) {
+      return request(`/v1/tokens/${encodeURIComponent(tokenId)}/rotate`, {
+        method: 'POST',
+        body: '{}',
+        contentType: 'application/json',
+      });
+    },
+
+    revokeApiToken(tokenId) {
+      return request(`/v1/tokens/${encodeURIComponent(tokenId)}`, { method: 'DELETE' });
+    },
+
+    listOwnerQuotas() {
+      return request('/v1/quotas');
+    },
+
+    getOwnerQuota(owner) {
+      return request(`/v1/quotas/${encodeURIComponent(owner)}`);
+    },
+
+    setOwnerQuota(owner, quota = {}) {
+      const body = {};
+      for (const key of ['maxSites', 'maxTotalBytes', 'maxShares']) {
+        if (quota[key] !== undefined) body[key.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`)] = quota[key];
+      }
+      return request(`/v1/quotas/${encodeURIComponent(owner)}`, {
+        method: 'PUT',
+        body: JSON.stringify(body),
+        contentType: 'application/json',
+      });
+    },
+
+    deleteOwnerQuota(owner) {
+      return request(`/v1/quotas/${encodeURIComponent(owner)}`, { method: 'DELETE' });
+    },
+
     stats() {
       return request('/v1/stats');
     },

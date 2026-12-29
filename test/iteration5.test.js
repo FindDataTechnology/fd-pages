@@ -489,7 +489,7 @@ test('site export returns stored zip for chosen version, supports SDK, and meta 
   assert.equal((await fetch(`${baseUrl}/v1/meta`)).status, 401);
   const meta = await pages.meta();
   assert.equal(meta.name, 'fd-pages');
-  assert.equal(meta.version, '0.9.0');
+  assert.equal(meta.version, '0.10.0');
   assert.ok(meta.capabilities.includes('shares.slug'));
   assert.ok(meta.capabilities.includes('sites.export'));
   assert.ok(meta.capabilities.includes('shares.batch'));

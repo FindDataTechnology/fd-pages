@@ -41,12 +41,12 @@ test('fd-pages CLI publishes html/directory, lists, rotates, clones, exports, QR
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.9.0');
+  assert.equal(r.stdout.trim(), '0.10.0');
 
   r = await runCli(['meta', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
   const meta = JSON.parse(r.stdout);
-  assert.equal(meta.version, '0.9.0');
+  assert.equal(meta.version, '0.10.0');
   assert.ok(meta.capabilities.includes('upload.html'));
 
   const htmlPath = path.join(tmp, 'landing.html');
@@ -425,4 +425,106 @@ test('fd-pages CLI v0.9: tags, audit CSV and webhook commands', async (t) => {
   r = await runCli(['webhook', 'delete', wh.id], env, tmp);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /webhook_not_found/);
+});
+
+test('fd-pages CLI v0.10: sites CSV, scoped tokens and owner quotas', async (t) => {
+  const { baseUrl } = await startTestServer(t);
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fd-pages-cli-v10-'));
+  t.after(async () => { await fsp.rm(tmp, { recursive: true, force: true }); });
+  const env = {
+    FD_PAGES_URL: baseUrl,
+    FD_PAGES_PUBLIC_URL: baseUrl,
+    PAGES_API_TOKEN: TEST_TOKEN,
+  };
+  const htmlPath = path.join(tmp, 'v10.html');
+  await fsp.writeFile(htmlPath, '<html><body><h1>cli v10</h1></body></html>', 'utf8');
+  let r = await runCli(['publish', htmlPath, '--name', 'cli-v10', '--owner', 'team-cli', '--tags', 'CLI', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const pub = JSON.parse(r.stdout);
+  assert.equal(pub.site.owner, 'team-cli');
+
+  const sitesCsvFile = path.join(tmp, 'sites.csv');
+  r = await runCli(['sites', '--owner', 'team-cli', '--csv', '--out', sitesCsvFile, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).file, sitesCsvFile);
+  const sitesCsv = await fsp.readFile(sitesCsvFile, 'utf8');
+  assert.ok(sitesCsv.startsWith('id,name,owner,project_id,task_id,source,tags,'));
+  assert.ok(sitesCsv.includes(pub.site.id));
+  assert.ok(sitesCsv.includes('team-cli'));
+  assert.ok(sitesCsv.includes('cli'));
+
+  // Tokens: create -> list hides secret -> get -> rotate -> revoke.
+  r = await runCli(['tokens', 'create', 'ci-reader', '--scopes', 'sites:read', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const created = JSON.parse(r.stdout).token;
+  assert.match(created.token, /^fda_/);
+  assert.deepEqual(created.scopes, ['sites:read']);
+  r = await runCli(['tokens', 'list', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const tokenList = JSON.parse(r.stdout).tokens;
+  assert.equal(tokenList.length, 1);
+  assert.equal(tokenList[0].token, undefined);
+  r = await runCli(['tokens', 'get', created.id, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).token.id, created.id);
+
+  // Scoped token can list sites through the CLI but cannot create one.
+  const scopedEnv = { FD_PAGES_URL: baseUrl, PAGES_API_TOKEN: created.token };
+  r = await runCli(['sites', '--json'], scopedEnv, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).total, 1);
+  r = await runCli(['publish', htmlPath, '--name', 'blocked', '--json'], scopedEnv, tmp);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /forbidden/);
+
+  r = await runCli(['tokens', 'rotate', created.id, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const rotated = JSON.parse(r.stdout).token;
+  assert.notEqual(rotated.token, created.token);
+  r = await runCli(['sites', '--json'], { FD_PAGES_URL: baseUrl, PAGES_API_TOKEN: created.token }, tmp);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /unauthorized/);
+  r = await runCli(['sites', '--json'], { FD_PAGES_URL: baseUrl, PAGES_API_TOKEN: rotated.token }, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  r = await runCli(['tokens', 'revoke', created.id, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).alreadyRevoked, false);
+  r = await runCli(['tokens', 'revoke', created.id, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).alreadyRevoked, true);
+  r = await runCli(['tokens', 'rotate', created.id], env, tmp);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /token_revoked/);
+
+  // Quotas: partial update preserves untouched limits; delete is idempotent.
+  r = await runCli(['quotas', 'set', 'team-cli', '--max-sites', '1', '--max-shares', '2', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  let quota = JSON.parse(r.stdout).quota;
+  assert.equal(quota.maxSites, 1);
+  assert.equal(quota.maxShares, 2);
+  assert.equal(quota.maxTotalBytes, null);
+  r = await runCli(['quotas', 'set', 'team-cli', '--max-sites', '2', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  quota = JSON.parse(r.stdout).quota;
+  assert.equal(quota.maxSites, 2);
+  assert.equal(quota.maxShares, 2);
+  r = await runCli(['quotas', 'get', 'team-cli', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).usage.sites, 1);
+  r = await runCli(['quotas', 'list', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).quotas.length, 1);
+
+  r = await runCli(['quotas', 'set', 'team-cli', '--max-sites', '1', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  r = await runCli(['publish', htmlPath, '--name', 'over-quota', '--owner', 'team-cli', '--json'], env, tmp);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /quota_exceeded/);
+
+  r = await runCli(['quotas', 'delete', 'team-cli', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).deleted, true);
+  r = await runCli(['quotas', 'delete', 'team-cli', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).deleted, false);
 });

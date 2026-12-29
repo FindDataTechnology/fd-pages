@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
 
-const CLI_VERSION = '0.9.0';
+const CLI_VERSION = '0.10.0';
 const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'version', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 
@@ -24,7 +24,7 @@ Usage:
                    [--access-code C] [--max-views N] [--spa]
                    [--owner O] [--project P] [--task T] [--source S] [--tags A,B] [--json]
   fd-pages sites [--q Q] [--tag T] [--owner O] [--project P] [--task T] [--source S]
-                 [--sort created|name|bytes|files] [--limit N] [--offset N] [--json]
+                 [--sort created|name|bytes|files] [--limit N] [--offset N] [--csv] [--out sites.csv] [--json]
   fd-pages shares [--q Q] [--status active|expired|revoked|all] [--site ID]
                   [--owner O] [--project P] [--task T] [--source S]
                   [--limit N] [--offset N] [--json]
@@ -54,6 +54,15 @@ Usage:
   fd-pages webhook test <id>
   fd-pages webhook deliveries <id> [--limit N] [--json]
   fd-pages webhook retry <webhookId> <deliveryId>
+  fd-pages tokens list [--json]
+  fd-pages tokens create <name> --scopes S1,S2 [--ttl-hours H] [--json]
+  fd-pages tokens get <id> [--json]
+  fd-pages tokens rotate <id> [--json]
+  fd-pages tokens revoke <id> [--json]
+  fd-pages quotas list [--json]
+  fd-pages quotas get <owner> [--json]
+  fd-pages quotas set <owner> [--max-sites N|none] [--max-bytes N|none] [--max-shares N|none] [--json]
+  fd-pages quotas delete <owner> [--json]
   fd-pages help | --version`;
 
 function parseArgs(argv) {
@@ -296,7 +305,7 @@ async function main() {
   }
 
   if (cmd === 'sites') {
-    const data = await pages.listSites({
+    const options = {
       q: typeof opts.q === 'string' ? opts.q : undefined,
       owner: typeof opts.owner === 'string' ? opts.owner : undefined,
       projectId: typeof opts.project === 'string' ? opts.project : (typeof opts['project-id'] === 'string' ? opts['project-id'] : undefined),
@@ -306,7 +315,19 @@ async function main() {
       sort: typeof opts.sort === 'string' ? opts.sort : undefined,
       limit: numberOpt(opts, 'limit', 'limit'),
       offset: numberOpt(opts, 'offset', 'offset'),
-    });
+    };
+    if (opts.csv) {
+      const csv = await pages.exportSitesCsv(options);
+      if (typeof opts.out === 'string') {
+        await fsp.writeFile(opts.out, csv);
+        if (wantsJson) console.log(JSON.stringify({ file: opts.out, bytes: Buffer.byteLength(csv) }, null, 2));
+        else console.log(`wrote ${opts.out} (${Buffer.byteLength(csv)} bytes)`);
+      } else {
+        process.stdout.write(csv);
+      }
+      return;
+    }
+    const data = await pages.listSites(options);
     if (wantsJson) {
       console.log(JSON.stringify(data, null, 2));
     } else {
@@ -639,6 +660,115 @@ async function main() {
       return;
     }
     throw usageError('webhook requires list|create|update|delete|rotate-secret|test|deliveries|retry');
+  }
+
+  if (cmd === 'tokens') {
+    const sub = positionals[1];
+    if (sub === 'list' || !sub) {
+      if (!sub) throw usageError('tokens requires list|create|get|rotate|revoke');
+      const data = await pages.listApiTokens();
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        for (const t of data.tokens) {
+          console.log(`${t.id}\t${t.name}\t${t.active ? 'active' : 'inactive'}\t${(t.scopes || []).join(',')}\t${t.hint || '-'}\texpires=${t.expiresAt || 'never'}\tlastUsed=${t.lastUsedAt || '-'}`);
+        }
+      }
+      return;
+    }
+    if (sub === 'create') {
+      const name = positionals[2];
+      if (!name) throw usageError('tokens create requires <name>');
+      if (typeof opts.scopes !== 'string' || !opts.scopes.trim()) throw usageError('tokens create requires --scopes');
+      const data = await pages.createApiToken({
+        name,
+        scopes: opts.scopes,
+        ttlHours: numberOpt(opts, 'ttl-hours', 'ttl-hours'),
+      });
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        console.log(`token: ${data.token.id}`);
+        console.log(`name: ${data.token.name}`);
+        console.log(`scopes: ${(data.token.scopes || []).join(',')}`);
+        console.log(`secret: ${data.token.token}  (shown once, save it now)`);
+        console.log(`expires: ${data.token.expiresAt || 'never'}`);
+      }
+      return;
+    }
+    if (sub === 'get') {
+      const id = positionals[2];
+      if (!id) throw usageError('tokens get requires <id>');
+      const data = await pages.getApiToken(id);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`${data.token.id}\t${data.token.name}\t${data.token.active ? 'active' : 'inactive'}\t${(data.token.scopes || []).join(',')}\t${data.token.hint || '-'}`);
+      return;
+    }
+    if (sub === 'rotate') {
+      const id = positionals[2];
+      if (!id) throw usageError('tokens rotate requires <id>');
+      const data = await pages.rotateApiToken(id);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`token: ${data.token.id}\nsecret: ${data.token.token}  (shown once, save it now)`);
+      return;
+    }
+    if (sub === 'revoke') {
+      const id = positionals[2];
+      if (!id) throw usageError('tokens revoke requires <id>');
+      const data = await pages.revokeApiToken(id);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`revoked token ${id}${data.alreadyRevoked ? ' (already revoked)' : ''}`);
+      return;
+    }
+    throw usageError('tokens requires list|create|get|rotate|revoke');
+  }
+
+  if (cmd === 'quotas') {
+    const sub = positionals[1];
+    if (sub === 'list' || !sub) {
+      if (!sub) throw usageError('quotas requires list|get|set|delete');
+      const data = await pages.listOwnerQuotas();
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        for (const q of data.quotas) {
+          console.log(`${q.owner}\tsites=${q.maxSites === null ? 'unlimited' : q.maxSites}(${q.usage.sites})\tbytes=${q.maxTotalBytes === null ? 'unlimited' : q.maxTotalBytes}(${q.usage.bytes})\tshares=${q.maxShares === null ? 'unlimited' : q.maxShares}(${q.usage.activeShares}/${q.usage.shares})`);
+        }
+      }
+      return;
+    }
+    if (sub === 'get') {
+      const owner = positionals[2];
+      if (!owner) throw usageError('quotas get requires <owner>');
+      const data = await pages.getOwnerQuota(owner);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`${owner}\tquota=${JSON.stringify(data.quota)}\tusage=${JSON.stringify(data.usage)}`);
+      return;
+    }
+    if (sub === 'set') {
+      const owner = positionals[2];
+      if (!owner) throw usageError('quotas set requires <owner>');
+      const quota = {};
+      const readQuota = (key, field) => {
+        if (opts[key] === undefined) return;
+        if (opts[key] === 'none' || opts[key] === 'null') { quota[field] = null; return; }
+        quota[field] = numberOpt(opts, key, key);
+      };
+      readQuota('max-sites', 'maxSites');
+      readQuota('max-bytes', 'maxTotalBytes');
+      readQuota('max-shares', 'maxShares');
+      if (Object.keys(quota).length === 0) throw usageError('quotas set requires at least one of --max-sites, --max-bytes, --max-shares');
+      const data = await pages.setOwnerQuota(owner, quota);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`set quota for ${owner}: ${JSON.stringify(data.quota)}`);
+      return;
+    }
+    if (sub === 'delete') {
+      const owner = positionals[2];
+      if (!owner) throw usageError('quotas delete requires <owner>');
+      const data = await pages.deleteOwnerQuota(owner);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`deleted quota for ${owner}${data.deleted ? '' : ' (not found)'}`);
+      return;
+    }
+    throw usageError('quotas requires list|get|set|delete');
   }
 
   throw usageError(`unknown command: ${cmd}`);

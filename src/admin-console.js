@@ -1,4 +1,4 @@
-export function adminConsoleHtml({ version = '0.9.0', publicBaseUrl = '' } = {}) {
+export function adminConsoleHtml({ version = '0.10.0', publicBaseUrl = '' } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -97,6 +97,8 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     <button data-tab="analytics">流量分析</button>
     <button data-tab="webhooks">Webhooks</button>
     <button data-tab="audit">审计日志</button>
+    <button data-tab="tokens">API 令牌</button>
+    <button data-tab="quotas">Owner 配额</button>
   </nav>
   <main>
     <div id="global-notice"></div>
@@ -127,6 +129,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
           <input id="sites-tag" placeholder="按标签过滤（如 erp）">
           <select id="sites-sort"><option value="created">最新创建</option><option value="name">按名称</option><option value="bytes">按体积</option><option value="files">按文件数</option></select>
           <button id="sites-search-btn" class="primary" type="button">查询</button>
+          <button id="sites-export-btn" type="button">导出 CSV</button>
         </div>
         <div id="sites-list"></div>
       </div>
@@ -194,6 +197,43 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
           <button id="audit-export-btn" type="button">导出 CSV</button>
         </div></div>
         <div id="audit-content"></div>
+      </div>
+    </section>
+
+    <section id="tab-tokens" class="tab">
+      <div class="card">
+        <h2>创建 API 令牌</h2>
+        <div class="toolbar">
+          <input id="token-name" placeholder="令牌名称（如 ci-deploy）">
+          <input id="token-scopes" value="sites:read" placeholder="作用域，逗号分隔" style="min-width:320px">
+          <input id="token-ttl" type="number" min="1" placeholder="有效期小时（可选）" style="width:150px">
+          <button id="token-create-btn" class="primary" type="button">创建令牌</button>
+        </div>
+        <div class="small muted">可用作用域：sites:read、sites:write、shares:read、shares:write、analytics:read、audit:read、reports:manage、webhooks:manage、admin（全权）。令牌明文仅在创建或轮换时显示一次。</div>
+        <div id="token-result"></div>
+      </div>
+      <div class="card">
+        <div class="row spread"><h2>API 令牌列表</h2><button data-action="refresh-tab">刷新</button></div>
+        <div id="tokens-list"></div>
+      </div>
+    </section>
+
+    <section id="tab-quotas" class="tab">
+      <div class="card">
+        <h2>设置 Owner 配额</h2>
+        <div class="toolbar">
+          <input id="quota-owner" placeholder="Owner（如 team-a）">
+          <input id="quota-sites" type="number" min="0" placeholder="最大站点数" style="width:120px">
+          <input id="quota-bytes" type="number" min="0" placeholder="最大存储字节" style="width:150px">
+          <input id="quota-shares" type="number" min="0" placeholder="最大有效分享数" style="width:150px">
+          <button id="quota-save-btn" class="primary" type="button">保存配额</button>
+        </div>
+        <div class="small muted">留空表示不限制该维度；仅对设置了配额的 owner 生效。全局站点数与总容量见“概览”。</div>
+        <div id="quota-result"></div>
+      </div>
+      <div class="card">
+        <div class="row spread"><h2>Owner 配额列表</h2><button data-action="refresh-tab">刷新</button></div>
+        <div id="quotas-list"></div>
       </div>
     </section>
   </main>
@@ -301,7 +341,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       '<div class="k">版本</div><div>' + esc(meta.version) + '</div>' +
       '<div class="k">公开地址</div><div>' + esc(meta.publicBaseUrl) + '</div>' +
       '<div class="k">能力</div><div>' + (meta.capabilities || []).map(function (c) { return '<span class="tag">' + esc(c) + '</span>'; }).join('') + '</div>' +
-      '<div class="k">配额</div><div>站点 ' + esc(meta.limits.maxSites) + ' 个 · 总容量 ' + esc(fmtBytes(meta.limits.maxTotalBytes)) + ' · 标签上限 ' + esc(meta.limits.maxTags) + ' · Webhook ' + esc(meta.limits.maxWebhooks) + ' 个</div>' +
+      '<div class="k">配额</div><div>站点 ' + esc(meta.limits.maxSites) + ' 个 · 总容量 ' + esc(fmtBytes(meta.limits.maxTotalBytes)) + ' · 标签上限 ' + esc(meta.limits.maxTags) + ' · Webhook ' + esc(meta.limits.maxWebhooks) + ' 个 · API 令牌 ' + esc(meta.limits.maxApiTokens) + ' 个</div>' +
       '<div class="k">Webhook 事件</div><div>' + (meta.webhookEvents || []).map(function (e) { return '<span class="tag">' + esc(e) + '</span>'; }).join('') + '</div>' +
       '<div class="k">GC</div><div>周期 ' + esc(stats.gc.intervalMs) + ' ms · 流量保留 ' + esc(stats.gc.analyticsRetentionDays) + ' 天 · Webhook 投递保留 ' + esc(stats.gc.webhookDeliveryRetentionDays) + ' 天</div>' +
       '</div>';
@@ -492,6 +532,53 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     $('audit-content').innerHTML = '<div class="table-wrap"><table><thead><tr><th>ID</th><th>时间</th><th>Action</th><th>对象类型</th><th>对象 ID</th><th>详情</th></tr></thead><tbody>' + (rows || '<tr><td colspan="6" class="muted">暂无审计记录</td></tr>') + '</tbody></table></div>';
   }
 
+  async function loadTokens() {
+    var data = await api('/v1/tokens');
+    var tokens = data.tokens || [];
+    if (!tokens.length) { $('tokens-list').innerHTML = '<div class="muted">尚未创建 API 令牌。</div>'; return; }
+    var rows = tokens.map(function (t) {
+      var status = t.revokedAt ? { text: '已撤销', cls: 'failed' }
+        : (t.expiresAt && new Date(t.expiresAt).getTime() <= Date.now() ? { text: '已过期', cls: 'pending' } : { text: '有效', cls: 'ok' });
+      var scopes = (t.scopes || []).map(function (s) { return '<span class="tag">' + esc(s) + '</span>'; }).join('');
+      return '<tr>' +
+        '<td><div style="font-weight:600">' + esc(t.name) + '</div><div class="small muted"><code>' + esc(t.id) + '</code> · 尾号 ' + esc(t.hint || '-') + '</div></td>' +
+        '<td>' + scopes + '</td>' +
+        '<td><span class="status ' + status.cls + '">' + status.text + '</span><div class="small muted">过期：' + esc(fmtTime(t.expiresAt)) + '</div><div class="small muted">最近使用：' + esc(fmtTime(t.lastUsedAt)) + '</div></td>' +
+        '<td class="small muted">' + esc(fmtTime(t.createdAt)) + '</td>' +
+        '<td><div class="row">' +
+        (status.text === '有效' ? '<button class="small" data-action="token-rotate" data-id="' + esc(t.id) + '">轮换</button>' : '') +
+        (status.text !== '已撤销' ? '<button class="small danger" data-action="token-revoke" data-id="' + esc(t.id) + '" data-name="' + esc(t.name) + '">撤销</button>' : '') +
+        '</div></td></tr>';
+    }).join('');
+    $('tokens-list').innerHTML = '<div class="small muted" style="margin-bottom:6px">共 ' + esc(tokens.length) + ' 个令牌 · 上限 ' + esc((data.limits || {}).maxApiTokens || '-') + ' 个活跃令牌</div>' +
+      '<div class="table-wrap"><table><thead><tr><th>令牌</th><th>作用域</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  async function loadQuotas() {
+    var data = await api('/v1/quotas');
+    var quotas = data.quotas || [];
+    if (!quotas.length) {
+      $('quotas-list').innerHTML = '<div class="muted">尚未设置 Owner 配额。全局限制：站点 ' + esc((data.global || {}).maxSites) + ' 个 · 总容量 ' + esc(fmtBytes((data.global || {}).maxTotalBytes)) + '。</div>';
+      return;
+    }
+    var rows = quotas.map(function (q) {
+      var u = q.usage || {};
+      function limit(v, kind) { return v === null || v === undefined ? '<span class="muted">不限</span>' : esc(kind === 'bytes' ? fmtBytes(v) : v); }
+      return '<tr>' +
+        '<td><code>' + esc(q.owner) + '</code></td>' +
+        '<td>' + limit(q.maxSites) + '<div class="small muted">已用 ' + esc(u.sites || 0) + '</div></td>' +
+        '<td>' + limit(q.maxTotalBytes, 'bytes') + '<div class="small muted">已用 ' + esc(fmtBytes(u.bytes || 0)) + '</div></td>' +
+        '<td>' + limit(q.maxShares) + '<div class="small muted">有效 ' + esc(u.activeShares || 0) + ' / 总 ' + esc(u.shares || 0) + '</div></td>' +
+        '<td class="small muted">' + esc(fmtTime(q.updatedAt)) + '</td>' +
+        '<td><div class="row">' +
+        '<button class="small" data-action="quota-edit" data-owner="' + esc(q.owner) + '">载入编辑</button>' +
+        '<button class="small danger" data-action="quota-delete" data-owner="' + esc(q.owner) + '">清除配额</button>' +
+        '</div></td></tr>';
+    }).join('');
+    $('quotas-list').innerHTML = '<div class="small muted" style="margin-bottom:6px">共 ' + esc(quotas.length) + ' 个 Owner 配额 · 全局：站点 ' + esc((data.global || {}).maxSites) + ' 个 · 总容量 ' + esc(fmtBytes((data.global || {}).maxTotalBytes)) + '</div>' +
+      '<div class="table-wrap"><table><thead><tr><th>Owner</th><th>站点上限 / 已用</th><th>存储上限 / 已用</th><th>有效分享上限 / 已用</th><th>更新时间</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
   async function refreshTab() {
     clearGlobalError();
     if (!state.token) return;
@@ -502,6 +589,8 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     else if (state.tab === 'analytics') await loadAnalytics();
     else if (state.tab === 'webhooks') await loadWebhooks();
     else if (state.tab === 'audit') await loadAudit();
+    else if (state.tab === 'tokens') await loadTokens();
+    else if (state.tab === 'quotas') await loadQuotas();
   }
 
   function showApp() {
@@ -570,6 +659,50 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
   $('sites-search-btn').addEventListener('click', function () { loadSites().catch(showGlobalError); });
   $('sites-q').addEventListener('keydown', function (e) { if (e.key === 'Enter') loadSites().catch(showGlobalError); });
   $('sites-tag').addEventListener('keydown', function (e) { if (e.key === 'Enter') loadSites().catch(showGlobalError); });
+  $('sites-export-btn').addEventListener('click', async function () {
+    try {
+      var qs = new URLSearchParams();
+      var q = $('sites-q').value.trim();
+      var tag = $('sites-tag').value.trim();
+      if (q) qs.set('q', q);
+      if (tag) qs.set('tag', tag);
+      qs.set('sort', $('sites-sort').value);
+      await downloadCsv('/v1/sites/export.csv?' + qs.toString(), 'fd-pages-sites.csv');
+    } catch (err) { showGlobalError(err); }
+  });
+  $('token-create-btn').addEventListener('click', async function () {
+    notice('token-result', '');
+    var payload = {
+      name: $('token-name').value.trim(),
+      scopes: $('token-scopes').value.trim(),
+    };
+    var ttl = $('token-ttl').value.trim();
+    if (ttl) payload.ttl_hours = Number(ttl);
+    try {
+      var data = await api('/v1/tokens', { method: 'POST', body: payload });
+      notice('token-result', '创建成功：' + data.token.id + '\\nToken（仅显示一次，请立即保存）：' + data.token.token, 'ok');
+      $('token-name').value = '';
+      $('token-ttl').value = '';
+      await loadTokens();
+    } catch (err) { notice('token-result', '创建失败：' + err.message, 'error'); }
+  });
+  $('quota-save-btn').addEventListener('click', async function () {
+    notice('quota-result', '');
+    var owner = $('quota-owner').value.trim();
+    var payload = {};
+    var sitesVal = $('quota-sites').value.trim();
+    var bytesVal = $('quota-bytes').value.trim();
+    var sharesVal = $('quota-shares').value.trim();
+    payload.max_sites = sitesVal === '' ? null : Number(sitesVal);
+    payload.max_total_bytes = bytesVal === '' ? null : Number(bytesVal);
+    payload.max_shares = sharesVal === '' ? null : Number(sharesVal);
+    try {
+      if (!owner) throw new Error('请填写 Owner');
+      await api('/v1/quotas/' + encodeURIComponent(owner), { method: 'PUT', body: payload });
+      notice('quota-result', '已保存 Owner ' + owner + ' 的配额', 'ok');
+      await loadQuotas();
+    } catch (err) { notice('quota-result', '保存失败：' + err.message, 'error'); }
+  });
   $('shares-search-btn').addEventListener('click', function () { loadShares().catch(showGlobalError); });
   $('analytics-load-btn').addEventListener('click', function () { loadAnalytics().catch(showGlobalError); });
   $('analytics-export-btn').addEventListener('click', async function () {
@@ -711,6 +844,35 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         window.__fdDeliveriesPayload[found.id] = found.payload;
         var slot = $('payload-' + found.id);
         if (slot) slot.innerHTML = '<pre>' + esc(JSON.stringify(found.payload, null, 2)) + '</pre>';
+      }
+      else if (action === 'token-rotate') {
+        var tokRot = await api('/v1/tokens/' + encodeURIComponent(btn.getAttribute('data-id')) + '/rotate', { method: 'POST' });
+        notice('token-result', '令牌已轮换，新 Token（仅显示一次，请立即保存）：' + tokRot.token.token, 'ok');
+        await loadTokens();
+      }
+      else if (action === 'token-revoke') {
+        var tokName = btn.getAttribute('data-name') || btn.getAttribute('data-id');
+        if (!confirm('确认撤销 API 令牌 ' + tokName + '？撤销后不可恢复，需重新创建。')) return;
+        await api('/v1/tokens/' + encodeURIComponent(btn.getAttribute('data-id')), { method: 'DELETE' });
+        notice('token-result', '令牌已撤销：' + tokName, 'ok');
+        await loadTokens();
+      }
+      else if (action === 'quota-edit') {
+        var owner = btn.getAttribute('data-owner');
+        var got = await api('/v1/quotas/' + encodeURIComponent(owner));
+        var quota = got.quota || {};
+        $('quota-owner').value = owner;
+        $('quota-sites').value = quota.maxSites === null || quota.maxSites === undefined ? '' : quota.maxSites;
+        $('quota-bytes').value = quota.maxTotalBytes === null || quota.maxTotalBytes === undefined ? '' : quota.maxTotalBytes;
+        $('quota-shares').value = quota.maxShares === null || quota.maxShares === undefined ? '' : quota.maxShares;
+        notice('quota-result', '已载入 Owner ' + owner + ' 的配额，可修改后保存', 'ok');
+      }
+      else if (action === 'quota-delete') {
+        var delOwner = btn.getAttribute('data-owner');
+        if (!confirm('确认清除 Owner ' + delOwner + ' 的配额？清除后该 owner 仅受全局配额限制。')) return;
+        await api('/v1/quotas/' + encodeURIComponent(delOwner), { method: 'DELETE' });
+        notice('quota-result', '已清除 Owner ' + delOwner + ' 的配额', 'ok');
+        await loadQuotas();
       }
     } catch (err) { showGlobalError(err); }
   });

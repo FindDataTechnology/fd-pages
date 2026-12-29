@@ -8,7 +8,7 @@ const url = process.env.TEST_DATABASE_URL;
 test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async () => {
   const store = new PgStore(url);
   await store.init();
-  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks CASCADE');
+  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
   await store.init();
   try {
     assert.equal(await store.health(), true);
@@ -536,7 +536,7 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     // v0.2 -> v0.5 schema migration: an existing v0.2 database (no
     // current_version / access_code_hash / max_views / slug / versions / daily
     // views) migrates in place and keeps legacy rows readable with currentVersion=0.
-    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks CASCADE');
+    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
     await store.pool.query(`
       CREATE TABLE pages_sites (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -763,6 +763,72 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       assert.equal(deletedHook.id, 'wh_pg01');
       assert.equal(await migrated.getWebhook('wh_pg01'), null);
       assert.equal(await migrated.getWebhookDelivery('whd_pg_cascade'), null);
+
+      // v0.10: scoped API tokens and per-owner quotas.
+      const tok = await migrated.createApiToken({
+        id: 'tok_pg01',
+        name: 'pg reader',
+        tokenHash: 'a'.repeat(64),
+        tokenHint: 'abcdef',
+        scopes: ['sites:read', 'shares:read'],
+        expiresAt: new Date(Date.now() + 3600_000),
+      });
+      assert.equal(tok.id, 'tok_pg01');
+      assert.deepEqual(tok.scopes, ['sites:read', 'shares:read']);
+      assert.equal(tok.tokenHint, 'abcdef');
+      assert.ok(tok.expiresAt instanceof Date);
+      assert.equal(tok.revokedAt, null);
+      assert.equal(tok.tokenHash, undefined);
+      assert.equal((await migrated.getApiToken('tok_pg01')).name, 'pg reader');
+      assert.equal((await migrated.getApiTokenByHash('a'.repeat(64))).id, 'tok_pg01');
+      assert.equal(await migrated.getApiToken('tok_missing'), null);
+      assert.equal(await migrated.getApiTokenByHash('b'.repeat(64)), null);
+      const listedTokens = await migrated.listApiTokens();
+      assert.equal(listedTokens.length, 1);
+      assert.equal(listedTokens[0].id, 'tok_pg01');
+      const rotatedTok = await migrated.rotateApiToken('tok_pg01', { tokenHash: 'c'.repeat(64), tokenHint: '123456' });
+      assert.equal(rotatedTok.tokenHint, '123456');
+      assert.equal(await migrated.getApiTokenByHash('a'.repeat(64)), null);
+      assert.equal((await migrated.getApiTokenByHash('c'.repeat(64))).id, 'tok_pg01');
+      const touchedTok = await migrated.touchApiToken('tok_pg01');
+      assert.ok(touchedTok.lastUsedAt instanceof Date);
+      const revokedTok = await migrated.revokeApiToken('tok_pg01');
+      assert.ok(revokedTok.revokedAt instanceof Date);
+      assert.ok((await migrated.revokeApiToken('tok_pg01')).revokedAt instanceof Date);
+      assert.equal(await migrated.revokeApiToken('tok_missing'), null);
+      assert.equal(await migrated.rotateApiToken('tok_missing', { tokenHash: 'd'.repeat(64) }), null);
+      assert.equal((await migrated.listApiTokens())[0].revokedAt instanceof Date, true);
+
+      // The migrated legacy site (owner old-owner) has one version and one active share.
+      const usageBeforeQuota = await migrated.getOwnerUsage('old-owner');
+      assert.deepEqual(usageBeforeQuota, { sites: 1, bytes: 42, shares: 1, activeShares: 1 });
+      assert.deepEqual(await migrated.getOwnerUsage('nobody'), { sites: 0, bytes: 0, shares: 0, activeShares: 0 });
+      assert.equal(await migrated.getOwnerQuota('old-owner'), null);
+      const savedQuota = await migrated.setOwnerQuota('old-owner', {
+        maxSites: 2,
+        maxTotalBytes: 500,
+        maxShares: 1,
+      });
+      assert.equal(savedQuota.owner, 'old-owner');
+      assert.equal(savedQuota.maxSites, 2);
+      assert.equal(Number(savedQuota.maxTotalBytes), 500);
+      assert.equal(savedQuota.maxShares, 1);
+      assert.ok(savedQuota.updatedAt instanceof Date);
+      assert.equal((await migrated.getOwnerQuota('old-owner')).maxSites, 2);
+      assert.equal((await migrated.listOwnerQuotas()).length, 1);
+      const updatedQuota = await migrated.setOwnerQuota('old-owner', {
+        maxSites: 3,
+        maxTotalBytes: null,
+        maxShares: 0,
+      });
+      assert.equal(updatedQuota.maxSites, 3);
+      assert.equal(updatedQuota.maxTotalBytes, null);
+      assert.equal(updatedQuota.maxShares, 0);
+      assert.equal((await migrated.listOwnerQuotas())[0].maxShares, 0);
+      assert.equal(await migrated.deleteOwnerQuota('old-owner'), true);
+      assert.equal(await migrated.deleteOwnerQuota('old-owner'), false);
+      assert.equal(await migrated.getOwnerQuota('old-owner'), null);
+      assert.deepEqual(await migrated.listOwnerQuotas(), []);
 
       // listAudit honours maxLimit for larger export windows.
       await migrated.audit('audit.export.probe', 'system', 'probe', { n: 1 });

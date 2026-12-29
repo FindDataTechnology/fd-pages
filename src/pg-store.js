@@ -176,6 +176,28 @@ CREATE TABLE IF NOT EXISTS pages_webhook_deliveries (
 CREATE INDEX IF NOT EXISTS pages_webhook_deliveries_webhook_idx ON pages_webhook_deliveries (webhook_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS pages_webhook_deliveries_due_idx ON pages_webhook_deliveries (next_attempt_at) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS pages_webhook_deliveries_created_idx ON pages_webhook_deliveries (created_at);
+
+CREATE TABLE IF NOT EXISTS pages_api_tokens (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_hint TEXT NOT NULL DEFAULT '',
+  scopes JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  revoked_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pages_api_tokens_hash_idx ON pages_api_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS pages_api_tokens_created_idx ON pages_api_tokens (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pages_owner_quotas (
+  owner TEXT PRIMARY KEY,
+  max_sites INTEGER,
+  max_total_bytes BIGINT,
+  max_shares INTEGER,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 `;
 
 const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa,
@@ -188,6 +210,8 @@ const DEPLOY_TOKEN_COLS = `id, site_id AS "siteId", token_hint AS "tokenHint", l
 const AUDIT_COLS = `id, at, action, subject_type AS "subjectType", subject_id AS "subjectId", detail`;
 const WEBHOOK_COLS = `id, url, description, events, secret, enabled, created_at AS "createdAt", updated_at AS "updatedAt"`;
 const WEBHOOK_DELIVERY_COLS = `id, webhook_id AS "webhookId", event, payload, status, attempts, last_status_code AS "lastStatusCode", last_error AS "lastError", next_attempt_at AS "nextAttemptAt", created_at AS "createdAt", updated_at AS "updatedAt", delivered_at AS "deliveredAt"`;
+const API_TOKEN_COLS = `id, name, token_hint AS "tokenHint", scopes, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
+const OWNER_QUOTA_COLS = `owner, max_sites AS "maxSites", max_total_bytes AS "maxTotalBytes", max_shares AS "maxShares", updated_at AS "updatedAt"`;
 
 const USAGE_BYTES_SQL = `(
   COALESCE((SELECT SUM(v.total_bytes) FROM pages_site_versions v
@@ -1045,5 +1069,146 @@ export class PgStore {
       [cutoff instanceof Date ? cutoff : new Date(cutoff)],
     );
     return Number(rowCount || 0);
+  }
+
+  // --- scoped API tokens -------------------------------------------------
+  async createApiToken(row) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO pages_api_tokens (id, name, token_hash, token_hint, scopes, expires_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6) RETURNING ${API_TOKEN_COLS}`,
+      [
+        row.id,
+        row.name || '',
+        row.tokenHash,
+        row.tokenHint || '',
+        JSON.stringify(Array.isArray(row.scopes) ? row.scopes : []),
+        row.expiresAt || null,
+      ],
+    );
+    return rows[0];
+  }
+
+  async listApiTokens() {
+    const { rows } = await this.pool.query(
+      `SELECT ${API_TOKEN_COLS} FROM pages_api_tokens ORDER BY created_at DESC, id DESC`,
+    );
+    return rows;
+  }
+
+  async getApiToken(id) {
+    const { rows } = await this.pool.query(
+      `SELECT ${API_TOKEN_COLS} FROM pages_api_tokens WHERE id = $1`,
+      [id],
+    );
+    return rows[0] || null;
+  }
+
+  async getApiTokenByHash(tokenHash) {
+    const { rows } = await this.pool.query(
+      `SELECT ${API_TOKEN_COLS} FROM pages_api_tokens WHERE token_hash = $1`,
+      [tokenHash],
+    );
+    return rows[0] || null;
+  }
+
+  async revokeApiToken(id) {
+    const { rows } = await this.pool.query(
+      `UPDATE pages_api_tokens SET revoked_at = COALESCE(revoked_at, now())
+       WHERE id = $1 RETURNING ${API_TOKEN_COLS}`,
+      [id],
+    );
+    return rows[0] || null;
+  }
+
+  async rotateApiToken(id, { tokenHash, tokenHint } = {}) {
+    const { rows } = await this.pool.query(
+      `UPDATE pages_api_tokens SET token_hash = $2, token_hint = $3, last_used_at = NULL
+       WHERE id = $1 RETURNING ${API_TOKEN_COLS}`,
+      [id, tokenHash, tokenHint || ''],
+    );
+    return rows[0] || null;
+  }
+
+  async touchApiToken(id) {
+    const { rows } = await this.pool.query(
+      `UPDATE pages_api_tokens SET last_used_at = now()
+       WHERE id = $1 RETURNING ${API_TOKEN_COLS}`,
+      [id],
+    );
+    return rows[0] || null;
+  }
+
+  // --- per-owner quotas --------------------------------------------------
+  async getOwnerUsage(owner) {
+    const key = String(owner || '');
+    const { rows } = await this.pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM pages_sites WHERE status = 'active' AND owner = $1) AS sites,
+         (
+           COALESCE((SELECT SUM(v.total_bytes) FROM pages_site_versions v
+                     JOIN pages_sites s ON s.id = v.site_id
+                     WHERE s.status = 'active' AND s.owner = $1), 0)
+           + COALESCE((SELECT SUM(s2.total_bytes) FROM pages_sites s2
+                       WHERE s2.status = 'active' AND s2.current_version = 0 AND s2.owner = $1), 0)
+         )::text AS bytes,
+         (SELECT COUNT(*)::int FROM pages_shares sh
+          JOIN pages_sites s ON s.id = sh.site_id
+          WHERE s.status = 'active' AND s.owner = $1) AS shares,
+         (SELECT COUNT(*)::int FROM pages_shares sh
+          JOIN pages_sites s ON s.id = sh.site_id
+          WHERE s.status = 'active' AND s.owner = $1
+            AND sh.revoked_at IS NULL AND (sh.expires_at IS NULL OR sh.expires_at > now())) AS "activeShares"`,
+      [key],
+    );
+    const r = rows[0] || {};
+    return {
+      sites: Number(r.sites || 0),
+      bytes: Number(r.bytes || 0),
+      shares: Number(r.shares || 0),
+      activeShares: Number(r.activeShares || 0),
+    };
+  }
+
+  async listOwnerQuotas() {
+    const { rows } = await this.pool.query(
+      `SELECT ${OWNER_QUOTA_COLS} FROM pages_owner_quotas ORDER BY owner ASC`,
+    );
+    return rows;
+  }
+
+  async getOwnerQuota(owner) {
+    const { rows } = await this.pool.query(
+      `SELECT ${OWNER_QUOTA_COLS} FROM pages_owner_quotas WHERE owner = $1`,
+      [String(owner || '')],
+    );
+    return rows[0] || null;
+  }
+
+  async setOwnerQuota(owner, quota = {}) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO pages_owner_quotas (owner, max_sites, max_total_bytes, max_shares)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (owner) DO UPDATE SET
+         max_sites = EXCLUDED.max_sites,
+         max_total_bytes = EXCLUDED.max_total_bytes,
+         max_shares = EXCLUDED.max_shares,
+         updated_at = now()
+       RETURNING ${OWNER_QUOTA_COLS}`,
+      [
+        String(owner || ''),
+        quota.maxSites === null || quota.maxSites === undefined ? null : Number(quota.maxSites),
+        quota.maxTotalBytes === null || quota.maxTotalBytes === undefined ? null : Number(quota.maxTotalBytes),
+        quota.maxShares === null || quota.maxShares === undefined ? null : Number(quota.maxShares),
+      ],
+    );
+    return rows[0];
+  }
+
+  async deleteOwnerQuota(owner) {
+    const { rowCount } = await this.pool.query(
+      `DELETE FROM pages_owner_quotas WHERE owner = $1`,
+      [String(owner || '')],
+    );
+    return Number(rowCount || 0) > 0;
   }
 }

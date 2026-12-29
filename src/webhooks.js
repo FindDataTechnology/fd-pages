@@ -171,7 +171,7 @@ export function createWebhookDispatcher({
     const timestamp = String(Math.floor(attemptTime.getTime() / 1000));
     const headers = {
       'Content-Type': 'application/json',
-      'User-Agent': `fd-pages-webhook/${config.version || '0.9.0'}`,
+      'User-Agent': `fd-pages-webhook/${config.version || '0.10.0'}`,
       'X-FD-Pages-Event': delivery.event,
       'X-FD-Pages-Delivery': delivery.id,
       'X-FD-Pages-Attempt': String(attempts),

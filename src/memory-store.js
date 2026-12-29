@@ -16,6 +16,9 @@ export class MemoryStore {
     this.sharesBySlug = new Map();
     this.deployTokens = new Map();
     this.deployTokensByHash = new Map();
+    this.apiTokens = new Map();
+    this.apiTokensByHash = new Map();
+    this.ownerQuotas = new Map();
     this.dailyViews = new Map(); // shareId -> Map(day -> count)
     this.pathDaily = new Map(); // `${shareId}\0${day}\0${path}` -> row
     this.referrerDaily = new Map(); // `${shareId}\0${day}\0${referrer}` -> row
@@ -128,6 +131,60 @@ export class MemoryStore {
   async getUsage() {
     const active = [...this.sites.values()].filter((s) => s.status === 'active');
     return { sites: active.length, bytes: this._usageBytes() };
+  }
+
+  async getOwnerUsage(owner) {
+    const key = String(owner || '');
+    const sites = [...this.sites.values()].filter((s) => s.status === 'active' && (s.owner || '') === key);
+    const siteIds = new Set(sites.map((s) => s.id));
+    let bytes = 0;
+    for (const site of sites) {
+      if (Number(site.currentVersion || 0) === 0) {
+        bytes += Number(site.totalBytes || 0);
+      } else {
+        const versions = this.siteVersions.get(site.id);
+        if (versions) for (const v of versions.values()) bytes += Number(v.totalBytes || 0);
+      }
+    }
+    const now = Date.now();
+    const shares = [...this.shares.values()].filter((sh) => siteIds.has(sh.siteId));
+    return {
+      sites: sites.length,
+      bytes,
+      shares: shares.length,
+      activeShares: shares.filter((s) => !s.revokedAt && (!s.expiresAt || new Date(s.expiresAt).getTime() > now)).length,
+    };
+  }
+
+  async listOwnerQuotas() {
+    return [...this.ownerQuotas.values()]
+      .sort((a, b) => a.owner.localeCompare(b.owner))
+      .map((row) => ({ ...row }));
+  }
+
+  async getOwnerQuota(owner) {
+    const row = this.ownerQuotas.get(String(owner || ''));
+    return row ? { ...row } : null;
+  }
+
+  async setOwnerQuota(owner, quota = {}) {
+    const key = String(owner || '');
+    const row = {
+      owner: key,
+      maxSites: quota.maxSites === null || quota.maxSites === undefined ? null : Number(quota.maxSites),
+      maxTotalBytes: quota.maxTotalBytes === null || quota.maxTotalBytes === undefined ? null : Number(quota.maxTotalBytes),
+      maxShares: quota.maxShares === null || quota.maxShares === undefined ? null : Number(quota.maxShares),
+      updatedAt: new Date(),
+    };
+    this.ownerQuotas.set(key, row);
+    return { ...row };
+  }
+
+  async deleteOwnerQuota(owner) {
+    const key = String(owner || '');
+    if (!this.ownerQuotas.has(key)) return false;
+    this.ownerQuotas.delete(key);
+    return true;
   }
 
   async getStats() {
@@ -686,6 +743,67 @@ export class MemoryStore {
       .reverse()
       .slice(0, max)
       .map((e) => ({ ...e, detail: { ...(e.detail || {}) } }));
+  }
+
+  // --- scoped API tokens ------------------------------------------------
+  async createApiToken(row) {
+    const now = new Date();
+    const record = {
+      id: row.id,
+      name: row.name || '',
+      tokenHash: row.tokenHash,
+      tokenHint: row.tokenHint || '',
+      scopes: Array.isArray(row.scopes) ? [...row.scopes] : [],
+      createdAt: now,
+      expiresAt: row.expiresAt ? new Date(row.expiresAt) : null,
+      lastUsedAt: null,
+      revokedAt: null,
+    };
+    this.apiTokens.set(record.id, record);
+    this.apiTokensByHash.set(record.tokenHash, record.id);
+    return { ...record, scopes: [...record.scopes] };
+  }
+
+  async listApiTokens() {
+    return [...this.apiTokens.values()]
+      .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
+      .map((row) => ({ ...row, scopes: [...row.scopes] }));
+  }
+
+  async getApiToken(id) {
+    const row = this.apiTokens.get(id);
+    return row ? { ...row, scopes: [...row.scopes] } : null;
+  }
+
+  async getApiTokenByHash(tokenHash) {
+    const id = this.apiTokensByHash.get(tokenHash);
+    const row = id ? this.apiTokens.get(id) : null;
+    return row ? { ...row, scopes: [...row.scopes] } : null;
+  }
+
+  async revokeApiToken(id) {
+    const row = this.apiTokens.get(id);
+    if (!row) return null;
+    if (!row.revokedAt) row.revokedAt = new Date();
+    return { ...row, scopes: [...row.scopes] };
+  }
+
+  async rotateApiToken(id, { tokenHash, tokenHint } = {}) {
+    const row = this.apiTokens.get(id);
+    if (!row) return null;
+    this.apiTokensByHash.delete(row.tokenHash);
+    row.tokenHash = tokenHash;
+    row.tokenHint = tokenHint || '';
+    row.lastUsedAt = null;
+    this.apiTokensByHash.set(tokenHash, id);
+    return { ...row, scopes: [...row.scopes] };
+  }
+
+  async touchApiToken(id) {
+    const row = this.apiTokens.get(id);
+    if (!row) return null;
+    row.lastUsedAt = new Date();
+    return { ...row, scopes: [...row.scopes] };
   }
 
   // --- webhooks ----------------------------------------------------------

@@ -5,6 +5,8 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 import {
+  newApiToken,
+  newApiTokenId,
   newDeployToken,
   newDeployTokenId,
   newReportId,
@@ -14,7 +16,9 @@ import {
   newVersionId,
   newWebhookId,
   newWebhookSecret,
+  serializeApiToken,
   serializeDeployToken,
+  serializeOwnerQuota,
   serializeReport,
   serializeShare,
   serializeSite,
@@ -22,6 +26,12 @@ import {
   serializeWebhook,
   serializeWebhookDelivery,
 } from './store-util.js';
+import {
+  ApiTokenError,
+  hasApiScopes,
+  normalizeApiTokenScopes,
+  requiredScopesFor,
+} from './api-tokens.js';
 import {
   MAX_SITE_TAGS,
   SiteTagError,
@@ -202,6 +212,12 @@ function tokenMatches(authHeader, expected) {
   const a = crypto.createHash('sha256').update(m[1]).digest();
   const b = crypto.createHash('sha256').update(expected).digest();
   return crypto.timingSafeEqual(a, b);
+}
+
+function bearerToken(authHeader) {
+  if (!authHeader || typeof authHeader !== 'string') return null;
+  const m = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  return m ? m[1].trim() : null;
 }
 
 function clientIp(req, config) {
@@ -758,6 +774,109 @@ export function createApp({ store, config, logger = console }) {
     return pending;
   }
 
+  async function assertOwnerQuota(owner, { additionalSites = 0, additionalBytes = 0, additionalShares = 0 } = {}) {
+    const key = String(owner || '').trim();
+    if (!key) return;
+    const quota = await store.getOwnerQuota(key);
+    if (!quota) return;
+    const usage = await store.getOwnerUsage(key);
+    if (quota.maxSites !== null && quota.maxSites !== undefined && usage.sites + additionalSites > Number(quota.maxSites)) {
+      throw new HttpError(429, 'quota_exceeded', `owner site quota exceeded for ${key}`);
+    }
+    if (quota.maxTotalBytes !== null && quota.maxTotalBytes !== undefined
+      && usage.bytes + additionalBytes > Number(quota.maxTotalBytes)) {
+      throw new HttpError(429, 'quota_exceeded', `owner storage quota exceeded for ${key}`);
+    }
+    if (quota.maxShares !== null && quota.maxShares !== undefined && usage.activeShares + additionalShares > Number(quota.maxShares)) {
+      throw new HttpError(429, 'quota_exceeded', `owner active share quota exceeded for ${key}`);
+    }
+  }
+
+  function parseOwnerQuotaPatch(body) {
+    const fields = [
+      ['max_sites', 'maxSites', 1e9],
+      ['max_total_bytes', 'maxTotalBytes', 1e15],
+      ['max_shares', 'maxShares', 1e9],
+    ];
+    const out = {};
+    for (const [apiKey, key, max] of fields) {
+      if (!Object.prototype.hasOwnProperty.call(body, apiKey)) continue;
+      const raw = body[apiKey];
+      if (raw === null) {
+        out[key] = null;
+        continue;
+      }
+      const n = typeof raw === 'number' ? raw : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN);
+      if (!Number.isInteger(n) || n < 0 || n > max) {
+        throw new HttpError(400, 'invalid_quota', `${apiKey} must be an integer between 0 and ${max}, or null`);
+      }
+      out[key] = n;
+    }
+    if (Object.keys(out).length === 0) {
+      throw new HttpError(400, 'empty_update', 'provide at least one of max_sites, max_total_bytes, max_shares');
+    }
+    return out;
+  }
+
+  function validateQuotaOwner(raw) {
+    const owner = String(raw || '').trim();
+    if (!owner || owner.length > 120) {
+      throw new HttpError(400, 'invalid_owner', 'owner must be 1-120 characters');
+    }
+    return owner;
+  }
+
+  function parseApiTokenInput(body, { scopesRequired = true } = {}) {
+    let name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (scopesRequired || Object.prototype.hasOwnProperty.call(body, 'name')) {
+      if (!name || name.length > 80) {
+        throw new HttpError(400, 'invalid_name', 'name is required (1-80 chars)');
+      }
+    }
+    let scopes = null;
+    if (Object.prototype.hasOwnProperty.call(body, 'scopes')) {
+      try {
+        scopes = normalizeApiTokenScopes(body.scopes);
+      } catch (err) {
+        if (err instanceof ApiTokenError) throw new HttpError(400, err.code, err.message);
+        throw err;
+      }
+    } else if (scopesRequired) {
+      throw new HttpError(400, 'invalid_scopes', 'scopes is required');
+    }
+    let expiresAt = null;
+    if (Object.prototype.hasOwnProperty.call(body, 'ttl_hours') && body.ttl_hours !== null) {
+      const raw = body.ttl_hours;
+      const hours = typeof raw === 'number' ? raw : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN);
+      if (!Number.isFinite(hours) || hours <= 0 || hours > config.apiTokenMaxTtlHours) {
+        throw new HttpError(400, 'invalid_ttl', `ttl_hours must be > 0 and <= ${config.apiTokenMaxTtlHours}`);
+      }
+      expiresAt = new Date(Date.now() + hours * 3600 * 1000);
+    }
+    return { name, scopes, expiresAt };
+  }
+
+  async function authenticateAdmin(req, method, pathname) {
+    const authHeader = req.headers.authorization;
+    if (tokenMatches(authHeader, config.apiToken)) {
+      return { root: true, id: 'root', name: 'root', scopes: ['admin'] };
+    }
+    const raw = bearerToken(authHeader);
+    if (!raw) throw new HttpError(401, 'unauthorized', 'missing or invalid bearer token');
+    const tokenHash = crypto.createHash('sha256').update(raw).digest('hex');
+    const row = await store.getApiTokenByHash(tokenHash);
+    if (!row || row.revokedAt) throw new HttpError(401, 'unauthorized', 'missing or invalid bearer token');
+    if (row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()) {
+      throw new HttpError(401, 'unauthorized', 'api token expired');
+    }
+    const required = requiredScopesFor(method, pathname);
+    if (!hasApiScopes(row.scopes, required)) {
+      throw new HttpError(403, 'forbidden', `api token lacks required scope: ${required.join(', ')}`);
+    }
+    await store.touchApiToken(row.id).catch(() => {});
+    return { root: false, id: row.id, name: row.name, scopes: Array.isArray(row.scopes) ? row.scopes : [] };
+  }
+
   const gc = createGcRunner({ store, config, sitesDir, tmpDir, logger, audit });
   const webhooks = createWebhookDispatcher({ store, config, logger });
 
@@ -863,6 +982,7 @@ export function createApp({ store, config, logger = console }) {
     if (!name) name = 'untitled';
     const spa = ['1', 'true'].includes(String(url.searchParams.get('spa') || '').toLowerCase());
     const meta = parseSiteMeta(url.searchParams);
+    await assertOwnerQuota(meta.owner, { additionalSites: 1 });
     const expiresAt = parseSiteExpiresAt(url.searchParams.get('expires_at'));
     const upload = await receiveUpload(req);
     const siteId = newSiteId();
@@ -871,6 +991,7 @@ export function createApp({ store, config, logger = console }) {
       if (usageAfter.bytes + upload.totalBytes > config.maxTotalBytes) {
         throw new HttpError(429, 'quota_exceeded', 'site storage quota exceeded');
       }
+      await assertOwnerQuota(meta.owner, { additionalBytes: upload.totalBytes });
       const finalDir = siteVersionDir(sitesDir, siteId, 1);
       await fsp.mkdir(path.dirname(finalDir), { recursive: true });
       await fsp.rename(upload.stageDir, finalDir);
@@ -945,6 +1066,7 @@ export function createApp({ store, config, logger = console }) {
       if (usage.bytes + upload.totalBytes > config.maxTotalBytes) {
         throw new HttpError(429, 'quota_exceeded', 'site storage quota exceeded');
       }
+      await assertOwnerQuota(site.owner, { additionalBytes: upload.totalBytes });
 
       const siteRoot = path.join(sitesDir, site.id);
       let versions = await store.listSiteVersions(site.id);
@@ -1153,6 +1275,8 @@ export function createApp({ store, config, logger = console }) {
     const description = parsePreviewText(url.searchParams.get('description'), 'description', 300);
     const slug = parseSlug(url.searchParams.get('slug'));
     await assertSlugAvailable(store, slug);
+    const publishOwner = String(url.searchParams.get('owner') || '').trim().slice(0, 120);
+    await assertOwnerQuota(publishOwner, { additionalSites: 1, additionalShares: 1 });
     const row = await ingestSite(req, url);
     let shareRow;
     try {
@@ -1537,10 +1661,13 @@ export function createApp({ store, config, logger = console }) {
   }
 
   async function handleAdmin(req, res, method, pathname, url) {
-    if (!tokenMatches(req.headers.authorization, config.apiToken)) {
-      return sendError(res, 401, 'unauthorized', 'missing or invalid bearer token', {
-        'WWW-Authenticate': 'Bearer',
-      });
+    try {
+      await authenticateAdmin(req, method, pathname);
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 401) {
+        return sendError(res, 401, err.code, err.message, { 'WWW-Authenticate': 'Bearer' });
+      }
+      throw err;
     }
 
     if (pathname === '/v1/meta' && method === 'GET') {
@@ -1576,6 +1703,9 @@ export function createApp({ store, config, logger = console }) {
           'webhooks.events',
           'webhooks.deliveries',
           'audit.export',
+          'api_tokens',
+          'quotas.owner',
+          'sites.export_csv',
           'admin_console',
           'upload.html',
           'unlock.json',
@@ -1599,8 +1729,145 @@ export function createApp({ store, config, logger = console }) {
           webhookMaxAttempts: config.webhookMaxAttempts,
           webhookTimeoutMs: config.webhookTimeoutMs,
           webhookDeliveryRetentionDays: config.webhookDeliveryRetentionDays,
+          maxApiTokens: config.maxApiTokens,
+          apiTokenMaxTtlHours: config.apiTokenMaxTtlHours,
         },
       });
+    }
+    if (pathname === '/v1/tokens' && method === 'GET') {
+      const rows = await store.listApiTokens();
+      return sendJson(res, 200, {
+        tokens: rows.map((row) => serializeApiToken(row)),
+        total: rows.length,
+        limits: { maxApiTokens: config.maxApiTokens, apiTokenMaxTtlHours: config.apiTokenMaxTtlHours },
+      });
+    }
+    if (pathname === '/v1/tokens' && method === 'POST') {
+      const body = await readJsonBody(req, 16 * 1024);
+      const input = parseApiTokenInput(body);
+      const existing = await store.listApiTokens();
+      const nowMs = Date.now();
+      const activeCount = existing.filter((row) => !row.revokedAt
+        && (!row.expiresAt || new Date(row.expiresAt).getTime() > nowMs)).length;
+      if (activeCount >= config.maxApiTokens) {
+        throw new HttpError(429, 'token_limit', `active API token limit reached (${config.maxApiTokens})`);
+      }
+      const raw = newApiToken();
+      const row = await store.createApiToken({
+        id: newApiTokenId(),
+        name: input.name,
+        tokenHash: crypto.createHash('sha256').update(raw).digest('hex'),
+        tokenHint: raw.slice(-6),
+        scopes: input.scopes,
+        expiresAt: input.expiresAt,
+      });
+      await audit('api_token.create', 'api_token', row.id, {
+        name: row.name,
+        scopes: row.scopes,
+        hint: row.tokenHint,
+        ...(row.expiresAt ? { expiresAt: new Date(row.expiresAt).toISOString() } : {}),
+      });
+      return sendJson(res, 201, { token: serializeApiToken(row, { includeToken: true, token: raw }) });
+    }
+    const tokenRotateMatch = /^\/v1\/tokens\/([A-Za-z0-9_]+)\/rotate$/.exec(pathname);
+    if (tokenRotateMatch && method === 'POST') {
+      const existing = await store.getApiToken(tokenRotateMatch[1]);
+      if (!existing) return sendError(res, 404, 'token_not_found', 'api token not found');
+      if (existing.revokedAt) return sendError(res, 409, 'token_revoked', 'revoked api token cannot be rotated');
+      const raw = newApiToken();
+      const row = await store.rotateApiToken(existing.id, {
+        tokenHash: crypto.createHash('sha256').update(raw).digest('hex'),
+        tokenHint: raw.slice(-6),
+      });
+      if (!row) return sendError(res, 404, 'token_not_found', 'api token not found');
+      await audit('api_token.rotate', 'api_token', row.id, {
+        name: row.name,
+        scopes: row.scopes,
+        hint: row.tokenHint,
+      });
+      return sendJson(res, 200, { token: serializeApiToken(row, { includeToken: true, token: raw }) });
+    }
+    const tokenMatch = /^\/v1\/tokens\/([A-Za-z0-9_]+)$/.exec(pathname);
+    if (tokenMatch && method === 'GET') {
+      const row = await store.getApiToken(tokenMatch[1]);
+      if (!row) return sendError(res, 404, 'token_not_found', 'api token not found');
+      return sendJson(res, 200, { token: serializeApiToken(row) });
+    }
+    if (tokenMatch && method === 'DELETE') {
+      const existing = await store.getApiToken(tokenMatch[1]);
+      if (!existing) return sendError(res, 404, 'token_not_found', 'api token not found');
+      if (existing.revokedAt) {
+        return sendJson(res, 200, { ok: true, token: serializeApiToken(existing), alreadyRevoked: true });
+      }
+      const row = await store.revokeApiToken(existing.id);
+      if (!row) return sendError(res, 404, 'token_not_found', 'api token not found');
+      await audit('api_token.revoke', 'api_token', row.id, {
+        name: row.name,
+        scopes: row.scopes,
+        hint: row.tokenHint,
+      });
+      return sendJson(res, 200, { ok: true, token: serializeApiToken(row), alreadyRevoked: false });
+    }
+    if (pathname === '/v1/quotas' && method === 'GET') {
+      const rows = await store.listOwnerQuotas();
+      const quotas = [];
+      for (const row of rows) {
+        quotas.push({
+          ...serializeOwnerQuota(row),
+          usage: await store.getOwnerUsage(row.owner),
+        });
+      }
+      return sendJson(res, 200, {
+        quotas,
+        total: quotas.length,
+        global: { maxSites: config.maxSites, maxTotalBytes: config.maxTotalBytes },
+      });
+    }
+    const quotaMatch = /^\/v1\/quotas\/([^/]+)$/.exec(pathname);
+    if (quotaMatch) {
+      let owner;
+      try {
+        owner = validateQuotaOwner(decodeURIComponent(quotaMatch[1]));
+      } catch (err) {
+        if (err instanceof URIError) throw new HttpError(400, 'invalid_owner', 'owner must be valid UTF-8');
+        throw err;
+      }
+      if (method === 'GET') {
+        const row = await store.getOwnerQuota(owner);
+        return sendJson(res, 200, {
+          owner,
+          quota: serializeOwnerQuota(row),
+          usage: await store.getOwnerUsage(owner),
+          global: { maxSites: config.maxSites, maxTotalBytes: config.maxTotalBytes },
+        });
+      }
+      if (method === 'PUT') {
+        const body = await readJsonBody(req, 16 * 1024);
+        const patch = parseOwnerQuotaPatch(body);
+        const existing = await store.getOwnerQuota(owner);
+        const merged = {
+          maxSites: Object.prototype.hasOwnProperty.call(patch, 'maxSites')
+            ? patch.maxSites
+            : (existing ? existing.maxSites : null),
+          maxTotalBytes: Object.prototype.hasOwnProperty.call(patch, 'maxTotalBytes')
+            ? patch.maxTotalBytes
+            : (existing ? existing.maxTotalBytes : null),
+          maxShares: Object.prototype.hasOwnProperty.call(patch, 'maxShares')
+            ? patch.maxShares
+            : (existing ? existing.maxShares : null),
+        };
+        const row = await store.setOwnerQuota(owner, merged);
+        await audit('owner_quota.set', 'owner_quota', owner, { ...merged, fields: Object.keys(patch) });
+        return sendJson(res, 200, {
+          quota: serializeOwnerQuota(row),
+          usage: await store.getOwnerUsage(owner),
+        });
+      }
+      if (method === 'DELETE') {
+        const deleted = await store.deleteOwnerQuota(owner);
+        if (deleted) await audit('owner_quota.delete', 'owner_quota', owner, {});
+        return sendJson(res, 200, { ok: true, owner, deleted });
+      }
     }
     if (pathname === '/v1/publish' && method === 'POST') return handlePublish(req, res, url);
     if (pathname === '/v1/sites' && method === 'POST') return handleUpload(req, res, url);
@@ -1645,6 +1912,72 @@ export function createApp({ store, config, logger = console }) {
         });
       }
       return sendJson(res, 200, { sites: out, total, limit, offset, sort: rawSort, q, tag });
+    }
+    if (pathname === '/v1/sites/export.csv' && method === 'GET') {
+      const rawSort = (url.searchParams.get('sort') || 'created').toLowerCase();
+      if (!['created', 'name', 'bytes', 'files'].includes(rawSort)) {
+        throw new HttpError(400, 'invalid_sort', 'sort must be one of created, name, bytes, files');
+      }
+      const q = (url.searchParams.get('q') || '').trim().slice(0, 100);
+      let tag = null;
+      try {
+        tag = normalizeTagFilter(url.searchParams.get('tag'));
+      } catch (err) {
+        if (err instanceof SiteTagError) throw new HttpError(400, err.code, err.message);
+        throw err;
+      }
+      const filters = {
+        owner: url.searchParams.get('owner') || '',
+        projectId: url.searchParams.get('project_id') || '',
+        taskId: url.searchParams.get('task_id') || '',
+        source: url.searchParams.get('source') || '',
+        q,
+        tag: tag || '',
+      };
+      const sites = await store.listSites(filters);
+      const createdAt = (s) => new Date(s.createdAt || 0).getTime();
+      sites.sort((a, b) => {
+        if (rawSort === 'name') return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+        if (rawSort === 'bytes') return (b.totalBytes - a.totalBytes) || createdAt(b) - createdAt(a) || b.id.localeCompare(a.id);
+        if (rawSort === 'files') return (b.fileCount - a.fileCount) || createdAt(b) - createdAt(a) || b.id.localeCompare(a.id);
+        return createdAt(b) - createdAt(a) || b.id.localeCompare(a.id);
+      });
+      const nowMs = Date.now();
+      const lines = ['id,name,owner,project_id,task_id,source,tags,created_at,expires_at,expired,current_version,bytes,files,versions,shares,active_shares'];
+      for (const site of sites) {
+        const versions = await store.listSiteVersions(site.id);
+        const shares = await store.listShares(site.id);
+        const activeShares = shares.filter((sh) => !sh.revokedAt
+          && (!sh.expiresAt || new Date(sh.expiresAt).getTime() > nowMs));
+        lines.push([
+          site.id,
+          site.name || '',
+          site.owner || '',
+          site.projectId || '',
+          site.taskId || '',
+          site.source || '',
+          (site.tags || []).join(';'),
+          site.createdAt ? new Date(site.createdAt).toISOString() : '',
+          site.expiresAt ? new Date(site.expiresAt).toISOString() : '',
+          isSiteExpired(site, nowMs) ? 'true' : 'false',
+          site.currentVersion,
+          site.totalBytes,
+          site.fileCount,
+          versions.length,
+          shares.length,
+          activeShares.length,
+        ].map(csvCell).join(','));
+      }
+      const body = Buffer.from(`${lines.join('\n')}\n`, 'utf8');
+      const day = new Date().toISOString().slice(0, 10);
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="fd-pages-sites-${day}.csv"`,
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(body);
     }
     if (pathname === '/v1/sites/preflight' && method === 'POST') {
       const strict = ['1', 'true'].includes(String(url.searchParams.get('strict') || '').toLowerCase());
@@ -2187,6 +2520,10 @@ export function createApp({ store, config, logger = console }) {
       if (usage.bytes + Number(source.totalBytes || 0) > config.maxTotalBytes) {
         throw new HttpError(429, 'quota_exceeded', 'site storage quota exceeded');
       }
+      await assertOwnerQuota(source.owner, {
+        additionalSites: 1,
+        additionalBytes: Number(source.totalBytes || 0),
+      });
       const sourceDir = siteContentDir(sitesDir, source);
       try {
         const st = await fsp.stat(sourceDir);
@@ -2357,6 +2694,21 @@ export function createApp({ store, config, logger = console }) {
       if (Object.keys(patch).length === 0) {
         throw new HttpError(400, 'empty_update', 'provide at least one of name, spa, owner, projectId, taskId, source, tags, expires_at, redirects, headers');
       }
+      if (Object.prototype.hasOwnProperty.call(patch, 'owner')) {
+        const existing = await store.getSite(siteMatch[1]);
+        if (!existing) return sendError(res, 404, 'site_not_found', 'site not found');
+        if ((existing.owner || '') !== patch.owner && patch.owner) {
+          const siteShares = await store.listShares(existing.id);
+          const nowMs = Date.now();
+          const activeShareCount = siteShares.filter((sh) => !sh.revokedAt
+            && (!sh.expiresAt || new Date(sh.expiresAt).getTime() > nowMs)).length;
+          await assertOwnerQuota(patch.owner, {
+            additionalSites: 1,
+            additionalBytes: Number(existing.totalBytes || 0),
+            additionalShares: activeShareCount,
+          });
+        }
+      }
       const row = await store.updateSite(siteMatch[1], patch);
       if (!row) return sendError(res, 404, 'site_not_found', 'site not found');
       const auditDetail = { ...patch };
@@ -2458,6 +2810,7 @@ export function createApp({ store, config, logger = console }) {
       const maxViews = parseMaxViews(body.max_views);
       const slug = parseSlug(body.slug);
       await assertSlugAvailable(store, slug);
+      await assertOwnerQuota(site.owner, { additionalShares: 1 });
       const expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000);
       let row;
       try {

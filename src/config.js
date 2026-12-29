@@ -59,6 +59,10 @@ export function loadConfig(env = process.env) {
     // Optional webhook (e.g. Mattermost incoming webhook). When set, report
     // creation and takedown send a structured JSON payload with a text field.
     alertWebhookUrl: String(env.PAGES_ALERT_WEBHOOK_URL || '').trim(),
+    // Scoped administrative API tokens (in addition to the root PAGES_API_TOKEN).
+    maxApiTokens: intEnv(env.PAGES_MAX_API_TOKENS, 50),
+    // Scoped API tokens may be created with an optional TTL up to this cap.
+    apiTokenMaxTtlHours: intEnv(env.PAGES_API_TOKEN_MAX_TTL_HOURS, 8760),
     // Event webhooks: admin-configured HTTP subscriptions for site/share/report
     // lifecycle events, delivered asynchronously with HMAC signing and retries.
     maxWebhooks: intEnv(env.PAGES_MAX_WEBHOOKS, 20),
@@ -68,6 +72,6 @@ export function loadConfig(env = process.env) {
     webhookIntervalMs: nonNegativeIntEnv(env.PAGES_WEBHOOK_INTERVAL_MS, 15000),
     webhookDeliveryRetentionDays: nonNegativeIntEnv(env.PAGES_WEBHOOK_DELIVERY_RETENTION_DAYS, 30),
     trustProxy: env.PAGES_TRUST_PROXY !== '0',
-    version: '0.9.0',
+    version: '0.10.0',
   };
 }

@@ -550,17 +550,19 @@ test('admin console page, meta capabilities, stats and config env', async (t) =>
   });
   const client = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await client.meta();
-  assert.equal(meta.version, '0.9.0');
-  for (const cap of ['sites.tags', 'webhooks.events', 'webhooks.deliveries', 'audit.export', 'admin_console']) {
+  assert.equal(meta.version, '0.10.0');
+  for (const cap of ['sites.tags', 'webhooks.events', 'webhooks.deliveries', 'audit.export', 'api_tokens', 'quotas.owner', 'sites.export_csv', 'admin_console']) {
     assert.ok(meta.capabilities.includes(cap), `missing capability ${cap}`);
   }
-  assert.equal(meta.capabilities.length, 31);
+  assert.equal(meta.capabilities.length, 34);
   assert.equal(meta.limits.maxTags, 10);
   assert.equal(meta.limits.maxWebhooks, 7);
   assert.equal(meta.limits.maxWebhookEvents, 20);
   assert.equal(meta.limits.webhookMaxAttempts, 4);
   assert.equal(meta.limits.webhookTimeoutMs, 1234);
   assert.equal(meta.limits.webhookDeliveryRetentionDays, 12);
+  assert.equal(meta.limits.maxApiTokens, 50);
+  assert.equal(meta.limits.apiTokenMaxTtlHours, 8760);
   assert.ok(meta.webhookEvents.includes('site.created'));
   assert.ok(meta.webhookEvents.includes('webhook.test'));
 
@@ -577,14 +579,18 @@ test('admin console page, meta capabilities, stats and config env', async (t) =>
     PAGES_WEBHOOK_RETRY_BASE_MS: '700',
     PAGES_WEBHOOK_INTERVAL_MS: '0',
     PAGES_WEBHOOK_DELIVERY_RETENTION_DAYS: '0',
+    PAGES_MAX_API_TOKENS: '11',
+    PAGES_API_TOKEN_MAX_TTL_HOURS: '240',
   });
-  assert.equal(cfg.version, '0.9.0');
+  assert.equal(cfg.version, '0.10.0');
   assert.equal(cfg.maxWebhooks, 9);
   assert.equal(cfg.webhookTimeoutMs, 1500);
   assert.equal(cfg.webhookMaxAttempts, 6);
   assert.equal(cfg.webhookRetryBaseMs, 700);
   assert.equal(cfg.webhookIntervalMs, 0);
   assert.equal(cfg.webhookDeliveryRetentionDays, 0);
+  assert.equal(cfg.maxApiTokens, 11);
+  assert.equal(cfg.apiTokenMaxTtlHours, 240);
   const defaults = loadConfig({ DATABASE_URL: 'postgres://unused', PAGES_API_TOKEN: 't' });
   assert.equal(defaults.maxWebhooks, 20);
   assert.equal(defaults.webhookTimeoutMs, 5000);
@@ -592,6 +598,8 @@ test('admin console page, meta capabilities, stats and config env', async (t) =>
   assert.equal(defaults.webhookRetryBaseMs, 2000);
   assert.equal(defaults.webhookIntervalMs, 15000);
   assert.equal(defaults.webhookDeliveryRetentionDays, 30);
+  assert.equal(defaults.maxApiTokens, 50);
+  assert.equal(defaults.apiTokenMaxTtlHours, 8760);
 
   // Admin HTML is public shell with no business data or token embedded.
   const res = await fetch(`${baseUrl}/admin`);
@@ -603,12 +611,13 @@ test('admin console page, meta capabilities, stats and config env', async (t) =>
   const html = await res.text();
   assert.ok(html.includes('fd-pages 管理控制台'));
   assert.ok(html.includes('id="login-view"'));
-  assert.ok(html.includes('id="tokens"') === false);
+  assert.ok(html.includes('id="tokens-list"'));
+  assert.ok(html.includes('id="quotas-list"'));
   assert.ok(html.includes('id="webhooks-list"'));
   assert.ok(html.includes('id="audit-content"'));
   assert.ok(html.includes('sessionStorage'));
   assert.ok(html.includes('X-FD-Pages-Signature'));
-  assert.ok(html.includes('v0.9.0'));
+  assert.ok(html.includes('v0.10.0'));
   assert.equal(html.includes(TEST_TOKEN), false);
   // Inline script contains an HTML escape helper for all dynamic fields.
   assert.ok(html.includes('function esc(v)'));

@@ -5,6 +5,8 @@ export const newShareId = () => `sh_${crypto.randomBytes(8).toString('hex')}`;
 export const newReportId = () => `rep_${crypto.randomBytes(8).toString('hex')}`;
 export const newVersionId = () => `ver_${crypto.randomBytes(8).toString('hex')}`;
 export const newDeployTokenId = () => `dpt_${crypto.randomBytes(8).toString('hex')}`;
+export const newApiTokenId = () => `tok_${crypto.randomBytes(8).toString('hex')}`;
+export const newApiToken = () => `fda_${crypto.randomBytes(24).toString('base64url')}`;
 export const newWebhookId = () => `wh_${crypto.randomBytes(8).toString('hex')}`;
 export const newWebhookDeliveryId = () => `whd_${crypto.randomBytes(8).toString('hex')}`;
 export const newWebhookSecret = () => `whsec_${crypto.randomBytes(24).toString('base64url')}`;
@@ -115,6 +117,35 @@ export function serializeDeployToken(row, { includeToken = false, token = null }
   };
   if (includeToken && token) out.token = token;
   return out;
+}
+
+export function serializeApiToken(row, { includeToken = false, token = null } = {}) {
+  if (!row) return null;
+  const active = !row.revokedAt && (!row.expiresAt || new Date(row.expiresAt).getTime() > Date.now());
+  const out = {
+    id: row.id,
+    name: row.name || '',
+    hint: row.tokenHint || '',
+    scopes: Array.isArray(row.scopes) ? row.scopes.map((scope) => String(scope)) : [],
+    active,
+    createdAt: iso(row.createdAt),
+    expiresAt: iso(row.expiresAt),
+    lastUsedAt: iso(row.lastUsedAt),
+    revokedAt: iso(row.revokedAt),
+  };
+  if (includeToken && token) out.token = token;
+  return out;
+}
+
+export function serializeOwnerQuota(row) {
+  if (!row) return null;
+  return {
+    owner: row.owner,
+    maxSites: row.maxSites === null || row.maxSites === undefined ? null : Number(row.maxSites),
+    maxTotalBytes: row.maxTotalBytes === null || row.maxTotalBytes === undefined ? null : Number(row.maxTotalBytes),
+    maxShares: row.maxShares === null || row.maxShares === undefined ? null : Number(row.maxShares),
+    updatedAt: iso(row.updatedAt),
+  };
 }
 
 export function serializeWebhook(row, { includeSecret = false } = {}) {

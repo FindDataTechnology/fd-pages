@@ -6,13 +6,13 @@
 链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
 页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
-## 能力边界（v0.9）
+## 能力边界（v0.10）
 
 - 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
 - 只支持**平台自有域名下的路径型链接**，不提供用户自绑域名。
 - 单机存储：数据目录 `PAGES_DATA_DIR`（生产为 PVC），状态在共享 PostgreSQL 的 `fd_pages` 库（role `fd_pages`，与平台其他组件共用同一 PG 实例，逻辑隔离）。
-- 管理 API 只走 `Authorization: Bearer $PAGES_API_TOKEN`；受访问口令保护的分享在解锁后下发限定到 `/p/<token>` 路径的 `HttpOnly` + `SameSite=Lax` Cookie（不用于任何管理操作）。
-- 配额与上传限流：站点数、存储总量、每 IP 上传频率均可在环境变量中配置；超限返回 `429 {"error":{"code":"quota_exceeded"|"rate_limited"}}`。
+- 管理 API 认证：根令牌 `Authorization: Bearer $PAGES_API_TOKEN`（全权），以及数据库持久化的作用域 API 令牌（`fda_` 前缀，默认管理作用域、可选 TTL、可轮换/撤销，库里只存 SHA-256 哈希与末 6 位 `hint`）；受访问口令保护的分享在解锁后下发限定到 `/p/<token>` 路径的 `HttpOnly` + `SameSite=Lax` Cookie（不用于任何管理操作）。
+- 配额与上传限流：站点数、存储总量、每 IP 上传频率均可在环境变量中配置，另可按 `owner` 设置站点数/存储字节/有效分享数专属配额（见 v0.10）；超限返回 `429 {"error":{"code":"quota_exceeded"|"rate_limited"}}`。
 - 站点版本化：每次上传新版本存到 `sites/<id>/versions/v<N>/` 并保留历史记录，可激活回滚、删除非当前版本、按 `PAGES_MAX_SITE_VERSIONS` 自动清理旧版本；v0.2 的扁平目录旧站点会在首次上传新版本时自动迁移为 v1。
 - 分享管理：创建后可续期（`ttl_hours`）、改标签（`label`）、设置/更换/清除访问口令（`access_code`，scrypt 哈希存储）、设置/清除文档访问次数上限（`max_views`），撤销后的分享不能再修改；另有全局 `GET /v1/shares` 按状态/归属元数据过滤与分页查询。
 - 分享短路径别名（`slug`）：创建、`PATCH`、`/v1/publish` 可设置 3–48 位小写字母/数字/连字符（首尾字母或数字）的 `slug`，`/p/<slug>/` 与 `/p/<token>/` 等价且 `url` 优先使用 slug；`null`/空串清除；格式错误 `400 invalid_slug`，与已有 slug 或 token 冲突 `409 slug_taken`；修改/清除后旧 slug 立即 404，token 路径始终可用。
@@ -48,6 +48,11 @@
 - v0.9 审计 CSV 导出：`GET /v1/audit/export?format=csv&action=&subject_id=&limit=`（limit 默认 5000、最大 10000）返回 `text/csv; charset=utf-8` 附件 `fd-pages-audit-YYYY-MM-DD.csv`，表头 `id,at,action,subject_type,subject_id,detail`（JSON 字段按 RFC4180 转义），非 csv 返回 400 `invalid_format`。
 - v0.9 管理控制台 `/admin`：单文件公开壳页面（无业务数据、无内嵌 Token，`Cache-Control: no-store` 与只允许自身连接的 CSP），登录时由管理员输入 Bearer Token 仅存 `sessionStorage`；覆盖概览、站点（上传 zip/HTML、搜索/标签过滤/排序、创建分享、改标签、详情、删除）、分享（过滤/撤销/轮换/复制）、举报处置、流量分析、Webhooks（增删改/测试/启停/轮换密钥/投递记录与重试）和审计（筛选/CSV 下载），所有动态内容经转义渲染。
 - v0.9 工具与元数据：SDK 新增 `verifyWebhookSignature(secret,timestamp,rawBody,signature)`、`exportAuditCsv` 与全部 Webhook 方法，站点方法支持 tags；CLI 新增 `publish --tags`、`sites --tag`、`update --tags/--clear-tags`、`audit [--action --subject --limit --csv --out --json]` 与 `webhook list|create|update|delete|rotate-secret|test|deliveries|retry`；`/v1/meta` 版本 `0.9.0`，capabilities 增补 `sites.tags` / `webhooks.events` / `webhooks.deliveries` / `audit.export` / `admin_console` 共 31 项，顶层新增 `webhookEvents`，limits 增补 `maxTags:10` / `maxWebhooks:20` / `maxWebhookEvents:20` / `webhookMaxAttempts:5` / `webhookTimeoutMs:5000` / `webhookDeliveryRetentionDays:30`。
+- v0.10 作用域 API 令牌：新增表 `pages_api_tokens` 与接口 `GET/POST /v1/tokens`、`GET/DELETE /v1/tokens/<id>`、`POST /v1/tokens/<id>/rotate`；创建请求 `{name, scopes, ttl_hours?}`，返回一次性 `token`（`fda_` 前缀 24 字节随机串）与 `hint`（末 6 位），列表/详情/审计不回显明文或哈希；作用域集合 `sites:read`、`sites:write`、`shares:read`、`shares:write`、`analytics:read`、`audit:read`、`reports:manage`、`webhooks:manage`、`admin`（含 `admin` 时归一为 `["admin"]`，可管理令牌/配额/GC/未知管理路由）；`/v1/meta` 与 `/v1/stats` 任意有效令牌可读，其余管理路由按集中映射校验（`/v1/publish` 需 `sites:write`+`shares:write`，站点部署令牌管理需 `sites:write`，未知 `/v1/*` 默认要求 `admin`）；无效/过期/撤销返回 401 `unauthorized`，作用域不足返回 403 `forbidden`，已撤销令牌不可轮换（409 `token_revoked`），撤销幂等（`alreadyRevoked`）；活跃令牌数受 `PAGES_MAX_API_TOKENS`（默认 50）限制（429 `token_limit`）；轮换替换哈希但保留原到期时间；审计 `api_token.create/rotate/revoke`（不含明文）。
+- v0.10 Owner 级配额：新增表 `pages_owner_quotas` 与 `GET /v1/quotas`、`GET/PUT/DELETE /v1/quotas/<owner>`（需 `admin` 作用域）；`PUT` 接受 `max_sites`、`max_total_bytes`、`max_shares`（整数 ≥0 或 `null` 清除；省略字段保留原值；每次至少提供一个），返回配额与实时 `usage {sites, bytes, shares, activeShares}`（`bytes` 为活跃站点全部版本/legacy 体积之和，`activeShares` 未撤销且未过期）；`DELETE` 幂等；`owner` 为空不受 owner 配额约束，默认只受全局限制；在站点上传、站点新版本/部署令牌部署、一次性发布（站点+分享）、克隆、创建分享、站点 `PATCH` 转移 `owner` 时强制校验，超限返回 429 `quota_exceeded`（消息区分 owner site/storage/active share quota）；审计 `owner_quota.set/delete`。
+- v0.10 站点清单 CSV 导出：`GET /v1/sites/export.csv`（需 `sites:read`）支持 `GET /v1/sites` 的过滤与排序参数（`q`/`tag`/`owner`/`project_id`/`task_id`/`source`/`sort`），返回 `text/csv; charset=utf-8`、附件 `fd-pages-sites-YYYY-MM-DD.csv`、`Cache-Control: no-store`，表头 `id,name,owner,project_id,task_id,source,tags,created_at,expires_at,expired,current_version,bytes,files,versions,shares,active_shares`（tags 以 `;` 连接，字段按 RFC4180 转义）；非法 `tag` 400 `invalid_tags`、非法 `sort` 400 `invalid_sort`。
+- v0.10 管理控制台扩展：`/admin` 新增「API 令牌」面板（创建/轮换/撤销，明文仅显示一次）与「Owner 配额」面板（列表展示配额与实时用量、载入编辑、保存、清除），站点面板新增按当前搜索/标签/排序条件的「导出 CSV」按钮；仍为无业务数据、无内嵌 Token 的公开壳，动态内容全量转义。
+- v0.10 工具与元数据：SDK 新增 `exportSitesCsv`、`listApiTokens/createApiToken/getApiToken/rotateApiToken/revokeApiToken` 与 `listOwnerQuotas/getOwnerQuota/setOwnerQuota/deleteOwnerQuota`；CLI 新增 `sites --csv [--out FILE]`、`tokens list|create|get|rotate|revoke`、`quotas list|get|set|delete`；`/v1/meta` 版本 `0.10.0`，capabilities 增补 `api_tokens` / `quotas.owner` / `sites.export_csv` 共 34 项，limits 增补 `maxApiTokens:50` / `apiTokenMaxTtlHours:8760`。
 
 ## 环境变量
 
@@ -86,10 +91,12 @@
 | `PAGES_WEBHOOK_RETRY_BASE_MS` | 否 | `2000` | Webhook 重试退避基数（毫秒，`base * 2^(attempt-1)`，上限 1 小时） |
 | `PAGES_WEBHOOK_INTERVAL_MS` | 否 | `15000` | Webhook 投递 worker 轮询间隔（毫秒）；`0` 关闭周期轮询（仍可手动重试触发） |
 | `PAGES_WEBHOOK_DELIVERY_RETENTION_DAYS` | 否 | `30` | 已结束 Webhook 投递记录保留天数，GC 清理更早数据 |
+| `PAGES_MAX_API_TOKENS` | 否 | `50` | 活跃（未撤销且未过期）作用域 API 令牌数量上限 |
+| `PAGES_API_TOKEN_MAX_TTL_HOURS` | 否 | `8760` | 创建 API 令牌时可选 `ttl_hours` 的最大值（默认 365 天） |
 
 ## API
 
-管理接口均需 `Authorization: Bearer $PAGES_API_TOKEN`。
+管理接口均需 `Authorization: Bearer $PAGES_API_TOKEN`（根令牌，全权）或具有对应作用域的有效 API 令牌（见 v0.10）。
 
 > 生产环境建议从集群内调用管理 API（`http://fd-pages.fd-prod.svc.cluster.local`）；公网入口 `pages.finddatatech.cloud` 的雷池 WAF 会拦截二进制 zip 上传（403），这是预期防护，公网只开放分享页与 `/v1/reports`。
 
@@ -389,6 +396,40 @@ open "https://pages.finddatatech.cloud/admin"
 - Webhook 重试：失败按 `PAGES_WEBHOOK_RETRY_BASE_MS * 2^(attempt-1)`（上限 1 小时）退避，超过 `PAGES_WEBHOOK_MAX_ATTEMPTS` 后置 `failed`；Webhook 被禁用/删除时将待处理投递标记 `failed`（禁用不计 attempt），已成功投递不可重试（409 `delivery_already_succeeded`）；禁用状态测试返回 409 `webhook_disabled`；审计记录 `webhook.create/update/delete/test/rotate_secret/delivery.retry`（不含 secret）。
 - `/admin` 页面响应 `Cache-Control: no-store`，CSP 为 `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'`；Token 仅保存在浏览器 `sessionStorage`。
 
+### 作用域 API 令牌、Owner 配额与站点清单导出（v0.10）
+
+```bash
+# 管理 API 令牌（需根令牌或 admin 作用域；token 明文只在创建/轮换响应出现一次）
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/tokens" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"facet-publisher","scopes":["sites:write","shares:write"],"ttl_hours":720}'
+# 201 {"token":{"id":"tok_...","name":"facet-publisher","hint":"...","scopes":["sites:write","shares:write"],"active":true,"expiresAt":"...","lastUsedAt":null,"revokedAt":null,"token":"fda_..."}}
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/tokens" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/tokens/<tokenId>/rotate" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/tokens/<tokenId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
+# 作用域令牌调用：只读令牌不能写，403 forbidden；无效/过期/已撤销 401 unauthorized
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites" -H "Authorization: Bearer fda_..."
+
+# Owner 配额（需 admin 作用域；字段可传整数或 null，省略字段保留原值）
+curl -sS -X PUT "http://fd-pages.fd-prod.svc.cluster.local/v1/quotas/tenant-1" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"max_sites":20,"max_total_bytes":524288000,"max_shares":50}'
+# 200 {"quota":{"owner":"tenant-1","maxSites":20,"maxTotalBytes":524288000,"maxShares":50,"updatedAt":"..."},"usage":{"sites":0,"bytes":0,"shares":0,"activeShares":0}}
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/quotas" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/quotas/tenant-1" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/quotas/tenant-1" -H "Authorization: Bearer $PAGES_API_TOKEN"
+# 清除单项限制：PUT {"max_sites":null}（其余字段保留）
+
+# 站点清单 CSV：支持 q/tag/owner/project_id/task_id/source/sort，字段 RFC4180 转义
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/export.csv?owner=tenant-1&tag=erp&sort=name" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -o fd-pages-sites.csv
+```
+
+- **作用域映射**（`src/api-tokens.js` 集中定义）：`/v1/meta`、`/v1/stats` 任意有效令牌可读；`/v1/tokens*`、`/v1/quotas*`、`/v1/gc` 与未知管理路由需 `admin`；站点读/写（列表、预检、详情、版本列表/激活/删除、导出、diff、创建/更新/删除/克隆、批量、部署令牌管理）分别需 `sites:read`/`sites:write`；分享读/写（全局分享、站点分享创建/修改/撤销/轮换、分享批量操作）分别需 `shares:read`/`shares:write`（`/v1/publish` 同时需 `sites:write` 与 `shares:write`）；流量分析、审计、举报处置、Webhook 分别需 `analytics:read`、`audit:read`、`reports:manage`、`webhooks:manage`。
+- **Owner 配额执行点**：上传新站点、上传新版本/部署令牌部署、一次性发布 `POST /v1/publish`、克隆站点、创建分享、`PATCH /v1/sites/<id>` 修改 `owner` 均会校验目标 owner 的站点数/存储字节/有效分享数；有效分享数仅统计未撤销且未过期分享，撤销/过期后释放额度；`owner` 为空跳过 owner 配额。`usage.bytes` 统计该 owner 活跃站点全部保留版本（含 legacy 站点）的体积之和。
+- **CSV 列**：`id,name,owner,project_id,task_id,source,tags,created_at,expires_at,expired,current_version,bytes,files,versions,shares,active_shares`；`tags` 以 `;` 连接，`expired` 为 `true|false`，`versions`/`shares`/`active_shares` 为站点的版本数、总分享数、当前有效分享数。
+- **管理控制台**：`/admin` 的「API 令牌」面板可创建/轮换/撤销令牌（明文仅显示一次），「Owner 配额」面板展示配额与实时用量并支持载入编辑/保存/清除，站点面板的「导出 CSV」按当前筛选条件下载清单。
+
 ### 举报与处置
 
 ```bash
@@ -501,6 +542,15 @@ node bin/fd-pages.js webhook retry <webhookId> <deliveryId>
 node bin/fd-pages.js webhook rotate-secret <webhookId>
 node bin/fd-pages.js webhook update <webhookId> --disable
 node bin/fd-pages.js webhook delete <webhookId>
+node bin/fd-pages.js sites --owner tenant-1 --csv --out sites.csv
+node bin/fd-pages.js tokens create ci-reader --scopes sites:read --ttl-hours 24 --json
+node bin/fd-pages.js tokens list
+node bin/fd-pages.js tokens rotate <tokenId>
+node bin/fd-pages.js tokens revoke <tokenId>
+node bin/fd-pages.js quotas set tenant-1 --max-sites 20 --max-bytes 524288000 --max-shares 50 --json
+node bin/fd-pages.js quotas get tenant-1
+node bin/fd-pages.js quotas list
+node bin/fd-pages.js quotas delete tenant-1
 node bin/fd-pages.js revoke <siteId> <shareId>
 node bin/fd-pages.js delete <siteId>
 node bin/fd-pages.js meta
@@ -523,10 +573,12 @@ node bin/fd-pages.js meta
 
 ```bash
 npm ci
-npm test                      # 59 pass + 1 skip（MemoryStore + HTTP 全链路 + CLI；PG 集成测试需 TEST_DATABASE_URL）
+npm test                      # 65 pass + 1 skip（MemoryStore + HTTP 全链路 + CLI；PG 集成测试需 TEST_DATABASE_URL）
 # 可选：真实 PG 的 PgStore 集成测试 + 旧表结构迁移测试（会 DROP 目标库里的 pages_* 表）
 TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node --test test/pg-store.test.js
 ```
+
+v0.10.0 本地验证：`npm test` 65 pass + 1 skip（含新增 `test/iteration10.test.js` 5 项：作用域映射/归一化/fail-closed；API 令牌创建/作用域隔离/仅返回一次明文/列表不回显/过期/轮换/撤销/审计无 secret/上限；owner 配额在站点数、存储字节、有效分享数、publish、clone、owner 转移上的强制校验与配额合并/清除/幂等删除；站点 CSV 列/转义/过滤/响应头/SDK/作用域权限/管理台 inline script 语法检查；`test/cli.test.js` 新增 v0.10 CLI 测试覆盖 `sites --csv`、`tokens` 与 `quotas` 子命令）；真实 PG 的 `PgStore` 新增 `pages_api_tokens`/`pages_owner_quotas` 建表、令牌 CRUD/轮换/触摸/撤销、owner 用量汇总（versions+activeShares）与配额 CRUD 全部通过（临时库 `fd_pages_test` 用完已删除）。`test/pg-store.test.js` 单跑在设置 `TEST_DATABASE_URL` 时为 1 pass。
 
 v0.9.0 本地验证：`npm test` 59 pass + 1 skip（含新增 `test/iteration9.test.js` 5 项：站点标签上传/PATCH/过滤/搜索/批量 `set_tags`/clone/校验/SDK；审计 CSV 表头/RFC4180 转义/过滤/SDK/错误码；Webhook CRUD、全生命周期事件、HMAC 验签、投递记录、secret 轮换与删除级联；失败重试/耗尽/手动重试/禁用/配额/GC 清理；`/admin` 页面头/CSP/无 Token 嵌入/meta 31 项 capabilities/stats/新环境变量；`test/cli.test.js` 新增 v0.9 CLI 测试覆盖 tags、audit CSV 与 webhook 子命令及真实本地接收器验签）；真实 PG 的 `PgStore` CRUD、`tags` JSONB 列/GIN 索引与过滤/搜索、v0.2 旧表原地迁移补列、`pages_webhooks`/`pages_webhook_deliveries` 建表级联、CRUD、due 查询、更新、保留期清理与 `listAudit maxLimit` 均通过（临时库 `fd_pages_test` 用完已删除）。`test/pg-store.test.js` 单跑在设置 `TEST_DATABASE_URL` 时为 1 pass。
 
