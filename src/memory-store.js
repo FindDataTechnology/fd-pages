@@ -51,6 +51,15 @@ export class MemoryStore {
       .filter((s) => (!filters.projectId || s.projectId === filters.projectId))
       .filter((s) => (!filters.taskId || s.taskId === filters.taskId))
       .filter((s) => (!filters.source || s.source === filters.source))
+      .filter((s) => {
+        if (!filters.q || !String(filters.q).trim()) return true;
+        const needle = String(filters.q).trim().toLowerCase();
+        const haystack = [s.name, s.id, s.owner, s.projectId, s.taskId, s.source]
+          .filter(Boolean)
+          .join('\n')
+          .toLowerCase();
+        return haystack.includes(needle);
+      })
       .sort((a, b) => b.createdAt - a.createdAt)
       .map((s) => ({ ...s }));
   }
@@ -255,6 +264,17 @@ export class MemoryStore {
       if (row.slug) this.sharesBySlug.delete(row.slug);
       row.slug = nextSlug;
       if (nextSlug) this.sharesBySlug.set(nextSlug, row.id);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'token')) {
+      const nextToken = patch.token;
+      if (nextToken && nextToken !== row.token && this.sharesByToken.has(nextToken)) {
+        const err = new Error('token is already used by another share');
+        err.code = 'token_taken';
+        throw err;
+      }
+      if (row.token) this.sharesByToken.delete(row.token);
+      row.token = nextToken;
+      if (nextToken) this.sharesByToken.set(nextToken, row.id);
     }
     for (const key of ['label', 'expiresAt', 'accessCodeHash', 'maxViews']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = patch[key];

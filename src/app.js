@@ -19,6 +19,7 @@ import { hashAccessCode, parseCookies, safeEqual, unlockCookie, verifyAccessCode
 import { createGcRunner } from './gc.js';
 import { extractZip, ZipError } from './zip.js';
 import { buildStoredZip } from './zip-export.js';
+import QRCode from 'qrcode';
 import {
   contentTypeFor,
   injectBadge,
@@ -560,14 +561,15 @@ export function createApp({ store, config, logger = console }) {
 
   const gc = createGcRunner({ store, config, sitesDir, tmpDir, logger, audit });
 
-  async function receiveZip(req) {
+  async function receiveUpload(req) {
     const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-    const allowed = new Set(['application/zip', 'application/x-zip-compressed', 'application/octet-stream']);
-    if (!allowed.has(contentType)) {
+    const allowedZip = new Set(['application/zip', 'application/x-zip-compressed', 'application/octet-stream']);
+    const isHtml = contentType === 'text/html';
+    if (!isHtml && !allowedZip.has(contentType)) {
       throw new HttpError(
         415,
         'unsupported_media_type',
-        'upload a zip archive with Content-Type: application/zip',
+        'upload a zip archive (application/zip) or a single HTML document (text/html)',
       );
     }
     const ip = clientIp(req, config);
@@ -576,6 +578,30 @@ export function createApp({ store, config, logger = console }) {
     }
 
     await ensureDirs();
+    if (isHtml) {
+      const tmpBase = path.join(tmpDir, `html-${crypto.randomBytes(8).toString('hex')}`);
+      const stageDir = path.join(tmpBase, 'site');
+      const indexFile = path.join(stageDir, 'index.html');
+      try {
+        await fsp.mkdir(stageDir, { recursive: true });
+        const maxBytes = Math.min(config.maxSiteBytes, config.maxFileBytes);
+        const { size, sha256 } = await saveBodyToFile(req, indexFile, maxBytes);
+        if (size === 0) throw new HttpError(400, 'empty_site', 'uploaded HTML document is empty');
+        return {
+          stageDir,
+          sha256,
+          fileCount: 1,
+          totalBytes: size,
+          async cleanup() {
+            await fsp.rm(tmpBase, { recursive: true, force: true }).catch(() => {});
+          },
+        };
+      } catch (err) {
+        await fsp.rm(tmpBase, { recursive: true, force: true }).catch(() => {});
+        throw err;
+      }
+    }
+
     const tmpZip = path.join(tmpDir, `upload-${crypto.randomBytes(8).toString('hex')}.zip`);
     let extracted = null;
     try {
@@ -624,7 +650,7 @@ export function createApp({ store, config, logger = console }) {
     if (!name) name = 'untitled';
     const spa = ['1', 'true'].includes(String(url.searchParams.get('spa') || '').toLowerCase());
     const meta = parseSiteMeta(url.searchParams);
-    const upload = await receiveZip(req);
+    const upload = await receiveUpload(req);
     const siteId = newSiteId();
     try {
       const usageAfter = await store.getUsage();
@@ -695,7 +721,7 @@ export function createApp({ store, config, logger = console }) {
     const rawSpa = url.searchParams.get('spa');
     const spaProvided = rawSpa !== null && rawSpa !== '';
     const spa = spaProvided ? ['1', 'true'].includes(rawSpa.toLowerCase()) : site.spa;
-    const upload = await receiveZip(req);
+    const upload = await receiveUpload(req);
     let committedDir = null;
     let versionRow = null;
     let versionNumber = null;
@@ -991,6 +1017,33 @@ export function createApp({ store, config, logger = console }) {
     if (!share || share.revokedAt || (share.expiresAt && new Date(share.expiresAt).getTime() <= now)) {
       return sendHtml(res, 404, notFoundHtml());
     }
+    if (tail === 'qr.svg') {
+      const qrUrl = new URL(req.url || pathname, 'http://localhost');
+      const rawSize = qrUrl.searchParams.get('size');
+      let size = 240;
+      if (rawSize !== null && rawSize !== '') {
+        if (!/^\d+$/.test(rawSize) || Number(rawSize) < 96 || Number(rawSize) > 1024) {
+          throw new HttpError(400, 'invalid_size', 'size must be an integer between 96 and 1024');
+        }
+        size = Number(rawSize);
+      }
+      const canonical = shareUrl(config, share.token, share.slug);
+      const svg = await QRCode.toString(canonical, {
+        type: 'svg',
+        width: size,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+      });
+      const body = Buffer.from(svg);
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'image/svg+xml; charset=utf-8',
+        'Content-Disposition': `inline; filename="${share.slug || share.id}-qr.svg"`,
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(method === 'HEAD' ? undefined : body);
+    }
     const protectedShare = Boolean(share.accessCodeHash);
     if (protectedShare) {
       const cookies = parseCookies(req.headers.cookie);
@@ -1163,11 +1216,16 @@ export function createApp({ store, config, logger = console }) {
           'sites.versions',
           'sites.export',
           'shares.slug',
+          'shares.qr',
+          'shares.rotate_token',
           'shares.max_views',
           'shares.access_code',
           'shares.batch',
           'shares.analytics',
           'shares.search',
+          'sites.clone',
+          'sites.search',
+          'upload.html',
           'unlock.json',
           'range',
         ],
@@ -1185,22 +1243,38 @@ export function createApp({ store, config, logger = console }) {
     if (pathname === '/v1/publish' && method === 'POST') return handlePublish(req, res, url);
     if (pathname === '/v1/sites' && method === 'POST') return handleUpload(req, res, url);
     if (pathname === '/v1/sites' && method === 'GET') {
+      const rawSort = (url.searchParams.get('sort') || 'created').toLowerCase();
+      if (!['created', 'name', 'bytes', 'files'].includes(rawSort)) {
+        throw new HttpError(400, 'invalid_sort', 'sort must be one of created, name, bytes, files');
+      }
+      const q = (url.searchParams.get('q') || '').trim().slice(0, 100);
+      const { limit, offset } = parsePagination(url);
       const filters = {
         owner: url.searchParams.get('owner') || '',
         projectId: url.searchParams.get('project_id') || '',
         taskId: url.searchParams.get('task_id') || '',
         source: url.searchParams.get('source') || '',
+        q,
       };
       const sites = await store.listSites(filters);
+      const createdAt = (s) => new Date(s.createdAt || 0).getTime();
+      sites.sort((a, b) => {
+        if (rawSort === 'name') return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+        if (rawSort === 'bytes') return (b.totalBytes - a.totalBytes) || createdAt(b) - createdAt(a) || b.id.localeCompare(a.id);
+        if (rawSort === 'files') return (b.fileCount - a.fileCount) || createdAt(b) - createdAt(a) || b.id.localeCompare(a.id);
+        return createdAt(b) - createdAt(a) || b.id.localeCompare(a.id);
+      });
+      const total = sites.length;
+      const page = sites.slice(offset, offset + limit);
       const out = [];
-      for (const s of sites) {
+      for (const s of page) {
         const shares = await store.listShares(s.id);
         out.push({
           ...serializeSite(s),
           shares: shares.filter((sh) => !sh.revokedAt).map((sh) => shareView(config, sh)),
         });
       }
-      return sendJson(res, 200, { sites: out });
+      return sendJson(res, 200, { sites: out, total, limit, offset, sort: rawSort, q });
     }
     if (pathname === '/v1/shares' && method === 'GET') {
       const rawStatus = url.searchParams.get('status');
@@ -1387,6 +1461,74 @@ export function createApp({ store, config, logger = console }) {
       return sendJson(res, 200, { ok: true, result });
     }
 
+    const cloneMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/clone$/.exec(pathname);
+    if (cloneMatch && method === 'POST') {
+      const source = await store.getSite(cloneMatch[1]);
+      if (!source) return sendError(res, 404, 'site_not_found', 'site not found');
+      const body = await readJsonBody(req, 4096);
+      let name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+      if (!name) name = `${source.name} copy`.slice(0, 120);
+      const usage = await store.getUsage();
+      if (usage.sites >= config.maxSites) {
+        throw new HttpError(429, 'quota_exceeded', 'site count quota exceeded');
+      }
+      if (usage.bytes + Number(source.totalBytes || 0) > config.maxTotalBytes) {
+        throw new HttpError(429, 'quota_exceeded', 'site storage quota exceeded');
+      }
+      const sourceDir = siteContentDir(sitesDir, source);
+      try {
+        const st = await fsp.stat(sourceDir);
+        if (!st.isDirectory()) throw new Error('not a directory');
+      } catch {
+        return sendError(res, 409, 'site_files_missing', 'source site files are missing');
+      }
+      const sourceVersion = Number(source.currentVersion || 0);
+      const newId = newSiteId();
+      const finalDir = siteVersionDir(sitesDir, newId, 1);
+      let row = null;
+      try {
+        await fsp.mkdir(path.dirname(finalDir), { recursive: true });
+        await fsp.cp(sourceDir, finalDir, { recursive: true });
+        row = await store.createSite({
+          id: newId,
+          name,
+          sha256: source.sha256,
+          fileCount: source.fileCount,
+          totalBytes: source.totalBytes,
+          spa: Boolean(source.spa),
+          currentVersion: 1,
+          owner: source.owner || '',
+          projectId: source.projectId || '',
+          taskId: source.taskId || '',
+          source: source.source || '',
+        });
+        await store.createSiteVersion({
+          id: newVersionId(),
+          siteId: newId,
+          version: 1,
+          sha256: source.sha256,
+          fileCount: source.fileCount,
+          totalBytes: source.totalBytes,
+          note: `cloned from ${source.id}@v${sourceVersion}`,
+        });
+      } catch (err) {
+        if (row) await store.deleteSite(newId).catch(() => {});
+        await fsp.rm(path.join(sitesDir, newId), { recursive: true, force: true }).catch(() => {});
+        throw err;
+      }
+      await audit('site.clone', 'site', newId, {
+        sourceSiteId: source.id,
+        sourceVersion,
+        name,
+        fileCount: source.fileCount,
+        totalBytes: source.totalBytes,
+      });
+      return sendJson(res, 201, {
+        site: serializeSite(row),
+        source: { siteId: source.id, version: sourceVersion },
+      });
+    }
+
     const exportMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/export$/.exec(pathname);
     if (exportMatch && method === 'GET') {
       const site = await store.getSite(exportMatch[1]);
@@ -1571,6 +1713,31 @@ export function createApp({ store, config, logger = console }) {
         maxViews,
       });
       return sendJson(res, 201, { share: shareView(config, row) });
+    }
+
+    const rotateTokenMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/shares\/([A-Za-z0-9_]+)\/rotate-token$/.exec(pathname);
+    if (rotateTokenMatch && method === 'POST') {
+      const existing = await store.getShareById(rotateTokenMatch[2]);
+      if (!existing || existing.siteId !== rotateTokenMatch[1]) {
+        return sendError(res, 404, 'share_not_found', 'share not found');
+      }
+      if (existing.revokedAt) return sendError(res, 409, 'share_revoked', 'revoked share cannot be rotated');
+      let row;
+      try {
+        row = await store.updateShare(existing.siteId, existing.id, { token: newShareToken() });
+      } catch (err) {
+        if (err && err.code === 'token_taken') {
+          throw new HttpError(409, 'token_taken', 'generated token collided, retry the request');
+        }
+        throw err;
+      }
+      if (!row) return sendError(res, 404, 'share_not_found', 'share not found');
+      await audit('share.rotate_token', 'share', row.id, {
+        siteId: row.siteId,
+        slug: row.slug || null,
+        hadSlug: Boolean(row.slug),
+      });
+      return sendJson(res, 200, { share: shareView(config, row) });
     }
 
     const shareMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/shares\/([A-Za-z0-9_]+)$/.exec(pathname);

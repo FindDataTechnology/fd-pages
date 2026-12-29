@@ -116,6 +116,11 @@ function mapShareWriteError(err) {
     out.code = 'slug_taken';
     return out;
   }
+  if (err && err.code === '23505' && /token/i.test(`${err.constraint || ''} ${err.detail || ''}`)) {
+    const out = new Error('token is already used by another share');
+    out.code = 'token_taken';
+    return out;
+  }
   return err;
 }
 
@@ -188,9 +193,17 @@ export class PgStore {
         where.push(`${col} = $${params.length}`);
       }
     }
+    if (filters.q && String(filters.q).trim()) {
+      params.push(`%${escapeLike(String(filters.q).trim())}%`);
+      const p = `$${params.length}`;
+      where.push(
+        `(name ILIKE ${p} ESCAPE '\\' OR id ILIKE ${p} ESCAPE '\\' OR owner ILIKE ${p} ESCAPE '\\'
+          OR project_id ILIKE ${p} ESCAPE '\\' OR task_id ILIKE ${p} ESCAPE '\\' OR source ILIKE ${p} ESCAPE '\\')`,
+      );
+    }
     const { rows } = await this.pool.query(
       `SELECT ${SITE_COLS} FROM pages_sites WHERE ${where.join(' AND ')}
-       ORDER BY created_at DESC LIMIT 200`,
+       ORDER BY created_at DESC, id DESC`,
       params,
     );
     return rows;
@@ -388,6 +401,7 @@ export class PgStore {
     const cols = {
       label: 'label',
       slug: 'slug',
+      token: 'token',
       expiresAt: 'expires_at',
       accessCodeHash: 'access_code_hash',
       maxViews: 'max_views',

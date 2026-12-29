@@ -88,8 +88,33 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    listSites({ owner, projectId, taskId, source } = {}) {
-      return request(`/v1/sites${buildQuery({ owner, project_id: projectId, task_id: taskId, source })}`);
+    uploadHtmlSite(html, options = {}) {
+      return request(`/v1/sites${siteQuery(options)}`, {
+        method: 'POST',
+        body: html,
+        contentType: 'text/html; charset=utf-8',
+      });
+    },
+
+    publishHtml(html, options = {}) {
+      return request(`/v1/publish${siteQuery(options)}`, {
+        method: 'POST',
+        body: html,
+        contentType: 'text/html; charset=utf-8',
+      });
+    },
+
+    listSites({ owner, projectId, taskId, source, q, sort, limit, offset } = {}) {
+      return request(`/v1/sites${buildQuery({
+        owner,
+        project_id: projectId,
+        task_id: taskId,
+        source,
+        q,
+        sort,
+        limit,
+        offset,
+      })}`);
     },
 
     getSite(siteId) {
@@ -112,6 +137,16 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return request(`/v1/sites/${encodeURIComponent(siteId)}`, { method: 'DELETE' });
     },
 
+    cloneSite(siteId, { name } = {}) {
+      const body = {};
+      if (name !== undefined) body.name = name;
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/clone`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+        contentType: 'application/json',
+      });
+    },
+
     uploadVersion(siteId, zip, { note, spa } = {}) {
       return request(`/v1/sites/${encodeURIComponent(siteId)}/versions${buildQuery({
         note,
@@ -120,6 +155,17 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
         method: 'POST',
         body: zip,
         contentType: 'application/zip',
+      });
+    },
+
+    uploadHtmlVersion(siteId, html, { note, spa } = {}) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/versions${buildQuery({
+        note,
+        spa: spa === undefined ? undefined : (spa ? '1' : '0'),
+      })}`, {
+        method: 'POST',
+        body: html,
+        contentType: 'text/html; charset=utf-8',
       });
     },
 
@@ -216,6 +262,14 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
         );
       }
       return Buffer.from(await res.arrayBuffer());
+    },
+
+    rotateShareToken(siteId, shareId) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(shareId)}/rotate-token`, {
+        method: 'POST',
+        body: '{}',
+        contentType: 'application/json',
+      });
     },
 
     meta() {

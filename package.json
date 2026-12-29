@@ -1,6 +1,6 @@
 {
   "name": "fd-pages",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "description": "Controlled sharing of user-built pages under pages.finddatatech.cloud",
   "type": "module",
@@ -13,6 +13,10 @@
   },
   "dependencies": {
     "pg": "^8.16.3",
+    "qrcode": "^1.5.4",
     "yauzl": "^3.2.0"
+  },
+  "bin": {
+    "fd-pages": "bin/fd-pages.js"
   }
 }

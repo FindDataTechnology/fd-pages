@@ -458,6 +458,67 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     assert.equal(await store.getShareBySlug('v5-shop-renamed'), null);
     assert.equal((await store.listAllShares({})).total, 0);
 
+    // v0.6: site listing q search/escaping and share token rotation.
+    await store.createSite({
+      id: 'sit_v6a',
+      name: 'V6 Alpha Site',
+      sha256: '7'.repeat(64),
+      fileCount: 2,
+      totalBytes: 20,
+      owner: 'v6-team-a',
+      projectId: 'v6-proj-a',
+      taskId: 'v6-task-a',
+      source: 'v6-source-a',
+    });
+    await store.createSite({
+      id: 'sit_v6b',
+      name: 'V6 Beta Site',
+      sha256: '8'.repeat(64),
+      fileCount: 1,
+      totalBytes: 10,
+      owner: 'v6-team-b',
+      projectId: 'v6-proj-b',
+      taskId: 'v6-task-b',
+      source: 'v6-source-b',
+    });
+    assert.equal((await store.listSites({ q: 'v6 alpha' })).length, 1);
+    assert.equal((await store.listSites({ q: 'V6-TEAM-A' }))[0].id, 'sit_v6a');
+    assert.equal((await store.listSites({ q: 'v6-proj-b' }))[0].id, 'sit_v6b');
+    assert.equal((await store.listSites({ q: 'v6-task-a' }))[0].id, 'sit_v6a');
+    assert.equal((await store.listSites({ q: 'v6-source-b' }))[0].id, 'sit_v6b');
+    assert.equal((await store.listSites({ q: '%' })).length, 0);
+    assert.equal((await store.listSites({ owner: 'v6-team-a', q: 'beta' })).length, 0);
+    assert.equal((await store.listSites({ owner: 'v6-team-a' })).length, 1);
+
+    const v6ShareA = await store.createShare({
+      id: 'sh_v6a',
+      siteId: 'sit_v6a',
+      token: 'tok_v6a_abcdefghijklmnopqr',
+      label: 'V6 A',
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const v6ShareB = await store.createShare({
+      id: 'sh_v6b',
+      siteId: 'sit_v6b',
+      token: 'tok_v6b_abcdefghijklmnopqr',
+      label: 'V6 B',
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const v6Rotated = await store.updateShare('sit_v6a', 'sh_v6a', { token: 'tok_v6a_rotated_abcdefghij' });
+    assert.equal(v6Rotated.token, 'tok_v6a_rotated_abcdefghij');
+    assert.equal(await store.getShareByToken(v6ShareA.token), null);
+    assert.equal((await store.getShareByToken('tok_v6a_rotated_abcdefghij')).id, 'sh_v6a');
+    let v6TokenErr = null;
+    try {
+      await store.updateShare('sit_v6a', 'sh_v6a', { token: v6ShareB.token });
+    } catch (e) {
+      v6TokenErr = e;
+    }
+    assert.equal(v6TokenErr?.code, 'token_taken');
+    assert.equal((await store.getShareById('sh_v6a')).token, 'tok_v6a_rotated_abcdefghij');
+    await store.deleteSite('sit_v6a');
+    await store.deleteSite('sit_v6b');
+
     // v0.2 -> v0.5 schema migration: an existing v0.2 database (no
     // current_version / access_code_hash / max_views / slug / versions / daily
     // views) migrates in place and keeps legacy rows readable with currentVersion=0.
