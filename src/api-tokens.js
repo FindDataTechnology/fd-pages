@@ -56,6 +56,7 @@ export function requiredScopesFor(method, pathname) {
   if (pathname === '/v1/sites/preflight') return ['sites:read'];
   if (pathname === '/v1/sites/batch') return ['sites:write'];
   if (pathname === '/v1/sites/export.csv') return ['sites:read'];
+  if (pathname === '/v1/sites/restore') return ['sites:write'];
   if (pathname === '/v1/shares') return ['shares:read'];
   if (pathname === '/v1/shares/export.csv') return ['shares:read'];
   if (pathname === '/v1/shares/batch') return ['shares:write'];
@@ -64,7 +65,7 @@ export function requiredScopesFor(method, pathname) {
     const rest = pathname.slice(`/v1/sites/${sitePart[1]}`.length);
     if (rest === '' || rest === '/') return m === 'GET' ? ['sites:read'] : ['sites:write'];
     if (rest === '/clone') return ['sites:write'];
-    if (rest === '/export' || rest === '/diff' || rest === '/manifest' || rest === '/versions' || /^\/versions\/\d+$/.test(rest)) {
+    if (rest === '/export' || rest === '/backup' || rest === '/diff' || rest === '/manifest' || rest === '/versions' || /^\/versions\/\d+$/.test(rest)) {
       return m === 'GET' ? ['sites:read'] : ['sites:write'];
     }
     if (rest.startsWith('/deploy-tokens')) return ['sites:write'];

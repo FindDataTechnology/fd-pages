@@ -502,6 +502,36 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return Buffer.from(await res.arrayBuffer());
     },
 
+    async exportSiteBackup(siteId) {
+      const res = await fetchImpl(`${base}/v1/sites/${encodeURIComponent(siteId)}/backup`, {
+        headers: authHeaders,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = null;
+        }
+        throw new PagesApiError(
+          res.status,
+          data?.error?.code || `http_${res.status}`,
+          data?.error?.message || text || res.statusText,
+        );
+      }
+      return Buffer.from(await res.arrayBuffer());
+    },
+
+    restoreSiteBackup(zip, { name, rename, owner, base64 = false } = {}) {
+      const query = buildQuery({
+        name,
+        rename: rename === undefined ? undefined : (rename ? '1' : '0'),
+        owner,
+      });
+      return sendUpload(`/v1/sites/restore${query}`, zip, 'application/zip', { base64 });
+    },
+
     cloneShare(siteId, shareId, { label, slug, ttlHours } = {}) {
       const body = {};
       if (label !== undefined) body.label = label;

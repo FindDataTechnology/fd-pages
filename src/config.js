@@ -93,6 +93,8 @@ export function loadConfig(env = process.env) {
     scanMaxFiles: intEnv(env.PAGES_SCAN_MAX_FILES, 500),
     scanMaxFileBytes: intEnv(env.PAGES_SCAN_MAX_FILE_BYTES, 1024 * 1024),
     base64UploadMaxBytes: intEnv(env.PAGES_BASE64_UPLOAD_MAX_BYTES, 25 * 1024 * 1024),
+    // v0.17: full-site backup/restore package size limit (all retained versions).
+    maxBackupBytes: intEnv(env.PAGES_MAX_BACKUP_BYTES, 512 * 1024 * 1024),
     gitFetchTimeoutMs: intEnv(env.PAGES_GIT_FETCH_TIMEOUT_MS, 30000),
     version: '0.16.0',
   };

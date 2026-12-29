@@ -305,7 +305,7 @@ test('share batch set_access, share.updated webhooks, audits, share CSV export a
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
   assert.equal(meta.version, '0.16.0');
-  assert.equal(meta.capabilities.length, 65);
+  assert.equal(meta.capabilities.length, 67);
   for (const cap of ['shares.pinned_version', 'shares.ip_allowlist', 'shares.batch_access', 'shares.export_csv']) {
     assert.ok(meta.capabilities.includes(cap), `missing capability ${cap}`);
   }
