@@ -23,6 +23,17 @@
 - 管理 API 作用域令牌、owner 隔离、只存哈希；deploy token 只存哈希；分享可撤销/过期/暂停/口令/IP 白名单。
 - 部署：镜像由 GitHub Actions 构建并同步到 ccr，部署仓 `all-services/prod/fd-pages.yaml`，ArgoCD `all-services-prod` 对账。
 
+## 2.1 主动可观测与告警（v0.20）
+
+- 应用 `/metrics` 在既有业务指标之外新增：
+  - HTTP 请求计数 `fd_pages_http_requests_total{route,status_class}` 与耗时直方图 `fd_pages_http_request_duration_seconds{route,le}`（只按有限 route 分组，不把分享 token 写进标签）。
+  - 数据盘容量 `fd_pages_data_fs_free_bytes` / `fd_pages_data_fs_total_bytes`、站点配额 `fd_pages_storage_quota_bytes`、已激活自定义域名 `fd_pages_custom_domains_active`。
+  - 定时发布积压 `fd_pages_scheduled_activations_pending` / `_overdue` / `_oldest_overdue_seconds`、Webhook 积压与失败 `fd_pages_webhook_deliveries_pending` / `_oldest_pending_seconds` / `_failed_recent_24h`。
+- 主动告警线在部署仓 `fd-infra-deploy`：`tools/host/fd-pages-alerts.py` 安装在 cheap3 `/usr/local/sbin/fd-pages-alerts.py`，cron `/etc/cron.d/fd-pages-alerts` 每 5 分钟运行一次，状态落 `/var/lib/fd-pages-alerts.state.json`，日志 `/var/log/fd-pages-alerts.log`。
+- 检查规则：公网 `/healthz`+`/readyz`、内部 NodePort `/readyz`、`/metrics` 抓取、非 system 路由 5xx 比例（近 5 分钟 ≥20 请求且 ≥5%，或绝对 ≥3 个 5xx）、管理接口 P95（近 5 分钟 ≥10 请求且 >1s）、数据盘剩余（<20% 或 <512MiB）、站点配额（≥90%）、备份心跳（>26h 或 verify/consistency 异常）、恢复演练（>8 天或失败）、定时发布逾期 >0、Webhook 待投递超过 5 分钟或 >100 条、近 24h Webhook 最终失败 >0、自定义域名边缘证书到期 ≤14 天或 active 域名无证书、GC 超过 2h5m 未完成。
+- 告警投递复用集群 `fd-prod` Secret `mattermost-alert-webhook` 的 `url`（通过受限 SA kubeconfig 读取，不落日志/仓库）；同一告警报文 30 分钟重复提醒，恢复时发一次恢复通知；指标缺失判 UNKNOWN 并保留上次 firing 状态，不伪造恢复。
+- 备份与恢复仍有独立兜底：cron 每日 `check` 校验心跳/远端最新 bundle/磁盘余量，失败也直接 POST Mattermost。
+
 ## 3. 全球访问（CDN）方案
 
 现状：所有请求回源到单点 cheap 集群（中国国内），无 CDN，境外访问延迟与可用性无保障。
@@ -101,7 +112,7 @@ cat /var/lib/fd-pages-backup-drill.last
 ## 6. 仍未自动化的部分（诚实边界）
 
 - CDN 接入、站点文件对象存储后端、多副本 Deployment/PDB、SafeLine 多活**尚未实施**（需外部账号/架构变更窗口）。
-- 备份自动化与一键恢复演练已在 v0.19 落地（见 §5）；生产原地回切切换仍需人工维护窗口。
+- 备份自动化与一键恢复演练已在 v0.19 落地（见 §5），主动可观测与告警已在 v0.20 落地（见 §2.1）；生产原地回切切换仍需人工维护窗口。
 - v0.18 自定义域名生产公共可信证书验收因 cheap3 为国内节点、未备案测试域名的跨境 ACME 链路被 reset 而挂起，等境外边缘主机到位后继续（见 §7 与 `docs/CUSTOM_DOMAINS.md`）。
 
 ## 7. 自定义域名独立边缘（v0.18 方案与回滚策略）

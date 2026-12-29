@@ -99,6 +99,6 @@ export function loadConfig(env = process.env) {
     // v0.17: full-site backup/restore package size limit (all retained versions).
     maxBackupBytes: intEnv(env.PAGES_MAX_BACKUP_BYTES, 512 * 1024 * 1024),
     gitFetchTimeoutMs: intEnv(env.PAGES_GIT_FETCH_TIMEOUT_MS, 30000),
-    version: '0.18.0',
+    version: '0.20.0',
   };
 }

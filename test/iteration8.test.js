@@ -392,7 +392,7 @@ test('v0.8 meta, limits, config env and stats', async (t) => {
   const { baseUrl } = await startTestServer(t, { analyticsRetentionDays: 45 });
   const client = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await client.meta();
-  assert.equal(meta.version, '0.18.0');
+  assert.equal(meta.version, '0.20.0');
   for (const cap of [
     'sites.redirects',
     'sites.headers',
@@ -415,7 +415,7 @@ test('v0.8 meta, limits, config env and stats', async (t) => {
     PAGES_ANALYTICS_RETENTION_DAYS: '30',
   });
   assert.equal(cfg.analyticsRetentionDays, 30);
-  assert.equal(cfg.version, '0.18.0');
+  assert.equal(cfg.version, '0.20.0');
   const cfgDefault = loadConfig({ DATABASE_URL: 'postgres://unused', PAGES_API_TOKEN: 'token' });
   assert.equal(cfgDefault.analyticsRetentionDays, 90);
 });

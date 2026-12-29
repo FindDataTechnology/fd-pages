@@ -62,7 +62,7 @@ test('share package download: allow_download, gates, pinned version, HEAD, count
   const { baseUrl, store } = await startTestServer(t, { trustProxy: true });
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
-  assert.equal(meta.version, '0.18.0');
+  assert.equal(meta.version, '0.20.0');
   assert.equal(meta.capabilities.length, 68);
   assert.ok(meta.capabilities.includes('shares.download'));
   assert.ok(meta.capabilities.includes('shares.clone'));
@@ -233,7 +233,7 @@ test('share package download: allow_download, gates, pinned version, HEAD, count
 
   // Admin console includes the new controls/labels.
   const adminHtml = await (await fetch(`${baseUrl}/admin`)).text();
-  for (const text of ['0.18.0', 'share-download', 'share-clone', '复制下载链接', '复制分享', '可下载']) {
+  for (const text of ['0.20.0', 'share-download', 'share-clone', '复制下载链接', '复制分享', '可下载']) {
     assert.ok(adminHtml.includes(text), `admin missing ${text}`);
   }
 });
@@ -488,7 +488,7 @@ test('CLI v0.14: allow-download flags, share clone, shares output and errors', a
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.18.0');
+  assert.equal(r.stdout.trim(), '0.20.0');
 
   r = await runCli(['share', 'create', siteId, '--label', 'CLI DL', '--ttl-hours', '12', '--allow-download', 'on', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);

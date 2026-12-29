@@ -41,12 +41,12 @@ test('fd-pages CLI publishes html/directory, lists, rotates, clones, exports, QR
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.18.0');
+  assert.equal(r.stdout.trim(), '0.20.0');
 
   r = await runCli(['meta', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
   const meta = JSON.parse(r.stdout);
-  assert.equal(meta.version, '0.18.0');
+  assert.equal(meta.version, '0.20.0');
   assert.ok(meta.capabilities.includes('upload.html'));
 
   const htmlPath = path.join(tmp, 'landing.html');
@@ -604,7 +604,7 @@ test('fd-pages CLI v0.11: draft version upload, manifest, suspend/resume, clone 
 
   r = await runCli(['version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.18.0');
+  assert.equal(r.stdout.trim(), '0.20.0');
 });
 
 test('fd-pages CLI v0.12: share create/update policy flags and share CSV export', async (t) => {

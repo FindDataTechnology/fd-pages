@@ -63,6 +63,7 @@ import {
   normalizeWebhookSiteIds,
 } from './webhooks.js';
 import { adminConsoleHtml } from './admin-console.js';
+import { createRequestMetrics } from './metrics.js';
 import { hashAccessCode, parseCookies, safeEqual, unlockCookie, verifyAccessCode } from './access-code.js';
 import { createGcRunner } from './gc.js';
 import { createScheduleRunner } from './schedule-runner.js';
@@ -207,7 +208,17 @@ function parseRangeHeader(header, size) {
   return { start, end };
 }
 
-function metricsText(stats, gcStatus, uptimeSeconds) {
+function routeGroupFor(pathname) {
+  if (pathname === '/healthz' || pathname === '/readyz' || pathname === '/metrics'
+    || pathname === '/' || pathname === '/index.html' || pathname === '/robots.txt') return 'system';
+  if (pathname === '/admin' || pathname === '/admin/' || pathname.startsWith('/v1/')) return 'admin';
+  if (pathname.startsWith('/deploy/')) return 'deploy';
+  if (pathname.startsWith('/p/')) return 'public';
+  if (pathname === '/report') return 'report';
+  return 'other';
+}
+
+function metricsText(stats, gcStatus, uptimeSeconds, extras = {}) {
   const lines = [];
   const metric = (name, type, help, value) => {
     lines.push(`# HELP ${name} ${help}`);
@@ -234,6 +245,17 @@ function metricsText(stats, gcStatus, uptimeSeconds) {
   metric('fd_pages_gc_deleted_shares_total', 'gauge', 'Shares deleted during the last GC run.', gcStatus?.sharesDeleted ?? 0);
   metric('fd_pages_gc_deleted_sites_total', 'gauge', 'Orphan sites deleted during the last GC run.', gcStatus?.sitesDeleted ?? 0);
   metric('fd_pages_gc_deleted_tmp_entries_total', 'gauge', 'Stale temp entries deleted during the last GC run.', gcStatus?.tmpRemoved ?? 0);
+  metric('fd_pages_scheduled_activations_pending', 'gauge', 'Active sites with a scheduled version activation pending.', stats.scheduledPending ?? 0);
+  metric('fd_pages_scheduled_activations_overdue', 'gauge', 'Scheduled activations whose activate time has passed and are still pending.', stats.scheduledOverdue ?? 0);
+  metric('fd_pages_scheduled_activations_oldest_overdue_seconds', 'gauge', 'Age in seconds of the oldest overdue scheduled activation (0 if none).', stats.scheduledOldestOverdueSeconds ?? 0);
+  metric('fd_pages_webhook_deliveries_pending', 'gauge', 'Webhook deliveries currently pending.', stats.webhookPending ?? 0);
+  metric('fd_pages_webhook_deliveries_oldest_pending_seconds', 'gauge', 'Age in seconds of the oldest pending webhook delivery (0 if none).', stats.webhookOldestPendingSeconds ?? 0);
+  metric('fd_pages_webhook_deliveries_failed_recent_24h', 'gauge', 'Webhook deliveries that reached failed status in the last 24 hours.', stats.webhookFailedRecent ?? 0);
+  metric('fd_pages_custom_domains_active', 'gauge', 'Custom domains verified and activated for HTTPS.', stats.activeDomains ?? 0);
+  metric('fd_pages_storage_quota_bytes', 'gauge', 'Configured total site storage quota in bytes.', extras.storageQuotaBytes ?? 0);
+  metric('fd_pages_data_fs_free_bytes', 'gauge', 'Free bytes on the filesystem holding the data directory (-1 if unavailable).', extras.fsFreeBytes ?? -1);
+  metric('fd_pages_data_fs_total_bytes', 'gauge', 'Total bytes on the filesystem holding the data directory (-1 if unavailable).', extras.fsTotalBytes ?? -1);
+  if (extras.requestMetrics) lines.push(...extras.requestMetrics.render());
   return `${lines.join('\n')}\n`;
 }
 
@@ -1135,6 +1157,7 @@ function unlockHtml(token, error = '', bannerText = '', next = '') {
 
 export function createApp({ store, config, logger = console, dnsResolver = dns, fetchImpl = globalThis.fetch, tlsProbe }) {
   const processStartedAt = Date.now();
+  const requestMetrics = createRequestMetrics();
   const dataDir = path.resolve(config.dataDir);
   const sitesDir = path.join(dataDir, 'sites');
   const tmpDir = path.join(dataDir, 'tmp');
@@ -5584,6 +5607,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
   async function handler(req, res) {
     const started = Date.now();
     let pathname = '/';
+    let routeGroup = 'other';
     try {
       const method = (req.method || 'GET').toUpperCase();
       let url;
@@ -5601,6 +5625,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
         if (requestHost !== platformHost) {
           const domain = await store.getActiveSiteDomainByHostname(requestHost).catch(() => null);
           if (domain) {
+            routeGroup = 'custom_domain';
             if (method !== 'GET' && method !== 'HEAD') {
               return sendError(res, 405, 'method_not_allowed', 'only GET and HEAD are supported', { Allow: 'GET, HEAD' });
             }
@@ -5609,6 +5634,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
           // v0.18: an arbitrary Host that is neither the platform hostname nor
           // an active custom domain (deleted/revoked/unbound) must never fall
           // through to platform routes/homepage.
+          routeGroup = 'custom_domain';
           return sendHtml(res, 404, notFoundHtml(), {
             'X-FD-Pages-Edge': 'custom-domain',
             'Cache-Control': 'no-store',
@@ -5616,6 +5642,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
         }
       }
 
+      routeGroup = routeGroupFor(pathname);
       if (pathname === '/v1/edge/ask') return await handleEdgeAsk(req, res, method, url);
 
       if ((pathname === '/healthz' || pathname === '/readyz') && method === 'GET') {
@@ -5651,10 +5678,23 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
       if (pathname === '/metrics' && method === 'GET') {
         const stats = await store.getStats();
         const uptimeSeconds = Math.max(0, Math.floor((Date.now() - processStartedAt) / 1000));
+        let fsFreeBytes = -1;
+        let fsTotalBytes = -1;
+        try {
+          const fsStat = await fsp.statfs(dataDir);
+          const blockSize = Number(fsStat.bsize);
+          fsFreeBytes = Number(fsStat.bfree) * blockSize;
+          fsTotalBytes = Number(fsStat.blocks) * blockSize;
+        } catch { /* filesystem stats are best-effort */ }
         return sendText(
           res,
           200,
-          metricsText(stats, gc.getStatus(), uptimeSeconds),
+          metricsText(stats, gc.getStatus(), uptimeSeconds, {
+            storageQuotaBytes: config.maxTotalBytes,
+            fsFreeBytes,
+            fsTotalBytes,
+            requestMetrics,
+          }),
           'text/plain; version=0.0.4; charset=utf-8',
           { 'Cache-Control': 'no-store' },
         );
@@ -5694,6 +5734,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
       if (!res.headersSent) return sendError(res, 500, 'internal', 'internal server error');
       try { res.end(); } catch { /* ignore */ }
     } finally {
+      requestMetrics.observe(routeGroup, res.statusCode, Date.now() - started);
       logger.log?.(JSON.stringify({
         level: 'info',
         msg: 'request',

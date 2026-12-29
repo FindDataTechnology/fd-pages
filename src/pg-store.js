@@ -547,7 +547,19 @@ export class PgStore {
          (SELECT COUNT(*)::int FROM pages_reports) AS reports,
          (SELECT COUNT(*)::int FROM pages_reports WHERE status = 'open') AS "openReports",
          (SELECT COALESCE(SUM(views), 0)::int FROM pages_share_daily_views WHERE day = CURRENT_DATE) AS "viewsToday",
-         (SELECT COALESCE(SUM(download_count), 0)::int FROM pages_shares) AS downloads`,
+         (SELECT COALESCE(SUM(download_count), 0)::int FROM pages_shares) AS downloads,
+         (SELECT COUNT(*)::int FROM pages_site_domains WHERE status = 'active' AND tls_status = 'active') AS "activeDomains",
+         (SELECT COUNT(*)::int FROM pages_sites WHERE status = 'active' AND scheduled_version IS NOT NULL) AS "scheduledPending",
+         (SELECT COUNT(*)::int FROM pages_sites WHERE status = 'active' AND scheduled_version IS NOT NULL
+           AND scheduled_activate_at IS NOT NULL AND scheduled_activate_at <= now()) AS "scheduledOverdue",
+         (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(scheduled_activate_at)))::bigint, 0) FROM pages_sites
+           WHERE status = 'active' AND scheduled_version IS NOT NULL
+             AND scheduled_activate_at IS NOT NULL AND scheduled_activate_at <= now()) AS "scheduledOldestOverdueSeconds",
+         (SELECT COUNT(*)::int FROM pages_webhook_deliveries WHERE status = 'pending') AS "webhookPending",
+         (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(created_at)))::bigint, 0) FROM pages_webhook_deliveries
+           WHERE status = 'pending') AS "webhookOldestPendingSeconds",
+         (SELECT COUNT(*)::int FROM pages_webhook_deliveries
+           WHERE status = 'failed' AND created_at >= now() - interval '24 hours') AS "webhookFailedRecent"`,
     );
     const r = rows[0];
     return {
@@ -560,6 +572,13 @@ export class PgStore {
       openReports: Number(r.openReports || 0),
       viewsToday: Number(r.viewsToday || 0),
       downloads: Number(r.downloads || 0),
+      activeDomains: Number(r.activeDomains || 0),
+      scheduledPending: Number(r.scheduledPending || 0),
+      scheduledOverdue: Number(r.scheduledOverdue || 0),
+      scheduledOldestOverdueSeconds: Number(r.scheduledOldestOverdueSeconds || 0),
+      webhookPending: Number(r.webhookPending || 0),
+      webhookOldestPendingSeconds: Number(r.webhookOldestPendingSeconds || 0),
+      webhookFailedRecent: Number(r.webhookFailedRecent || 0),
     };
   }
 

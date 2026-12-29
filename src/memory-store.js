@@ -276,6 +276,21 @@ export class MemoryStore {
     const day = todayUtc();
     let viewsToday = 0;
     for (const map of this.dailyViews.values()) viewsToday += map.get(day) || 0;
+    const activeScheduled = [...this.sites.values()].filter(
+      (s) => s.status === 'active' && s.scheduledVersion !== null && s.scheduledVersion !== undefined
+        && s.scheduledActivateAt,
+    );
+    const overdueScheduled = activeScheduled.filter(
+      (s) => new Date(s.scheduledActivateAt).getTime() <= now,
+    );
+    const oldestOverdueMs = overdueScheduled.reduce(
+      (min, s) => Math.min(min, new Date(s.scheduledActivateAt).getTime()), Infinity,
+    );
+    const deliveries = [...this.webhookDeliveries.values()];
+    const pendingDeliveries = deliveries.filter((d) => d.status === 'pending');
+    const oldestPendingMs = pendingDeliveries.reduce(
+      (min, d) => Math.min(min, new Date(d.createdAt).getTime()), Infinity,
+    );
     return {
       sites: [...this.sites.values()].filter((s) => s.status === 'active').length,
       bytes: this._usageBytes(),
@@ -288,6 +303,19 @@ export class MemoryStore {
       openReports: reports.filter((r) => r.status === 'open').length,
       viewsToday,
       downloads: shares.reduce((sum, s) => sum + Number(s.downloadCount || 0), 0),
+      activeDomains: [...this.siteDomains.values()].filter(
+        (d) => d.status === 'active' && d.tlsStatus === 'active',
+      ).length,
+      scheduledPending: activeScheduled.length,
+      scheduledOverdue: overdueScheduled.length,
+      scheduledOldestOverdueSeconds: overdueScheduled.length
+        ? Math.max(0, Math.floor((now - oldestOverdueMs) / 1000)) : 0,
+      webhookPending: pendingDeliveries.length,
+      webhookOldestPendingSeconds: pendingDeliveries.length
+        ? Math.max(0, Math.floor((now - oldestPendingMs) / 1000)) : 0,
+      webhookFailedRecent: deliveries.filter(
+        (d) => d.status === 'failed' && now - new Date(d.createdAt).getTime() <= 24 * 3600 * 1000,
+      ).length,
     };
   }
 
