@@ -47,13 +47,18 @@
     ],
     "verification": [
       {
-        "command": "npm test（pkt-001 worktree）",
-        "result": "110 tests / 107 pass / 3 skipped（仅 PostgreSQL 环境测试跳过）/ 0 fail",
+        "command": "node --test test/domain-activation.test.js",
+        "result": "12 tests / 12 pass / 0 fail（覆盖 SCN-A1-*、SCN-A2-*、未验证域名 409、apex 直连 A、混合 A 记录、降级再激活、证书原因、鉴权边界、EDGE_IPS 配置、TLS 单元与 CLI/管理台）",
         "status": "passed"
       },
       {
-        "command": "git show --stat --oneline 005d2f6",
-        "result": "22 files changed, 1740 insertions(+), 21 deletions(-)",
+        "command": "npm test（pkt-001 worktree）",
+        "result": "tests 110 / pass 107 / fail 0 / skipped 3（仅需要真实 PostgreSQL 的用例跳过）",
+        "status": "passed"
+      },
+      {
+        "command": "git show --stat --oneline c17bf80",
+        "result": "22 files changed, 1740 insertions(+), 21 deletions(-)（与 sprint/sprint-1798558281512/pkt-001 上同树提交 005d2f6 一致）",
         "status": "passed"
       }
     ],
@@ -88,6 +93,10 @@
     {
       "version": "1.0.0",
       "change": "补全 pkt-001 变更摘要并记录实现范围、测试结果与剩余风险"
+    },
+    {
+      "version": "1.0.0",
+      "change": "对齐验证证据：补充 domain-activation 单测 12/12 回执，并将提交引用修正为当前工作树提交 c17bf80（与 005d2f6 同树）"
     }
   ]
 }
