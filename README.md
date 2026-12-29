@@ -6,7 +6,7 @@
 链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
 页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
-## 能力边界（v0.13）
+## 能力边界（v0.14）
 
 - 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
 - 只支持**平台自有域名下的路径型链接**，不提供用户自绑域名。
@@ -71,6 +71,10 @@
 - v0.13 站点版本保留：站点新增 `max_versions`（`PATCH /v1/sites/<siteId>` 接受 `max_versions`/`maxVersions`，1–100 整数；`null`/空串/`"none"` 清除并继承全局 `PAGES_MAX_SITE_VERSIONS`；非法 400 `invalid_max_versions`）；设置/下调以及新版本上传后立即裁剪，保留当前版本以及仍被有效（含 `scheduled`）分享固定（`pinned_version`）的版本；`clone` 复制 `maxVersions`，响应与站点列表返回 `maxVersions`（`number|null`）。
 - v0.13 审计时间范围与分页：`GET /v1/audit` 新增 `from`/`to`（ISO 时间或 `YYYY-MM-DD` 日期，日期按 UTC 日界 `00:00:00.000Z`–`23:59:59.999Z`；非法或 `from > to` 400 `invalid_time_range`）与 `offset`（≥0），返回 `{events,total,limit,offset,from,to}`；`GET /v1/audit/export` 同样支持 `from`/`to`/`offset` 并返回 `X-Total-Count` 响应头。
 - v0.13 管理控制台与工具：修复 `/metrics` 中 `fd_pages_uptime_seconds` 恒为 0 的 bug（改为进程启动至今秒数）；管理台分享筛选新增「待生效」、策略列展示 `定时 <时间>` 与 `横幅：...`、「编辑策略」改为 4 次 prompt（白名单/固定版本/定时 ISO/横幅文本），站点详情展示并可设置「版本保留」（`site-version-limit`），Webhook 表单与列表支持站点过滤，审计面板新增起止时间与 `offset` 并展示总数；SDK/CLI 支持 `startsAt`/`bannerText`、`maxVersions`、`siteIds`、审计 `from`/`to`/`offset` 及 `shares --status scheduled`；`/v1/meta` 版本 `0.13.0`，capabilities 增补 `shares.schedule` / `shares.review_banner` / `webhooks.site_filter` / `sites.version_retention` / `audit.time_range` / `audit.pagination` 共 48 项，limits 增补 `maxBannerTextLength:200` / `maxSiteVersionLimit:100` / `maxWebhookSiteIds:20`。
+- v0.14 交付包下载：分享新增 `allow_download`（创建/PATCH 接受 `allow_download`/`allowDownload`，布尔值；字符串 `on|yes|true|1` / `off|no|false|0|none|""` 亦可，`null` 清除为 false；非法 400 `invalid_allow_download`）；开启后分享响应带 `downloadUrl`（`<url>download`），公开端点 `GET/HEAD /p/<ident>/download`（保留路径）返回该分享当前生效版本（固定版本分享为 `pinned_version`）的 ZIP 交付包（`Content-Type: application/zip`、附件 `filename="<站点名>-v<N>.zip"`、`Cache-Control: no-store`、`X-Robots-Tag`），复用公开访问的全部门禁（暂停站点 410、过期/定时/已撤销 404、IP/CIDR 403、访问口令 401 解锁页并在解锁后跳回 `/download`）；未开启返回 403 `download_disabled`；下载单独累计 `downloadCount`（不消耗 `max_views`、不增加 `viewCount`，HEAD 不计数），`GET /v1/stats` 的 `shares.downloads` 与 `/metrics` 的 `fd_pages_share_downloads_total` 暴露总下载次数；分享 CSV 追加第 23/24 列 `allow_download,download_count`（共 24 列）。
+- v0.14 分享克隆：`POST /v1/sites/<siteId>/shares/<shareId>/clone` 复制已有分享的访问策略（标题/描述、访问口令哈希、`max_views`、`allowed_cidrs`、`pinned_version`、`starts_at`、`banner_text`、`allow_download`），生成新 id/token，访问与下载计数清零；默认标签为 `<原标签> 副本`、slug 为空、到期时间保留源分享剩余时长（源已过期或永不过期时取默认 TTL，源 `starts_at` 在未来时至少覆盖到该时间之后）；JSON 可选覆盖 `label`、`slug`、`ttl_hours`；源已撤销 409 `share_revoked`，固定版本已不存在 404 `version_not_found`，slug 冲突 409 `slug_taken`，非法标签 400 `invalid_label`、非法 slug 400 `invalid_slug`、`starts_at >= expires_at` 400 `starts_at_after_expiry`；成功返回 201 并记审计 `share.clone`（含 `sourceShareId`）与 `share.created` Webhook（`data.clonedFrom` 为源分享 id）。
+- v0.14 批量访问策略扩展：`POST /v1/shares/batch` 的 `set_access` 现可同时设置 `allowed_cidrs`、`pinned_version`、`starts_at`、`banner_text` 与 `allow_download`（至少提供其一否则 400 `empty_update`）；`banner_text` 传 `null`/空串清除，超长 400 `invalid_banner_text`；`allow_download` 按布尔/字符串规则解析，非法 400 `invalid_allow_download`；所有校验在逐项执行前完成，逐项结果 `share` 与审计 `share.update`（`fields`/`batch:true`）包含新增字段与最终值。
+- v0.14 管理控制台与工具：管理台分享策略列展示 `可下载`（含已下载次数），有效/待生效分享新增「下载开关」按钮（prompt `on/off`）、已开启时显示「复制下载链接」按钮，未撤销分享新增「复制分享」按钮（prompt 新标签后调用 clone）；SDK 新增 `cloneShare`，`createShare`/`updateShare`/`batchShares` 支持 `allowDownload`/`bannerText`；CLI `share create|update` 新增 `--allow-download [on|off]`、新增 `share clone <siteId> <shareId> [--label L] [--slug S] [--ttl-hours H] [--json]`，`shares` 列表与 `share create/update` 输出展示 `dl` / `download_url` / 下载次数；`/v1/meta` 版本 `0.14.0`，capabilities 增补 `shares.download` / `shares.clone` 共 50 项。
 
 ## 环境变量
 
@@ -327,6 +331,19 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/sh
   -d '{"label":"评审中","starts_at":"2026-12-30T09:00:00Z","banner_text":"评审版本，请勿外传 · Review only"}'
 # 201 {"share":{...,"status":"scheduled","startsAt":"2026-12-30T09:00:00.000Z","bannerText":"评审版本，请勿外传 · Review only"}}
 
+# v0.14 交付包下载（allow_download 开启后自动返回 downloadUrl = <url>download；支持访问口令/白名单/定时/固定版本）
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"label":"交付包","pinned_version":2,"allow_download":true}'
+# 201 {"share":{...,"allowDownload":true,"downloadCount":0,"url":"https://pages.finddatatech.cloud/p/<slug>/","downloadUrl":"https://pages.finddatatech.cloud/p/<slug>/download"}}
+# 公开下载（GET/HEAD；/download 为保留路径；口令分享未解锁先返回 401 解锁页，解锁后 303 回到 /download）
+curl -sS -OJ "https://pages.finddatatech.cloud/p/<slug>/download"
+
+# v0.14 分享克隆（复制访问策略；默认标签 <原标签> 副本、保留剩余有效期；可选覆盖 label/slug/ttl_hours）
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>/clone" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"label":"副本-渠道A","slug":"erp-copy-a","ttl_hours":48}'
+
 # 续期（从现在重算 ttl_hours）、改标签、改预览 title/description（null 或 "" 清除）、改/清除 slug、更换/清除访问口令、调整/清除访问次数上限
 curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
@@ -338,17 +355,17 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/shares/batch" \
   -d '{"action":"renew","share_ids":["sh_a","sh_b"],"ttl_hours":168}'
 # 200 {"action":"renew","total":2,"succeeded":2,"failed":0,"results":[{"shareId":"sh_a","ok":true,"share":{...}},...]}
 
-# v0.12 批量设置固定版本/白名单（allowed_cidrs 或 pinned_version 至少提供一个；null 清空/解除）
+# v0.12 批量设置固定版本/白名单（allowed_cidrs/pinned_version/starts_at/banner_text/allow_download 至少提供一个；null 清空/解除）
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/shares/batch" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"action":"set_access","share_ids":["sh_a","sh_b"],"pinned_version":2,"allowed_cidrs":["198.51.100.0/24"]}'
+  -d '{"action":"set_access","share_ids":["sh_a","sh_b"],"pinned_version":2,"allowed_cidrs":["198.51.100.0/24"],"banner_text":"Review only","allow_download":true}'
 # 200 {"action":"set_access","total":2,"succeeded":2,"failed":0,"results":[{"shareId":"sh_a","ok":true,"share":{...}},...]}
 
 # v0.12 分享清单 CSV（与 GET /v1/shares 相同过滤；需 shares:read 作用域）
 curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/shares/export.csv?status=active&q=erp" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -o shares.csv
 # text/csv; charset=utf-8；Content-Disposition: attachment; filename="fd-pages-shares-YYYY-MM-DD.csv"
-# 表头（v0.13 共 22 列）id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text
+# 表头（v0.14 共 24 列）id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text,allow_download,download_count
 
 # 轮换分享 token（旧 token / 旧 Cookie 立即失效；slug 与其它设置保留）
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>/rotate-token" \
@@ -365,8 +382,10 @@ curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/
 - 轮换 token：`POST /v1/sites/<siteId>/shares/<shareId>/rotate-token` 生成新 token 并返回 `{share}`（`url` 优先使用 slug；无 slug 时 URL 变为新 token）；旧 token 访问立即 404，旧解锁 Cookie 因 HMAC 绑定 token 立即失效；slug/标签/口令/次数上限/到期时间保持不变；已撤销分享 409 `share_revoked`，不存在 404 `share_not_found`；审计 `share.rotate_token` 不记录 token 值。
 - `slug`：3–48 位 `[a-z0-9-]`，首尾必须是字母或数字；非法 `400 invalid_slug`，与其他分享的 slug 或 token 冲突 `409 slug_taken`。公开页、解锁/锁定、Range、举报与下架都同时支持 `/p/<slug>` 和 `/p/<token>`；举报/下架定位支持 token 或 slug；修改/清除 slug 后旧 slug 立即 404。
 - 定时分享与评审横幅（v0.13）：分享响应包含 `startsAt`（ISO 或 `null`）、`bannerText`（字符串，空串表示无横幅）与派生 `status`（`active`/`scheduled`/`expired`/`revoked`）；`status=scheduled` 仅表示未撤销、未过期且尚未到 `starts_at`；`GET /v1/shares`、CSV 与 CLI `shares --status scheduled` 均可过滤。`banner_text` 最多 200 字符，公开 HTML（含固定版本页、自定义 404）与解锁页均注入顶部横幅且文本转义；非 HTML 静态资源不注入。
+- 交付包下载（v0.14）：分享响应含 `allowDownload`、`downloadCount`，开启且在有效期内时含 `downloadUrl`（`<url>download`）；`GET/HEAD /p/<ident>/download`（保留路径，优先于站点静态文件与规则）仅在 `allow_download=true` 时返回 ZIP（固定版本分享打包 `pinned_version` 目录，否则当前版本目录），`allow_download=false` 返回 403 `download_disabled`；下载请求不执行站点重定向/自定义响应头、不计入 `viewCount` 与 `max_views`，GET 成功后 `downloadCount + 1`（HEAD 不计数）；访问口令分享未解锁时返回 401 解锁页并带隐藏 `next=download`，表单或 JSON 解锁提交 `next:"download"` 后重定向到 `/p/<ident>/download`；`/v1/stats.shares.downloads` 与 `/metrics` 的 `fd_pages_share_downloads_total` 为全站下载总数；分享 CSV 第 23/24 列为 `allow_download,download_count`。
+- 分享克隆（v0.14）：`POST /v1/sites/<siteId>/shares/<shareId>/clone` 复制源分享策略并生成新 id/token，计数清零；默认标签 `<原标签> 副本`、无 slug、到期时间保留源分享剩余时长（源已过期或永不过期取默认 TTL，源 `starts_at` 在未来时至少覆盖 `starts_at` 之后）；可选覆盖 `label`/`slug`/`ttl_hours`；错误码 `share_not_found` / `site_not_found` / `share_revoked` (409) / `version_not_found` / `slug_taken` (409) / `invalid_label` / `invalid_slug` / `invalid_ttl` / `starts_at_after_expiry`；审计 `share.clone`（含 `sourceShareId`），`share.created` Webhook payload 含 `clonedFrom`。
 - 固定版本与访问策略（v0.12）：分享响应包含 `pinnedVersion`（`number|null`）与 `allowedCidrs`（规范化后的 `string[]`）；`pinned_version` 也可写作 `version`，传 `null`/`""`/`"none"` 解除固定；不存在的版本 404 `version_not_found`，非法值 400 `invalid_pinned_version`；删除被有效分享固定的版本返回 409 `version_pinned_by_share`。白名单默认最多 20 条（`PAGES_MAX_ALLOWED_CIDRS`），支持 IPv4/IPv6 单地址与 CIDR，裸 IP 规范化为 `/32` 或 `/128`，IPv4-mapped IPv6 CIDR 归并为 IPv4；非法 400 `invalid_allowed_cidrs`、超限 400 `too_many_allowed_cidrs`。未命中的公开请求（含页面、静态资源、SPA 回退、404、QR SVG/PNG）返回 HTML 403 且 `Cache-Control: no-store`，JSON 解锁返回 403 `ip_not_allowed`；白名单校验先于口令/Cookie 校验。
-- 批量操作 `POST /v1/shares/batch`：`action=revoke|renew|set_access`；`renew` 缺少或非法 `ttl_hours` 返回 `400 invalid_ttl`，若分享已有未来 `starts_at` 且不早于新到期时间则逐项返回 `starts_at_after_expiry`；`set_access` 至少需要 `allowed_cidrs`、`pinned_version` 或 `starts_at` 之一否则 400 `empty_update`；逐项错误码 `share_not_found` / `already_revoked` / `share_revoked` / `version_not_found` / `starts_at_after_expiry`，单条失败不影响其他项；每项记 `share.revoke`/`share.update`（`batch:true`）并记汇总审计 `shares.batch`。
+- 批量操作 `POST /v1/shares/batch`：`action=revoke|renew|set_access`；`renew` 缺少或非法 `ttl_hours` 返回 `400 invalid_ttl`，若分享已有未来 `starts_at` 且不早于新到期时间则逐项返回 `starts_at_after_expiry`；`set_access` 至少需要 `allowed_cidrs`、`pinned_version`、`starts_at`、`banner_text`、`allow_download` 之一否则 400 `empty_update`；逐项错误码 `share_not_found` / `already_revoked` / `share_revoked` / `version_not_found` / `starts_at_after_expiry`，单条失败不影响其他项；每项记 `share.revoke`/`share.update`（`batch:true`）并记汇总审计 `shares.batch`。
 - 受保护分享的公开访问：`GET/HEAD /p/<token>/...`（或 `/p/<slug>/...`）未解锁返回 `401` 解锁页；`POST /p/<token>/unlock` 提交 `code` 表单字段（或 `Content-Type: application/json` 提交 `{"code":"..."}`，成功返回 `200 {"ok":true,"unlocked":true,"share":{...}}`），校验通过后下发 `fd_pages_unlock` Cookie（`HttpOnly`、`SameSite=Lax`、`Path=/p/<token>` 或 `/p/<slug>`，HTTPS 时带 `Secure`，Cookie 绑定当前分享与口令哈希，更换口令后旧 Cookie 立即失效）；解锁尝试按 IP 限流返回 `429`。`POST /p/<token>/lock` 清除该 Cookie（JSON 返回 `{"ok":true,"locked":true}`，表单返回 303）。
 - 全局分享列表：`GET /v1/shares?q=&status=active|scheduled|expired|revoked|all&site_id=&owner=&project_id=&task_id=&source=&limit=50&offset=0`，返回 `{shares,total,limit,offset}`，每条含 `slug` 与站点摘要 `site`；`q` 对 label / slug / id / token / 站点名 / owner / project / task / source 做大小写不敏感子串匹配（SQL LIKE 特殊字符已转义）。
 
@@ -379,7 +398,7 @@ curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites?q=erp&sort=name&lim
 curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
 curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
 
-# 站点数/字节/版本数/今日访问、配额、活跃分享数、待处理举报数与 GC 配置
+# 站点数/字节/版本数/今日访问、配额、活跃分享数、分享下载总数、待处理举报数与 GC 配置
 curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/stats" -H "Authorization: Bearer $PAGES_API_TOKEN"
 
 # 按日访问统计（days 1-90，默认 7；按 UTC 日期补零；可选 site_id 过滤）
@@ -402,7 +421,7 @@ curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/audit?limit=50&offset=0&f
 curl -sS -D - "http://fd-pages.fd-prod.svc.cluster.local/v1/audit/export?format=csv&from=2026-12-01&to=2026-12-31&offset=0" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -o audit.csv
 
-# 公开只读 Prometheus 指标（sites/bytes/versions/shares/reports/viewsToday/uptime/gc）
+# 公开只读 Prometheus 指标（sites/bytes/versions/shares/share_downloads/reports/viewsToday/uptime/gc）
 curl -sS "https://pages.finddatatech.cloud/metrics"
 
 # 能力元数据（需 Bearer）：name/version/publicBaseUrl/capabilities/limits
@@ -592,6 +611,8 @@ console.log(share.url); // https://pages.finddatatech.cloud/p/erp-demo/（未设
 // listWebhooks() / createWebhook({url,description,events,enabled,secret}) / getWebhook(id) / updateWebhook(id,{url,description,events,enabled})
 // deleteWebhook(id) / rotateWebhookSecret(id) / testWebhook(id) / listWebhookDeliveries(id,{limit}) / retryWebhookDelivery(id,deliveryId)
 // listSites 支持 {tag}；publish/uploadSite/updateSite/batchSites 支持 {tags}；batchSites 支持 {action:'set_tags',tags}
+// v0.14 新增/扩展：cloneShare(siteId,shareId,{label,slug,ttlHours})；createShare/updateShare/batchShares 支持 {allowDownload}
+// （batchShares 同时支持 bannerText；allowDownload 映射到 allow_download，开启后分享返回 downloadUrl）
 // 其他方法：uploadSite / updateSite / uploadVersion / listVersions
 // / activateVersion / deleteVersion / createShare / updateShare / revokeShare
 // / deleteSite / getSite / getDailyViews / listAudit
@@ -615,6 +636,9 @@ node bin/fd-pages.js shares --q erp-demo --status active --json
 node bin/fd-pages.js share create <siteId> --pinned-version 2 --allowed-cidrs 203.0.113.0/24,198.51.100.7 --label "验收预览" --json
 node bin/fd-pages.js share update <siteId> <shareId> --pinned-version 2 --allowed-cidrs none --json
 node bin/fd-pages.js share update <siteId> <shareId> --version none --json
+node bin/fd-pages.js share create <siteId> --label "交付包" --pinned-version 2 --allow-download on --banner-text "Review only" --json
+node bin/fd-pages.js share update <siteId> <shareId> --allow-download off --json
+node bin/fd-pages.js share clone <siteId> <shareId> --label "渠道副本" --slug erp-copy --ttl-hours 48 --json
 node bin/fd-pages.js shares --status active --csv --out shares.csv
 node bin/fd-pages.js rotate <siteId> <shareId>
 node bin/fd-pages.js clone <siteId> --name "副本" --version 2 --json

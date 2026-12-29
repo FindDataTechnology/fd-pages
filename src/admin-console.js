@@ -1,4 +1,4 @@
-export function adminConsoleHtml({ version = '0.13.0', publicBaseUrl = '' } = {}) {
+export function adminConsoleHtml({ version = '0.14.0', publicBaseUrl = '' } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -402,6 +402,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       if ((sh.allowedCidrs || []).length) meta.push('IP 白名单 ' + sh.allowedCidrs.length + ' 条');
       if (sh.status === 'scheduled' && sh.startsAt) meta.push('待生效 ' + fmtTime(sh.startsAt));
       if (sh.bannerText) meta.push('横幅：' + String(sh.bannerText).slice(0, 30));
+      if (sh.allowDownload) meta.push('可下载' + (sh.downloadCount ? ' ' + sh.downloadCount + ' 次' : ''));
       return '<li>' + esc(sh.url || sh.slug || sh.token) + ' · 访问 ' + esc(sh.viewCount) + (meta.length ? ' · ' + esc(meta.join(' · ')) : '') + (sh.revokedAt ? ' · 已撤销' : '') + '</li>';
     }).join('');
     var maxVersions = data.site.maxVersions;
@@ -434,8 +435,11 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       if ((sh.allowedCidrs || []).length) policy.push('<div class="small muted" title="' + esc(sh.allowedCidrs.join(', ')) + '">IP 白名单 ' + esc(sh.allowedCidrs.length) + ' 条</div>');
       if (sh.startsAt) policy.push('<div class="small ' + (st.text === '待生效' ? '' : 'muted') + '">定时 ' + esc(fmtTime(sh.startsAt)) + '</div>');
       if (sh.bannerText) policy.push('<div class="small muted" title="' + esc(sh.bannerText) + '">横幅：' + esc(String(sh.bannerText).slice(0, 18)) + '</div>');
+      if (sh.allowDownload) policy.push('<div class="small">可下载' + (sh.downloadCount ? ' · 已下载 ' + esc(sh.downloadCount) + ' 次' : '') + '</div>');
+      else if (sh.downloadCount) policy.push('<div class="small muted">已下载 ' + esc(sh.downloadCount) + ' 次</div>');
       var cidrsAttr = (sh.allowedCidrs || []).join(',');
       var manageable = st.text === '有效' || st.text === '待生效';
+      var cloneable = st.text !== '已撤销';
       return '<tr>' +
         '<td><div>' + esc(sh.site && sh.site.name || '-') + '</div><div class="small muted"><code>' + esc(sh.id) + '</code></div></td>' +
         '<td>' + esc(sh.label || sh.title || '-') + '<div class="small muted">' + esc(sh.slug || 'token') + '</div></td>' +
@@ -444,7 +448,10 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         '<td><span class="status ' + st.cls + '">' + st.text + '</span><div class="small muted">访问 ' + esc(sh.viewCount) + '</div></td>' +
         '<td><div class="row">' +
         (sh.url ? '<button class="small" data-action="copy-text" data-text="' + esc(sh.url) + '">复制链接</button>' : '') +
+        (sh.allowDownload && sh.url ? '<button class="small" data-action="copy-text" data-text="' + esc(sh.url + 'download') + '">复制下载链接</button>' : '') +
         (manageable ? '<button class="small" data-action="share-edit" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-cidrs="' + esc(cidrsAttr) + '" data-pinned="' + esc(sh.pinnedVersion || '') + '" data-starts="' + esc(sh.startsAt || '') + '" data-banner="' + esc(sh.bannerText || '') + '">编辑策略</button>' : '') +
+        (manageable ? '<button class="small" data-action="share-download" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-allow="' + (sh.allowDownload ? 'on' : 'off') + '">下载开关</button>' : '') +
+        (cloneable ? '<button class="small" data-action="share-clone" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-label="' + esc(sh.label || sh.title || sh.slug || sh.id) + '">复制分享</button>' : '') +
         (manageable ? '<button class="small" data-action="share-rotate" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '">轮换 token</button>' : '') +
         (manageable ? '<button class="small danger" data-action="share-revoke" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-label="' + esc(sh.label || sh.slug || sh.id) + '">撤销</button>' : '') +
         '</div></td></tr>';
@@ -857,6 +864,28 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       else if (action === 'share-rotate') {
         var rotated = await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-site-id')) + '/shares/' + encodeURIComponent(btn.getAttribute('data-id')) + '/rotate-token', { method: 'POST' });
         notice('global-notice', 'Token 已轮换，新链接：' + rotated.share.url, 'ok');
+        await loadShares();
+      }
+      else if (action === 'share-download') {
+        var currentAllow = btn.getAttribute('data-allow') || 'off';
+        var nextAllow = prompt('允许公开下载交付包（ZIP）？输入 on 开启，off 关闭', currentAllow);
+        if (nextAllow === null) return;
+        var allowText = nextAllow.trim().toLowerCase();
+        var allowVal;
+        if (['on', 'true', '1', 'yes', 'enable'].includes(allowText)) allowVal = true;
+        else if (['off', 'false', '0', 'no', '', 'none', 'disable'].includes(allowText)) allowVal = false;
+        else throw new Error('下载开关请输入 on 或 off');
+        var allowRes = await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-site-id')) + '/shares/' + encodeURIComponent(btn.getAttribute('data-id')), { method: 'PATCH', body: { allow_download: allowVal } });
+        notice('global-notice', allowRes.share.allowDownload ? ('下载已开启：' + (allowRes.share.downloadUrl || '')) : '下载已关闭', 'ok');
+        await loadShares();
+      }
+      else if (action === 'share-clone') {
+        var sourceLabel = btn.getAttribute('data-label') || '';
+        var cloneLabel = prompt('复制分享：输入新分享标签（留空自动使用“副本”）', sourceLabel ? (sourceLabel + ' 副本') : '');
+        if (cloneLabel === null) return;
+        var cloneBody = cloneLabel.trim() === '' ? {} : { label: cloneLabel.trim() };
+        var cloned = await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-site-id')) + '/shares/' + encodeURIComponent(btn.getAttribute('data-id')) + '/clone', { method: 'POST', body: cloneBody });
+        notice('global-notice', '分享已复制：' + (cloned.share.url || cloned.share.id), 'ok');
         await loadShares();
       }
       else if (action === 'share-edit') {

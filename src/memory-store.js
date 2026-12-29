@@ -222,6 +222,7 @@ export class MemoryStore {
       reports: reports.length,
       openReports: reports.filter((r) => r.status === 'open').length,
       viewsToday,
+      downloads: shares.reduce((sum, s) => sum + Number(s.downloadCount || 0), 0),
     };
   }
 
@@ -340,6 +341,8 @@ export class MemoryStore {
       pinnedVersion: share.pinnedVersion === undefined || share.pinnedVersion === null ? null : Number(share.pinnedVersion),
       startsAt: share.startsAt ? new Date(share.startsAt) : null,
       bannerText: share.bannerText ? String(share.bannerText) : '',
+      allowDownload: Boolean(share.allowDownload),
+      downloadCount: 0,
     };
     this.shares.set(row.id, row);
     this.sharesByToken.set(row.token, row.id);
@@ -407,6 +410,9 @@ export class MemoryStore {
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'bannerText')) {
       row.bannerText = patch.bannerText ? String(patch.bannerText) : '';
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'allowDownload')) {
+      row.allowDownload = Boolean(patch.allowDownload);
     }
     return { ...row };
   }
@@ -497,6 +503,13 @@ export class MemoryStore {
     const day = todayUtc();
     map.set(day, (map.get(day) || 0) + 1);
     return true;
+  }
+
+  async recordDownload(shareId) {
+    const row = this.shares.get(shareId);
+    if (!row) return null;
+    row.downloadCount = Number(row.downloadCount || 0) + 1;
+    return row.downloadCount;
   }
 
   async getDailyViews(sinceDay, siteId = null, shareId = null) {

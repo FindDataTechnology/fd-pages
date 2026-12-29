@@ -90,6 +90,8 @@ export function serializeShare(row, { includeToken = true } = {}) {
     pinnedVersion: row.pinnedVersion === null || row.pinnedVersion === undefined ? null : Number(row.pinnedVersion),
     startsAt: iso(row.startsAt),
     bannerText: row.bannerText || '',
+    allowDownload: Boolean(row.allowDownload),
+    downloadCount: Number(row.downloadCount ?? 0),
   };
   if (includeToken) out.token = row.token;
   return out;

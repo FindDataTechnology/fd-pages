@@ -41,12 +41,12 @@ test('fd-pages CLI publishes html/directory, lists, rotates, clones, exports, QR
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.13.0');
+  assert.equal(r.stdout.trim(), '0.14.0');
 
   r = await runCli(['meta', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
   const meta = JSON.parse(r.stdout);
-  assert.equal(meta.version, '0.13.0');
+  assert.equal(meta.version, '0.14.0');
   assert.ok(meta.capabilities.includes('upload.html'));
 
   const htmlPath = path.join(tmp, 'landing.html');
@@ -604,7 +604,7 @@ test('fd-pages CLI v0.11: draft version upload, manifest, suspend/resume, clone 
 
   r = await runCli(['version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.13.0');
+  assert.equal(r.stdout.trim(), '0.14.0');
 });
 
 test('fd-pages CLI v0.12: share create/update policy flags and share CSV export', async (t) => {
@@ -660,12 +660,12 @@ test('fd-pages CLI v0.12: share create/update policy flags and share CSV export'
   assert.equal(r.status, 0, r.stderr);
   const csv = await fsp.readFile(csvOut, 'utf8');
   const csvLines = csv.trimEnd().split('\n');
-  assert.equal(csvLines[0], 'id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text');
+  assert.equal(csvLines[0], 'id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text,allow_download,download_count');
   assert.equal(csvLines.length, 2);
   assert.ok(csvLines[1].includes('cli-policy-share'));
   assert.ok(csvLines[1].includes(',cli policy,'));
   assert.ok(csvLines[1].includes('203.0.113.0/24;198.51.100.7/32'));
-  assert.ok(csvLines[1].endsWith(',1,,'));
+  assert.ok(csvLines[1].endsWith(',1,,,false,0'));
   assert.ok(csvLines[1].includes('/p/cli-policy-share/'));
 
   r = await runCli(['shares', '--q', 'cli-policy-share', '--json'], env, tmp);

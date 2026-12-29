@@ -608,9 +608,21 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       expiresAt: new Date(Date.now() + 7200_000),
       startsAt: v13Start,
       bannerText: 'PG banner',
+      allowDownload: true,
     });
     assert.ok(v13Share.startsAt instanceof Date);
     assert.equal(v13Share.bannerText, 'PG banner');
+    assert.equal(v13Share.allowDownload, true);
+    assert.equal(Number(v13Share.downloadCount), 0);
+    assert.equal(await store.recordDownload('sh_v13'), 1);
+    assert.equal(await store.recordDownload('sh_v13'), 2);
+    const v14Row = (await store.listAllShares({ siteId: 'sit_v13' })).rows.find((r) => r.id === 'sh_v13');
+    assert.equal(v14Row.allowDownload, true);
+    assert.equal(Number(v14Row.downloadCount), 2);
+    const v14Disabled = await store.updateShare('sit_v13', 'sh_v13', { allowDownload: false });
+    assert.equal(v14Disabled.allowDownload, false);
+    assert.equal((await store.updateShare('sit_v13', 'sh_v13', { allowDownload: true })).allowDownload, true);
+    assert.equal(await store.recordDownload('sh_missing'), null);
     assert.deepEqual((await store.listAllShares({ status: 'scheduled', siteId: 'sit_v13' })).rows.map((r) => r.id), ['sh_v13']);
     assert.equal((await store.listAllShares({ status: 'active', siteId: 'sit_v13' })).total, 0);
     const v13Cleared = await store.updateShare('sit_v13', 'sh_v13', { startsAt: null, bannerText: '' });
@@ -755,6 +767,14 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       assert.equal(legacyUnscheduled.startsAt, null);
       assert.equal(legacyUnscheduled.bannerText, '');
       assert.equal((await migrated.listAllShares({ status: 'active', siteId: 'sit_legacy_v2' })).total, 1);
+      // v0.14 columns are added by init() on legacy schemas and are writable.
+      const legacyAllow = await migrated.updateShare('sit_legacy_v2', 'sh_legacy_v2', { allowDownload: true });
+      assert.equal(legacyAllow.allowDownload, true);
+      assert.equal(Number(legacyAllow.downloadCount), 0);
+      assert.equal(await migrated.recordDownload('sh_legacy_v2'), 1);
+      const legacyDl = await migrated.getShare('sit_legacy_v2', 'sh_legacy_v2');
+      assert.equal(legacyDl.allowDownload, true);
+      assert.equal(Number(legacyDl.downloadCount), 1);
       const deployTok = await migrated.createDeployToken({
         id: 'dpt_test_v7',
         siteId: 'sit_legacy_v2',

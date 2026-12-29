@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
 
-const CLI_VERSION = '0.13.0';
+const CLI_VERSION = '0.14.0';
 const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled', 'no-activate', 'suspended', 'active']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 
@@ -32,12 +32,15 @@ Usage:
   fd-pages share create <siteId> [--ttl-hours H] [--label L] [--title T] [--description D]
                                [--access-code C] [--max-views N] [--slug S]
                                [--pinned-version N] [--allowed-cidrs CIDR1,CIDR2]
-                               [--starts-at ISO] [--banner-text TEXT] [--json]
+                               [--starts-at ISO] [--banner-text TEXT]
+                               [--allow-download [on|off]] [--json]
   fd-pages share update <siteId> <shareId> [--ttl-hours H] [--label L] [--title T]
                                [--description D] [--access-code C] [--max-views N]
                                [--slug S] [--pinned-version N|none]
                                [--allowed-cidrs CIDR1,CIDR2|none]
-                               [--starts-at ISO|none] [--banner-text TEXT|none] [--json]
+                               [--starts-at ISO|none] [--banner-text TEXT|none]
+                               [--allow-download on|off] [--json]
+  fd-pages share clone <siteId> <shareId> [--label L] [--slug S] [--ttl-hours H] [--json]
   fd-pages rotate <siteId> <shareId>
   fd-pages revoke <siteId> <shareId>
   fd-pages delete <siteId>
@@ -167,6 +170,16 @@ function bannerTextOpt(opts) {
   const text = String(value).trim();
   if (text === '' || text.toLowerCase() === 'none') return null;
   return text;
+}
+
+function allowDownloadOpt(opts) {
+  const value = opts['allow-download'] !== undefined ? opts['allow-download'] : opts.allowDownload;
+  if (value === undefined) return undefined;
+  if (value === true) return true;
+  const text = String(value).trim().toLowerCase();
+  if (['', 'none', 'false', '0', 'off', 'no'].includes(text)) return false;
+  if (['true', '1', 'on', 'yes'].includes(text)) return true;
+  throw new Error('--allow-download must be on/off or none');
 }
 
 function siteIdsOpt(opts) {
@@ -457,6 +470,8 @@ async function main() {
           (s.allowedCidrs || []).length ? `allow=${s.allowedCidrs.length}` : '',
           s.startsAt ? `start=${s.startsAt}` : '',
           s.bannerText ? 'banner' : '',
+          s.allowDownload ? 'dl' : '',
+          s.downloadCount ? `dl=${s.downloadCount}` : '',
         ].filter(Boolean).join(' ');
         console.log(`${s.id}\t${s.siteId}\t${s.slug || '-'}\t${s.label || '-'}\t${s.url || '(inactive)'}${extra ? `\t${extra}` : ''}`);
       }
@@ -481,12 +496,13 @@ async function main() {
         allowedCidrs: allowedCidrsOpt(opts),
         startsAt: startsAtOpt(opts),
         bannerText: bannerTextOpt(opts),
+        allowDownload: allowDownloadOpt(opts),
       };
       const data = await pages.createShare(siteId, createOpts);
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
       else {
         console.log(`share created: ${data.share.id}`);
-        console.log(`url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'} starts_at=${data.share.startsAt || '-'} banner=${data.share.bannerText ? 'set' : '-'}`);
+        console.log(`url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'} starts_at=${data.share.startsAt || '-'} banner=${data.share.bannerText ? 'set' : '-'} allow_download=${data.share.allowDownload ? 'on' : 'off'}${data.share.downloadUrl ? ` download_url=${data.share.downloadUrl}` : ''}`);
       }
       return;
     }
@@ -518,6 +534,8 @@ async function main() {
       if (startsAt !== undefined) patch.startsAt = startsAt;
       const bannerText = bannerTextOpt(opts);
       if (bannerText !== undefined) patch.bannerText = bannerText;
+      const allowDownload = allowDownloadOpt(opts);
+      if (allowDownload !== undefined) patch.allowDownload = allowDownload;
       if (Object.keys(patch).length === 0) {
         throw usageError('share update requires at least one option to change');
       }
@@ -525,11 +543,27 @@ async function main() {
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
       else {
         console.log(`share updated: ${data.share.id}`);
-        console.log(`url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'} starts_at=${data.share.startsAt || '-'} banner=${data.share.bannerText ? 'set' : '-'}`);
+        console.log(`url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'} starts_at=${data.share.startsAt || '-'} banner=${data.share.bannerText ? 'set' : '-'} allow_download=${data.share.allowDownload ? 'on' : 'off'} downloads=${data.share.downloadCount || 0}${data.share.downloadUrl ? ` download_url=${data.share.downloadUrl}` : ''}`);
       }
       return;
     }
-    throw usageError('share requires create or update');
+    if (sub === 'clone') {
+      const siteId = positionals[2];
+      const shareId = positionals[3];
+      if (!siteId || !shareId) throw usageError('share clone requires <siteId> <shareId>');
+      const data = await pages.cloneShare(siteId, shareId, {
+        label: typeof opts.label === 'string' ? opts.label : undefined,
+        slug: typeof opts.slug === 'string' ? opts.slug : undefined,
+        ttlHours: numberOpt(opts, 'ttl-hours', 'ttl-hours'),
+      });
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        console.log(`share cloned: ${data.share.id}`);
+        console.log(`from=${shareId} url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} allow_download=${data.share.allowDownload ? 'on' : 'off'}`);
+      }
+      return;
+    }
+    throw usageError('share requires create, update or clone');
   }
 
   if (cmd === 'deploy-token') {
