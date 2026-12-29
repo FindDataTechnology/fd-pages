@@ -59,7 +59,15 @@ export function loadConfig(env = process.env) {
     // Optional webhook (e.g. Mattermost incoming webhook). When set, report
     // creation and takedown send a structured JSON payload with a text field.
     alertWebhookUrl: String(env.PAGES_ALERT_WEBHOOK_URL || '').trim(),
+    // Event webhooks: admin-configured HTTP subscriptions for site/share/report
+    // lifecycle events, delivered asynchronously with HMAC signing and retries.
+    maxWebhooks: intEnv(env.PAGES_MAX_WEBHOOKS, 20),
+    webhookTimeoutMs: intEnv(env.PAGES_WEBHOOK_TIMEOUT_MS, 5000),
+    webhookMaxAttempts: intEnv(env.PAGES_WEBHOOK_MAX_ATTEMPTS, 5),
+    webhookRetryBaseMs: intEnv(env.PAGES_WEBHOOK_RETRY_BASE_MS, 2000),
+    webhookIntervalMs: nonNegativeIntEnv(env.PAGES_WEBHOOK_INTERVAL_MS, 15000),
+    webhookDeliveryRetentionDays: nonNegativeIntEnv(env.PAGES_WEBHOOK_DELIVERY_RETENTION_DAYS, 30),
     trustProxy: env.PAGES_TRUST_PROXY !== '0',
-    version: '0.8.0',
+    version: '0.9.0',
   };
 }

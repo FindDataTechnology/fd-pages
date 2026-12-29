@@ -6,7 +6,7 @@
 链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
 页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
-## 能力边界（v0.8）
+## 能力边界（v0.9）
 
 - 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
 - 只支持**平台自有域名下的路径型链接**，不提供用户自绑域名。
@@ -43,6 +43,11 @@
 - v0.8 访问流量明细：公开 HTML GET 成功访问时记录站点内路径、来源与匿名访客标识（`HMAC-SHA256(apiToken, ip + "\n" + userAgent)` 前 32 位，不存原始 IP），来源归类 `direct` / `internal` / 外部 hostname；`GET /v1/analytics/overview?days=&site_id=&share_id=&limit=` 返回 `totals.views/uniqueVisitors`、按日 `daily`、`topPaths`、`topReferrers`；`GET /v1/analytics/export?...&format=csv` 导出 `section,period,dimension,value` CSV；明细保留期由 `PAGES_ANALYTICS_RETENTION_DAYS`（默认 90 天）控制，GC 清理并记审计 `gc.analytics`。
 - v0.8 版本差异：`GET /v1/sites/<siteId>/diff?from=<n>&to=<n>` 流式 SHA-256 比较两个版本目录，返回 `summary`（added/removed/changed/unchanged/totalDeltaBytes/fromTotalBytes/toTotalBytes）及三类变更文件列表（每类最多 500 条并标记 `truncated`）；版本不存在 404 `version_not_found`。
 - v0.8 工具与元数据：SDK 新增 `preflightZip` / `preflightHtml` / `diffVersions` / `getAnalyticsOverview` / `exportAnalyticsCsv`，`updateSite` 支持 `redirects` / `headers`；CLI 新增 `preflight <dir|zip|html> [--strict] [--json]`、`diff <siteId> <from> <to>`、`analytics [--days N] [--site ID] [--share ID] [--limit N] [--csv] [--out file]`，`update` 支持 `--redirects-file` / `--headers-file`；`/v1/meta` 版本 `0.8.0`，capabilities 增补 `sites.redirects` / `sites.headers` / `sites.preflight` / `sites.version_diff` / `analytics.traffic` / `analytics.export` 共 26 项，limits 增补 `maxRedirects:100` / `maxHeaderRules:20` / `analyticsRetentionDays`。
+- v0.9 站点标签：站点新增 `tags`（最多 10 个、每个 ≤32 字符，统一小写去重，支持各语种字母/数字/下划线与连字符，必须以字母或数字开头）；上传/发布 query 用 `tags=a,b` 或重复 `tag=`，`PATCH /v1/sites/<id>` 接受数组或逗号字符串，`POST /v1/sites/batch` 新增 `set_tags`，`GET /v1/sites?tag=` 过滤且 `q` 搜索包含 tags，`clone` 复制标签；非法输入 400 `invalid_tags`。
+- v0.9 事件 Webhook：管理 API 可配置最多 20 个 HTTP(S) 订阅（`GET/POST /v1/webhooks`、`GET/PATCH/DELETE /v1/webhooks/<id>`、`POST /v1/webhooks/<id>/test`、`rotate-secret`、`GET /v1/webhooks/<id>/deliveries`、`POST /v1/webhooks/<id>/deliveries/<deliveryId>/retry`）；订阅事件含 `site.created` / `site.deleted` / `site.version.created` / `site.version.activated` / `share.created` / `share.revoked` / `report.created` / `report.takedown` / `webhook.test`（或 `["*"]`）；投递 payload `{id,event,createdAt,data}`，请求头带 `X-FD-Pages-Event` / `X-FD-Pages-Delivery` / `X-FD-Pages-Attempt` / `X-FD-Pages-Timestamp` 与 `X-FD-Pages-Signature: sha256=HMAC_SHA256(secret, timestamp + "." + rawBody)`；失败按指数退避重试至 `PAGES_WEBHOOK_MAX_ATTEMPTS`（默认 5），投递记录落库、可查 200 条、可手动重试，投递保留期由 `PAGES_WEBHOOK_DELIVERY_RETENTION_DAYS`（默认 30 天）控制并纳入 GC；secret 只在创建/轮换时返回一次，列表仅返回 `secretHint`。
+- v0.9 审计 CSV 导出：`GET /v1/audit/export?format=csv&action=&subject_id=&limit=`（limit 默认 5000、最大 10000）返回 `text/csv; charset=utf-8` 附件 `fd-pages-audit-YYYY-MM-DD.csv`，表头 `id,at,action,subject_type,subject_id,detail`（JSON 字段按 RFC4180 转义），非 csv 返回 400 `invalid_format`。
+- v0.9 管理控制台 `/admin`：单文件公开壳页面（无业务数据、无内嵌 Token，`Cache-Control: no-store` 与只允许自身连接的 CSP），登录时由管理员输入 Bearer Token 仅存 `sessionStorage`；覆盖概览、站点（上传 zip/HTML、搜索/标签过滤/排序、创建分享、改标签、详情、删除）、分享（过滤/撤销/轮换/复制）、举报处置、流量分析、Webhooks（增删改/测试/启停/轮换密钥/投递记录与重试）和审计（筛选/CSV 下载），所有动态内容经转义渲染。
+- v0.9 工具与元数据：SDK 新增 `verifyWebhookSignature(secret,timestamp,rawBody,signature)`、`exportAuditCsv` 与全部 Webhook 方法，站点方法支持 tags；CLI 新增 `publish --tags`、`sites --tag`、`update --tags/--clear-tags`、`audit [--action --subject --limit --csv --out --json]` 与 `webhook list|create|update|delete|rotate-secret|test|deliveries|retry`；`/v1/meta` 版本 `0.9.0`，capabilities 增补 `sites.tags` / `webhooks.events` / `webhooks.deliveries` / `audit.export` / `admin_console` 共 31 项，顶层新增 `webhookEvents`，limits 增补 `maxTags:10` / `maxWebhooks:20` / `maxWebhookEvents:20` / `webhookMaxAttempts:5` / `webhookTimeoutMs:5000` / `webhookDeliveryRetentionDays:30`。
 
 ## 环境变量
 
@@ -75,6 +80,12 @@
 | `PAGES_ALERT_WEBHOOK_URL` | 否 | 空 | 举报/下架通知 webhook 地址；为空时只写结构化日志 |
 | `PAGES_TRUST_PROXY` | 否 | `1` | 是否信任 `X-Forwarded-For`（在 Caddy/雷池后面设为 1） |
 | `PAGES_ANALYTICS_RETENTION_DAYS` | 否 | `90` | 路径/来源/匿名访客流量明细保留天数，GC 清理更早数据（基础日访问表不在此清理范围） |
+| `PAGES_MAX_WEBHOOKS` | 否 | `20` | 事件 Webhook 订阅数量上限 |
+| `PAGES_WEBHOOK_TIMEOUT_MS` | 否 | `5000` | 单次 Webhook HTTP 投递超时（毫秒） |
+| `PAGES_WEBHOOK_MAX_ATTEMPTS` | 否 | `5` | Webhook 投递最大尝试次数（含首次） |
+| `PAGES_WEBHOOK_RETRY_BASE_MS` | 否 | `2000` | Webhook 重试退避基数（毫秒，`base * 2^(attempt-1)`，上限 1 小时） |
+| `PAGES_WEBHOOK_INTERVAL_MS` | 否 | `15000` | Webhook 投递 worker 轮询间隔（毫秒）；`0` 关闭周期轮询（仍可手动重试触发） |
+| `PAGES_WEBHOOK_DELIVERY_RETENTION_DAYS` | 否 | `30` | 已结束 Webhook 投递记录保留天数，GC 清理更早数据 |
 
 ## API
 
@@ -345,6 +356,38 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/gc" -H "Authoriza
 3. 删除创建时间早于 `now - PAGES_ORPHAN_SITE_RETENTION_HOURS` 且已经没有任何分享记录的站点（DB 行 + `sites/<id>` 目录），记审计 `gc.site.delete`；
 4. 清理 `tmp/` 中修改时间早于 `now - PAGES_TMP_RETENTION_HOURS` 的残留上传文件。
 5. 清理日期早于 `今天 - PAGES_ANALYTICS_RETENTION_DAYS`（默认 90 天）的路径/来源/匿名访客流量明细，记审计 `gc.analytics` 并计入 `analyticsRowsDeleted`。
+6. 清理创建时间早于 `now - PAGES_WEBHOOK_DELIVERY_RETENTION_DAYS`（默认 30 天）的已结束 Webhook 投递记录（不清理 pending），记审计 `gc.webhooks` 并计入 `webhookDeliveriesDeleted`。
+
+### 站点标签、事件 Webhook、审计导出与管理控制台（v0.9）
+
+```bash
+# 站点标签：上传/发布带 tags=a,b；PATCH 接受 tags 数组或逗号字符串；?tag= 过滤列表
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites?name=erp&tags=erp,preview" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/zip" --data-binary @site.zip
+curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" -d '{"tags":["店铺","erp"]}'
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/sites?tag=erp" -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 事件 Webhook（secret 只在创建/轮换时返回一次；列表仅返回 secretHint）
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/webhooks" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/hook","description":"通知","events":["site.created","share.created"]}'
+# 201 {"webhook":{...,"secretHint":"ab12"},"secret":"whsec_..."}
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/webhooks/<id>/deliveries?limit=50" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/webhooks/<id>/test" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/webhooks/<id>/rotate-secret" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/webhooks/<id>/deliveries/<deliveryId>/retry" -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 审计 CSV 导出（limit 默认 5000，最大 10000）
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/audit/export?format=csv&action=site.create&limit=1000" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN" -o fd-pages-audit.csv
+
+# 管理控制台（公开壳，无业务数据；浏览器打开后输入管理员 Bearer Token）
+open "https://pages.finddatatech.cloud/admin"
+```
+
+- Webhook 重试：失败按 `PAGES_WEBHOOK_RETRY_BASE_MS * 2^(attempt-1)`（上限 1 小时）退避，超过 `PAGES_WEBHOOK_MAX_ATTEMPTS` 后置 `failed`；Webhook 被禁用/删除时将待处理投递标记 `failed`（禁用不计 attempt），已成功投递不可重试（409 `delivery_already_succeeded`）；禁用状态测试返回 409 `webhook_disabled`；审计记录 `webhook.create/update/delete/test/rotate_secret/delivery.retry`（不含 secret）。
+- `/admin` 页面响应 `Cache-Control: no-store`，CSP 为 `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'`；Token 仅保存在浏览器 `sessionStorage`。
 
 ### 举报与处置
 
@@ -406,6 +449,10 @@ console.log(share.url); // https://pages.finddatatech.cloud/p/erp-demo/（未设
 // v0.8 新增/扩展：preflightZip(zip,{strict}) / preflightHtml(html,{strict})（不创建站点）
 // diffVersions(siteId,{from,to}) / getAnalyticsOverview({days,siteId,shareId,limit})
 // exportAnalyticsCsv({days,siteId,shareId,limit})；updateSite 支持 {redirects,headers}
+// v0.9 新增/扩展：verifyWebhookSignature(secret,timestamp,rawBody,signature) / exportAuditCsv({limit,action,subjectId})
+// listWebhooks() / createWebhook({url,description,events,enabled,secret}) / getWebhook(id) / updateWebhook(id,{url,description,events,enabled})
+// deleteWebhook(id) / rotateWebhookSecret(id) / testWebhook(id) / listWebhookDeliveries(id,{limit}) / retryWebhookDelivery(id,deliveryId)
+// listSites 支持 {tag}；publish/uploadSite/updateSite/batchSites 支持 {tags}；batchSites 支持 {action:'set_tags',tags}
 // 其他方法：uploadSite / updateSite / uploadVersion / listVersions
 // / activateVersion / deleteVersion / createShare / updateShare / revokeShare
 // / deleteSite / getSite / getDailyViews / listAudit
@@ -441,6 +488,19 @@ node bin/fd-pages.js update <siteId> --redirects-file redirects.json --headers-f
 node bin/fd-pages.js diff <siteId> 1 2
 node bin/fd-pages.js analytics --days 7 --site <siteId> --limit 10
 node bin/fd-pages.js analytics --days 7 --csv --out analytics.csv
+node bin/fd-pages.js publish ./dist --name erp-demo --tags erp,preview
+node bin/fd-pages.js sites --tag erp
+node bin/fd-pages.js update <siteId> --tags erp,shop
+node bin/fd-pages.js update <siteId> --clear-tags
+node bin/fd-pages.js audit --action site.create --limit 100 --csv --out audit.csv
+node bin/fd-pages.js webhook create --url https://example.com/hook --events site.created,share.created --description 通知 --json
+node bin/fd-pages.js webhook list
+node bin/fd-pages.js webhook test <webhookId>
+node bin/fd-pages.js webhook deliveries <webhookId> --limit 20
+node bin/fd-pages.js webhook retry <webhookId> <deliveryId>
+node bin/fd-pages.js webhook rotate-secret <webhookId>
+node bin/fd-pages.js webhook update <webhookId> --disable
+node bin/fd-pages.js webhook delete <webhookId>
 node bin/fd-pages.js revoke <siteId> <shareId>
 node bin/fd-pages.js delete <siteId>
 node bin/fd-pages.js meta
@@ -463,10 +523,12 @@ node bin/fd-pages.js meta
 
 ```bash
 npm ci
-npm test                      # 53 pass + 1 skip（MemoryStore + HTTP 全链路 + CLI；PG 集成测试需 TEST_DATABASE_URL）
+npm test                      # 59 pass + 1 skip（MemoryStore + HTTP 全链路 + CLI；PG 集成测试需 TEST_DATABASE_URL）
 # 可选：真实 PG 的 PgStore 集成测试 + 旧表结构迁移测试（会 DROP 目标库里的 pages_* 表）
 TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node --test test/pg-store.test.js
 ```
+
+v0.9.0 本地验证：`npm test` 59 pass + 1 skip（含新增 `test/iteration9.test.js` 5 项：站点标签上传/PATCH/过滤/搜索/批量 `set_tags`/clone/校验/SDK；审计 CSV 表头/RFC4180 转义/过滤/SDK/错误码；Webhook CRUD、全生命周期事件、HMAC 验签、投递记录、secret 轮换与删除级联；失败重试/耗尽/手动重试/禁用/配额/GC 清理；`/admin` 页面头/CSP/无 Token 嵌入/meta 31 项 capabilities/stats/新环境变量；`test/cli.test.js` 新增 v0.9 CLI 测试覆盖 tags、audit CSV 与 webhook 子命令及真实本地接收器验签）；真实 PG 的 `PgStore` CRUD、`tags` JSONB 列/GIN 索引与过滤/搜索、v0.2 旧表原地迁移补列、`pages_webhooks`/`pages_webhook_deliveries` 建表级联、CRUD、due 查询、更新、保留期清理与 `listAudit maxLimit` 均通过（临时库 `fd_pages_test` 用完已删除）。`test/pg-store.test.js` 单跑在设置 `TEST_DATABASE_URL` 时为 1 pass。
 
 v0.8.0 本地验证：`npm test` 53 pass + 1 skip（含新增 `test/iteration8.test.js` 5 项：站点重定向/自定义安全头与受保护分享/克隆、preflight 断链/strict/SDK/审计、访问流量 UV/路径/来源/CSV 与 GC 保留期、版本 diff/参数错误、meta/capabilities/limits/环境变量；新增 `test/cli.test.js` 1 项覆盖 CLI preflight、规则文件更新、analytics CSV 与 diff）；真实 PG 的 `PgStore` CRUD、`redirects`/`headers` 新列迁移、三张流量明细表、`recordTraffic`/UV/路径/来源查询与 `deleteAnalyticsBefore` 均通过（临时库 `fd_pages_test` 用完已删除）。`test/pg-store.test.js` 单跑在设置 `TEST_DATABASE_URL` 时为 1 pass。
 

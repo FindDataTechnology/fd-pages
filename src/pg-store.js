@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS pages_sites (
   expires_at TIMESTAMPTZ,
   redirects JSONB NOT NULL DEFAULT '[]'::jsonb,
   headers JSONB NOT NULL DEFAULT '[]'::jsonb,
+  tags JSONB NOT NULL DEFAULT '[]'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
@@ -29,6 +30,8 @@ ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS current_version INTEGER NOT NUL
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS redirects JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS headers JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb;
+CREATE INDEX IF NOT EXISTS pages_sites_tags_idx ON pages_sites USING GIN (tags);
 CREATE INDEX IF NOT EXISTS pages_sites_created_idx ON pages_sites (created_at DESC);
 CREATE INDEX IF NOT EXISTS pages_sites_owner_idx ON pages_sites (owner);
 CREATE INDEX IF NOT EXISTS pages_sites_project_idx ON pages_sites (project_id);
@@ -144,16 +147,47 @@ CREATE TABLE IF NOT EXISTS pages_audit_log (
   detail JSONB NOT NULL DEFAULT '{}'::jsonb
 );
 CREATE INDEX IF NOT EXISTS pages_audit_log_action_idx ON pages_audit_log (action, id DESC);
+
+CREATE TABLE IF NOT EXISTS pages_webhooks (
+  id TEXT PRIMARY KEY,
+  url TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  events JSONB NOT NULL DEFAULT '["*"]'::jsonb,
+  secret TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS pages_webhook_deliveries (
+  id TEXT PRIMARY KEY,
+  webhook_id TEXT NOT NULL REFERENCES pages_webhooks(id) ON DELETE CASCADE,
+  event TEXT NOT NULL,
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_status_code INTEGER,
+  last_error TEXT NOT NULL DEFAULT '',
+  next_attempt_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  delivered_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS pages_webhook_deliveries_webhook_idx ON pages_webhook_deliveries (webhook_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS pages_webhook_deliveries_due_idx ON pages_webhook_deliveries (next_attempt_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS pages_webhook_deliveries_created_idx ON pages_webhook_deliveries (created_at);
 `;
 
 const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa,
   current_version AS "currentVersion", owner, project_id AS "projectId", task_id AS "taskId", source,
-  expires_at AS "expiresAt", redirects, headers, created_at AS "createdAt"`;
+  expires_at AS "expiresAt", redirects, headers, tags, created_at AS "createdAt"`;
 const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, created_at AS "createdAt"`;
 const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, title, description, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
 const DEPLOY_TOKEN_COLS = `id, site_id AS "siteId", token_hint AS "tokenHint", label, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
 const AUDIT_COLS = `id, at, action, subject_type AS "subjectType", subject_id AS "subjectId", detail`;
+const WEBHOOK_COLS = `id, url, description, events, secret, enabled, created_at AS "createdAt", updated_at AS "updatedAt"`;
+const WEBHOOK_DELIVERY_COLS = `id, webhook_id AS "webhookId", event, payload, status, attempts, last_status_code AS "lastStatusCode", last_error AS "lastError", next_attempt_at AS "nextAttemptAt", created_at AS "createdAt", updated_at AS "updatedAt", delivered_at AS "deliveredAt"`;
 
 const USAGE_BYTES_SQL = `(
   COALESCE((SELECT SUM(v.total_bytes) FROM pages_site_versions v
@@ -204,8 +238,8 @@ export class PgStore {
   // --- sites -------------------------------------------------------------
   async createSite(site) {
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, current_version, owner, project_id, task_id, source, expires_at, redirects, headers)
-       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING ${SITE_COLS}`,
+      `INSERT INTO pages_sites (id, name, sha256, file_count, total_bytes, status, spa, current_version, owner, project_id, task_id, source, expires_at, redirects, headers, tags)
+       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING ${SITE_COLS}`,
       [
         site.id,
         site.name,
@@ -221,6 +255,7 @@ export class PgStore {
         site.expiresAt || null,
         JSON.stringify(Array.isArray(site.redirects) ? site.redirects : []),
         JSON.stringify(Array.isArray(site.headers) ? site.headers : []),
+        JSON.stringify(Array.isArray(site.tags) ? site.tags : []),
       ],
     );
     return rows[0];
@@ -248,14 +283,19 @@ export class PgStore {
         where.push(`${col} = $${params.length}`);
       }
     }
-    if (filters.q && String(filters.q).trim()) {
-      params.push(`%${escapeLike(String(filters.q).trim())}%`);
-      const p = `$${params.length}`;
-      where.push(
-        `(name ILIKE ${p} ESCAPE '\\' OR id ILIKE ${p} ESCAPE '\\' OR owner ILIKE ${p} ESCAPE '\\'
-          OR project_id ILIKE ${p} ESCAPE '\\' OR task_id ILIKE ${p} ESCAPE '\\' OR source ILIKE ${p} ESCAPE '\\')`,
-      );
-    }
+    if (filters.tag) {
+        params.push(JSON.stringify([String(filters.tag)]));
+        where.push(`tags @> $${params.length}::jsonb`);
+      }
+      if (filters.q && String(filters.q).trim()) {
+        params.push(`%${escapeLike(String(filters.q).trim())}%`);
+        const p = `$${params.length}`;
+        where.push(
+          `(name ILIKE ${p} ESCAPE '\\' OR id ILIKE ${p} ESCAPE '\\' OR owner ILIKE ${p} ESCAPE '\\'
+            OR project_id ILIKE ${p} ESCAPE '\\' OR task_id ILIKE ${p} ESCAPE '\\' OR source ILIKE ${p} ESCAPE '\\'
+            OR tags::text ILIKE ${p} ESCAPE '\\')`,
+        );
+      }
     const { rows } = await this.pool.query(
       `SELECT ${SITE_COLS} FROM pages_sites WHERE ${where.join(' AND ')}
        ORDER BY created_at DESC, id DESC`,
@@ -275,12 +315,13 @@ export class PgStore {
       expiresAt: 'expires_at',
       redirects: 'redirects',
       headers: 'headers',
+      tags: 'tags',
     };
     const sets = [];
     const params = [];
     for (const [key, col] of Object.entries(cols)) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) {
-        const value = key === 'redirects' || key === 'headers'
+        const value = ['redirects', 'headers', 'tags'].includes(key)
           ? JSON.stringify(Array.isArray(patch[key]) ? patch[key] : [])
           : patch[key];
         params.push(value);
@@ -851,14 +892,158 @@ export class PgStore {
     );
   }
 
-  async listAudit({ limit = 100, action = null, subjectId = null } = {}) {
+  async listAudit({ limit = 100, action = null, subjectId = null, maxLimit = 500 } = {}) {
+    const cap = Math.max(1, Number(maxLimit) || 500);
     const { rows } = await this.pool.query(
       `SELECT ${AUDIT_COLS} FROM pages_audit_log
        WHERE ($1::text IS NULL OR action = $1)
          AND ($2::text IS NULL OR subject_id = $2)
        ORDER BY id DESC LIMIT $3`,
-      [action || null, subjectId || null, Math.min(Math.max(Number(limit) || 100, 1), 500)],
+      [action || null, subjectId || null, Math.min(Math.max(Number(limit) || 100, 1), cap)],
     );
     return rows;
+  }
+
+  // --- webhooks ----------------------------------------------------------
+  async createWebhook(row) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO pages_webhooks (id, url, description, events, secret, enabled)
+       VALUES ($1, $2, $3, $4::jsonb, $5, $6) RETURNING ${WEBHOOK_COLS}`,
+      [row.id, row.url, row.description || '', JSON.stringify(Array.isArray(row.events) ? row.events : ['*']), row.secret, row.enabled === undefined ? true : Boolean(row.enabled)],
+    );
+    return rows[0];
+  }
+
+  async getWebhook(id) {
+    const { rows } = await this.pool.query(
+      `SELECT ${WEBHOOK_COLS} FROM pages_webhooks WHERE id = $1`,
+      [id],
+    );
+    return rows[0] || null;
+  }
+
+  async listWebhooks() {
+    const { rows } = await this.pool.query(
+      `SELECT ${WEBHOOK_COLS} FROM pages_webhooks ORDER BY created_at ASC, id ASC`,
+    );
+    return rows;
+  }
+
+  async updateWebhook(id, patch = {}) {
+    const cols = {
+      url: 'url',
+      description: 'description',
+      events: 'events',
+      secret: 'secret',
+      enabled: 'enabled',
+    };
+    const sets = [];
+    const params = [];
+    for (const [key, col] of Object.entries(cols)) {
+      if (Object.prototype.hasOwnProperty.call(patch, key)) {
+        params.push(key === 'events' ? JSON.stringify(Array.isArray(patch[key]) ? patch[key] : ['*']) : patch[key]);
+        sets.push(`${col} = $${params.length}${key === 'events' ? '::jsonb' : ''}`);
+      }
+    }
+    if (sets.length === 0) return this.getWebhook(id);
+    params.push(id);
+    const { rows } = await this.pool.query(
+      `UPDATE pages_webhooks SET ${sets.join(', ')}, updated_at = now()
+       WHERE id = $${params.length} RETURNING ${WEBHOOK_COLS}`,
+      params,
+    );
+    return rows[0] || null;
+  }
+
+  async deleteWebhook(id) {
+    const { rows } = await this.pool.query(
+      `DELETE FROM pages_webhooks WHERE id = $1 RETURNING ${WEBHOOK_COLS}`,
+      [id],
+    );
+    return rows[0] || null;
+  }
+
+  async createWebhookDelivery(row) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO pages_webhook_deliveries (id, webhook_id, event, payload, status, attempts, last_status_code, last_error, next_attempt_at, delivered_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10) RETURNING ${WEBHOOK_DELIVERY_COLS}`,
+      [
+        row.id,
+        row.webhookId,
+        row.event,
+        JSON.stringify(row.payload ?? {}),
+        row.status || 'pending',
+        Number(row.attempts || 0),
+        row.lastStatusCode ?? null,
+        row.lastError || '',
+        row.nextAttemptAt || null,
+        row.deliveredAt || null,
+      ],
+    );
+    return rows[0];
+  }
+
+  async getWebhookDelivery(id) {
+    const { rows } = await this.pool.query(
+      `SELECT ${WEBHOOK_DELIVERY_COLS} FROM pages_webhook_deliveries WHERE id = $1`,
+      [id],
+    );
+    return rows[0] || null;
+  }
+
+  async updateWebhookDelivery(id, patch = {}) {
+    const cols = {
+      status: 'status',
+      attempts: 'attempts',
+      lastStatusCode: 'last_status_code',
+      lastError: 'last_error',
+      nextAttemptAt: 'next_attempt_at',
+      deliveredAt: 'delivered_at',
+    };
+    const sets = [];
+    const params = [];
+    for (const [key, col] of Object.entries(cols)) {
+      if (Object.prototype.hasOwnProperty.call(patch, key)) {
+        params.push(patch[key] ?? null);
+        sets.push(`${col} = $${params.length}`);
+      }
+    }
+    if (sets.length === 0) return this.getWebhookDelivery(id);
+    params.push(id);
+    const { rows } = await this.pool.query(
+      `UPDATE pages_webhook_deliveries SET ${sets.join(', ')}, updated_at = now()
+       WHERE id = $${params.length} RETURNING ${WEBHOOK_DELIVERY_COLS}`,
+      params,
+    );
+    return rows[0] || null;
+  }
+
+  async listWebhookDeliveries(webhookId, { limit = 50 } = {}) {
+    const cap = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    const { rows } = await this.pool.query(
+      `SELECT ${WEBHOOK_DELIVERY_COLS} FROM pages_webhook_deliveries
+       WHERE webhook_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2`,
+      [webhookId, cap],
+    );
+    return rows;
+  }
+
+  async listDueWebhookDeliveries(now = new Date(), limit = 20) {
+    const cap = Math.min(Math.max(Number(limit) || 20, 1), 100);
+    const { rows } = await this.pool.query(
+      `SELECT ${WEBHOOK_DELIVERY_COLS} FROM pages_webhook_deliveries
+       WHERE status = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= $1
+       ORDER BY next_attempt_at ASC, created_at ASC, id ASC LIMIT $2`,
+      [now instanceof Date ? now : new Date(now), cap],
+    );
+    return rows;
+  }
+
+  async deleteWebhookDeliveriesBefore(cutoff) {
+    const { rowCount } = await this.pool.query(
+      `DELETE FROM pages_webhook_deliveries WHERE status <> 'pending' AND created_at < $1`,
+      [cutoff instanceof Date ? cutoff : new Date(cutoff)],
+    );
+    return Number(rowCount || 0);
   }
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fsp from 'node:fs/promises';
@@ -8,6 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { startTestServer, TEST_TOKEN } from './helpers.js';
+import { verifyWebhookSignature } from '../sdk/fd-pages-client.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const binPath = path.resolve(here, '..', 'bin', 'fd-pages.js');
@@ -39,12 +41,12 @@ test('fd-pages CLI publishes html/directory, lists, rotates, clones, exports, QR
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.8.0');
+  assert.equal(r.stdout.trim(), '0.9.0');
 
   r = await runCli(['meta', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
   const meta = JSON.parse(r.stdout);
-  assert.equal(meta.version, '0.8.0');
+  assert.equal(meta.version, '0.9.0');
   assert.ok(meta.capabilities.includes('upload.html'));
 
   const htmlPath = path.join(tmp, 'landing.html');
@@ -295,4 +297,132 @@ test('fd-pages CLI v0.8: preflight, rules files, analytics CSV and version diff'
   assert.equal(diff.summary.added, 0);
   assert.deepEqual(diff.changed.map((f) => f.path), ['index.html']);
   assert.deepEqual(diff.removed.map((f) => f.path), ['app.css']);
+});
+
+test('fd-pages CLI v0.9: tags, audit CSV and webhook commands', async (t) => {
+  const { baseUrl, app } = await startTestServer(t, { webhookIntervalMs: 0 });
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'fd-pages-cli-v9-'));
+  t.after(async () => { await fsp.rm(tmp, { recursive: true, force: true }); });
+  const env = {
+    FD_PAGES_URL: baseUrl,
+    FD_PAGES_PUBLIC_URL: baseUrl,
+    PAGES_API_TOKEN: TEST_TOKEN,
+  };
+  const received = [];
+  const receiver = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      received.push({
+        headers: { ...req.headers },
+        rawBody: Buffer.concat(chunks).toString('utf8'),
+      });
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+    });
+  });
+  await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise((resolve) => receiver.close(resolve)); });
+  const hookUrl = `http://127.0.0.1:${receiver.address().port}/hook`;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const htmlPath = path.join(tmp, 'v9.html');
+  await fsp.writeFile(htmlPath, '<html><body><h1>cli v9</h1></body></html>', 'utf8');
+  let r = await runCli(['publish', htmlPath, '--name', 'cli-v9', '--slug', 'cli-v9-demo', '--tags', 'ERP,Demo,erp', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const pub = JSON.parse(r.stdout);
+  assert.deepEqual(pub.site.tags, ['erp', 'demo']);
+
+  r = await runCli(['sites', '--tag', 'ERP', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const tagged = JSON.parse(r.stdout);
+  assert.equal(tagged.tag, 'erp');
+  assert.equal(tagged.total, 1);
+  assert.deepEqual(tagged.sites[0].tags, ['erp', 'demo']);
+
+  r = await runCli(['update', pub.site.id, '--tags', '店铺,新标签', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).site.tags, ['店铺', '新标签']);
+  r = await runCli(['update', pub.site.id, '--clear-tags', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).site.tags, []);
+
+  // Webhook create -> secret returned once; list hides secret.
+  r = await runCli(['webhook', 'create', hookUrl, '--description', 'cli hook', '--events', 'site.created,webhook.test', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const created = JSON.parse(r.stdout);
+  const wh = created.webhook;
+  assert.equal(wh.url, hookUrl);
+  assert.deepEqual(wh.events, ['site.created', 'webhook.test']);
+  assert.ok(wh.secret.startsWith('whsec_'));
+  r = await runCli(['webhook', 'list', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const listed = JSON.parse(r.stdout);
+  assert.equal(listed.webhooks.length, 1);
+  assert.equal(listed.webhooks[0].secret, undefined);
+
+  // Test event via CLI; flush the in-process worker and verify HMAC signature.
+  r = await runCli(['webhook', 'test', wh.id, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const testDelivery = JSON.parse(r.stdout).delivery;
+  assert.equal(testDelivery.event, 'webhook.test');
+  await app.webhooks.flush();
+  await sleep(15);
+  await app.webhooks.flush();
+  assert.equal(received.length, 1);
+  const req = received[0];
+  assert.equal(req.headers['x-fd-pages-event'], 'webhook.test');
+  assert.equal(req.headers['x-fd-pages-delivery'], testDelivery.id);
+  assert.equal(verifyWebhookSignature(wh.secret, req.headers['x-fd-pages-timestamp'], req.rawBody, req.headers['x-fd-pages-signature']), true);
+
+  r = await runCli(['webhook', 'deliveries', wh.id, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const deliveries = JSON.parse(r.stdout).deliveries;
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].status, 'success');
+
+  // Publishing triggers site.created for the subscribed event.
+  r = await runCli(['publish', htmlPath, '--name', 'cli-v9-second', '--slug', 'cli-v9-second', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const second = JSON.parse(r.stdout);
+  await app.webhooks.flush();
+  await sleep(15);
+  await app.webhooks.flush();
+  assert.equal(received.length, 2);
+  assert.equal(received[1].headers['x-fd-pages-event'], 'site.created');
+  assert.equal(JSON.parse(received[1].rawBody).data.site.id, second.site.id);
+
+  // Update/disable/enable/rotate-secret/delete via CLI.
+  r = await runCli(['webhook', 'update', wh.id, '--disable', '--description', 'paused', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).webhook.enabled, false);
+  assert.equal(JSON.parse(r.stdout).webhook.description, 'paused');
+  r = await runCli(['webhook', 'update', wh.id, '--enable', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).webhook.enabled, true);
+  r = await runCli(['webhook', 'rotate-secret', wh.id, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  const rotated = JSON.parse(r.stdout).webhook;
+  assert.notEqual(rotated.secret, wh.secret);
+  assert.ok(rotated.secret.startsWith('whsec_'));
+
+  // Audit CSV export via CLI, filtered by action.
+  const auditFile = path.join(tmp, 'audit.csv');
+  r = await runCli(['audit', '--action', 'webhook.create', '--csv', '--out', auditFile, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).file, auditFile);
+  const auditCsv = await fsp.readFile(auditFile, 'utf8');
+  assert.ok(auditCsv.startsWith('id,at,action,subject_type,subject_id,detail\n'));
+  assert.ok(auditCsv.includes('webhook.create'));
+  assert.ok(auditCsv.includes(wh.id));
+  r = await runCli(['audit', '--action', 'webhook.create', '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).events.length, 1);
+
+  r = await runCli(['webhook', 'delete', wh.id, '--json'], env, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).ok, true);
+  r = await runCli(['webhook', 'delete', wh.id], env, tmp);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /webhook_not_found/);
 });

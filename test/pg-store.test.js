@@ -8,7 +8,7 @@ const url = process.env.TEST_DATABASE_URL;
 test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async () => {
   const store = new PgStore(url);
   await store.init();
-  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
+  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks CASCADE');
   await store.init();
   try {
     assert.equal(await store.health(), true);
@@ -25,10 +25,16 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       source: 'facet',
       redirects: [{ from: '/old', to: '/new', status: 301 }],
       headers: [{ source: '/*', headers: { 'X-Frame-Options': 'DENY' } }],
+      tags: ['erp', '演示'],
     });
     assert.equal(site.id, 'sit_test01');
     assert.deepEqual(site.redirects, [{ from: '/old', to: '/new', status: 301 }]);
     assert.deepEqual(site.headers, [{ source: '/*', headers: { 'X-Frame-Options': 'DENY' } }]);
+    assert.deepEqual(site.tags, ['erp', '演示']);
+    assert.equal((await store.listSites({ tag: 'erp' })).length, 1);
+    assert.equal((await store.listSites({ tag: '演示' })).length, 1);
+    assert.equal((await store.listSites({ tag: 'missing' })).length, 0);
+    assert.equal((await store.listSites({ q: '演示' })).length, 1);
     assert.equal(site.spa, false);
     assert.equal(site.fileCount, 3);
     assert.equal(Number(site.totalBytes), 1234);
@@ -179,6 +185,10 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     assert.equal(renamed.taskId, 't2');
     assert.equal(renamed.source, 's2');
     assert.equal((await store.updateSite('sit_missing', { name: 'x' })), null);
+    const retagged = await store.updateSite('sit_ver', { tags: ['店铺', 'erp'] });
+    assert.deepEqual(retagged.tags, ['店铺', 'erp']);
+    assert.equal((await store.listSites({ tag: '店铺' }))[0].id, 'sit_ver');
+    assert.deepEqual((await store.updateSite('sit_ver', { tags: [] })).tags, []);
 
     const prom = await store.setSiteCurrentVersion('sit_ver', {
       version: 2,
@@ -526,7 +536,7 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     // v0.2 -> v0.5 schema migration: an existing v0.2 database (no
     // current_version / access_code_hash / max_views / slug / versions / daily
     // views) migrates in place and keeps legacy rows readable with currentVersion=0.
-    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
+    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks CASCADE');
     await store.pool.query(`
       CREATE TABLE pages_sites (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -664,6 +674,100 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       assert.equal(deletedAnalytics.visitors, 2);
       assert.equal(await migrated.getUniqueVisitors(today, { shareId: 'sh_legacy_v2' }), 0);
       assert.deepEqual(await migrated.getAnalyticsPaths(today, { siteId: 'sit_legacy_v2' }), []);
+
+      // v0.9: tags on migrated sites and webhook subscriptions/deliveries.
+      assert.deepEqual(legacySite.tags, []);
+      const migratedTags = await migrated.updateSite('sit_legacy_v2', { tags: ['legacy', 'erp'] });
+      assert.deepEqual(migratedTags.tags, ['legacy', 'erp']);
+      assert.equal((await migrated.listSites({ tag: 'legacy' }))[0].id, 'sit_legacy_v2');
+
+      const hook = await migrated.createWebhook({
+        id: 'wh_pg01',
+        url: 'https://example.com/hook',
+        description: 'pg hook',
+        events: ['site.created', 'share.created'],
+        secret: 'whsec_pg_secret_123',
+        enabled: true,
+      });
+      assert.equal(hook.id, 'wh_pg01');
+      assert.deepEqual(hook.events, ['site.created', 'share.created']);
+      assert.equal(hook.enabled, true);
+      assert.equal((await migrated.getWebhook('wh_pg01')).secret, 'whsec_pg_secret_123');
+      assert.equal((await migrated.listWebhooks()).length, 1);
+      const updatedHook = await migrated.updateWebhook('wh_pg01', {
+        description: 'updated',
+        events: ['*'],
+        enabled: false,
+        secret: 'whsec_pg_secret_456',
+      });
+      assert.equal(updatedHook.description, 'updated');
+      assert.deepEqual(updatedHook.events, ['*']);
+      assert.equal(updatedHook.enabled, false);
+      assert.equal(updatedHook.secret, 'whsec_pg_secret_456');
+      assert.equal((await migrated.updateWebhook('wh_missing', { enabled: true })), null);
+      assert.equal((await migrated.deleteWebhook('wh_missing')), null);
+
+      const oldDelivery = await migrated.createWebhookDelivery({
+        id: 'whd_pg_old',
+        webhookId: 'wh_pg01',
+        event: 'site.created',
+        payload: { id: 'evt_pg1', event: 'site.created', data: { siteId: 'sit_legacy_v2' } },
+        status: 'success',
+        attempts: 1,
+        lastStatusCode: 200,
+        lastError: '',
+        nextAttemptAt: null,
+        deliveredAt: new Date(),
+      });
+      assert.equal(oldDelivery.id, 'whd_pg_old');
+      assert.equal(oldDelivery.status, 'success');
+      assert.equal(oldDelivery.lastStatusCode, 200);
+      const dueDelivery = await migrated.createWebhookDelivery({
+        id: 'whd_pg_due',
+        webhookId: 'wh_pg01',
+        event: 'share.created',
+        payload: { event: 'share.created' },
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: new Date(Date.now() - 1000),
+      });
+      assert.equal((await migrated.getWebhookDelivery('whd_pg_due')).event, 'share.created');
+      assert.deepEqual((await migrated.listWebhookDeliveries('wh_pg01', { limit: 10 })).map((d) => d.id).sort(), ['whd_pg_due', 'whd_pg_old']);
+      assert.deepEqual((await migrated.listDueWebhookDeliveries(new Date(), 10)).map((d) => d.id), ['whd_pg_due']);
+      const updatedDelivery = await migrated.updateWebhookDelivery('whd_pg_due', {
+        status: 'success',
+        attempts: 1,
+        lastStatusCode: 204,
+        lastError: '',
+        nextAttemptAt: null,
+        deliveredAt: new Date(),
+      });
+      assert.equal(updatedDelivery.status, 'success');
+      assert.equal(updatedDelivery.lastStatusCode, 204);
+      assert.ok(updatedDelivery.deliveredAt instanceof Date);
+      assert.deepEqual(await migrated.listDueWebhookDeliveries(new Date(), 10), []);
+      assert.equal(await migrated.deleteWebhookDeliveriesBefore(new Date(Date.now() + 60_000)), 2);
+      assert.deepEqual(await migrated.listWebhookDeliveries('wh_pg01'), []);
+
+      const cascadeDelivery = await migrated.createWebhookDelivery({
+        id: 'whd_pg_cascade',
+        webhookId: 'wh_pg01',
+        event: 'webhook.test',
+        payload: {},
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: new Date(),
+      });
+      assert.equal(cascadeDelivery.webhookId, 'wh_pg01');
+      const deletedHook = await migrated.deleteWebhook('wh_pg01');
+      assert.equal(deletedHook.id, 'wh_pg01');
+      assert.equal(await migrated.getWebhook('wh_pg01'), null);
+      assert.equal(await migrated.getWebhookDelivery('whd_pg_cascade'), null);
+
+      // listAudit honours maxLimit for larger export windows.
+      await migrated.audit('audit.export.probe', 'system', 'probe', { n: 1 });
+      assert.equal((await migrated.listAudit({ limit: 600 })).length, 1);
+      assert.equal((await migrated.listAudit({ limit: 600, maxLimit: 10000 })).length, 1);
 
       await migrated.deleteSite('sit_legacy_v2');
       assert.equal(await migrated.getDeployToken('sit_legacy_v2', 'dpt_test_v7'), null);

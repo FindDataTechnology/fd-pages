@@ -1,6 +1,6 @@
 {
   "name": "fd-pages",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "description": "Controlled sharing of user-built pages under pages.finddatatech.cloud",
   "type": "module",

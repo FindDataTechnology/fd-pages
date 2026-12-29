@@ -1,6 +1,15 @@
 // Zero-dependency client for the fd-pages internal management API. Intended
 // for Node 22 services (萬星 / FACET / harness backends) calling fd-pages over
 // the cluster-internal Service URL http://fd-pages.fd-prod.svc.cluster.local.
+import crypto from 'node:crypto';
+
+export function verifyWebhookSignature(secret, timestamp, rawBody, signature) {
+  const expected = `sha256=${crypto.createHmac('sha256', String(secret)).update(`${timestamp}.${rawBody}`).digest('hex')}`;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(String(signature || ''), 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 export class PagesApiError extends Error {
   constructor(status, code, message) {
     super(message || `fd-pages request failed (${status})`);
@@ -55,7 +64,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
     return data;
   }
 
-  function siteQuery({ name, spa, ttlHours, label, accessCode, maxViews, slug, title, description, owner, projectId, taskId, source, expiresAt } = {}) {
+  function siteQuery({ name, spa, ttlHours, label, accessCode, maxViews, slug, title, description, owner, projectId, taskId, source, expiresAt, tags } = {}) {
     return buildQuery({
       name,
       spa: spa ? '1' : undefined,
@@ -70,6 +79,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       project_id: projectId,
       task_id: taskId,
       source,
+      tags: Array.isArray(tags) ? tags.join(',') : tags,
       expires_at: expiresAt instanceof Date ? expiresAt.toISOString() : expiresAt,
     });
   }
@@ -123,13 +133,14 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    listSites({ owner, projectId, taskId, source, q, sort, limit, offset } = {}) {
+    listSites({ owner, projectId, taskId, source, q, tag, sort, limit, offset } = {}) {
       return request(`/v1/sites${buildQuery({
         owner,
         project_id: projectId,
         task_id: taskId,
         source,
         q,
+        tag,
         sort,
         limit,
         offset,
@@ -142,7 +153,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
 
     updateSite(siteId, patch = {}) {
       const body = {};
-      for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source', 'redirects', 'headers']) {
+      for (const key of ['name', 'spa', 'owner', 'projectId', 'taskId', 'source', 'tags', 'redirects', 'headers']) {
         if (patch[key] !== undefined) body[key] = patch[key];
       }
       if (patch.expiresAt !== undefined) {
@@ -272,11 +283,12 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    batchSites({ action, siteIds, expiresAt } = {}) {
+    batchSites({ action, siteIds, expiresAt, tags } = {}) {
       const body = { action, site_ids: siteIds };
       if (expiresAt !== undefined) {
         body.expires_at = expiresAt instanceof Date ? expiresAt.toISOString() : expiresAt;
       }
+      if (tags !== undefined) body.tags = tags;
       return request('/v1/sites/batch', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -415,6 +427,94 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
 
     listAudit({ limit, action, subjectId } = {}) {
       return request(`/v1/audit${buildQuery({ limit, action, subject_id: subjectId })}`);
+    },
+
+    async exportAuditCsv({ limit, action, subjectId } = {}) {
+      const query = buildQuery({ limit, action, subject_id: subjectId, format: 'csv' });
+      const res = await fetchImpl(`${base}/v1/audit/export${query}`, { headers: authHeaders });
+      const text = await res.text();
+      if (!res.ok) {
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = null;
+        }
+        throw new PagesApiError(
+          res.status,
+          data?.error?.code || `http_${res.status}`,
+          data?.error?.message || text || res.statusText,
+        );
+      }
+      return text;
+    },
+
+    listWebhooks() {
+      return request('/v1/webhooks');
+    },
+
+    createWebhook({ url, description, events, enabled, secret } = {}) {
+      const body = { url };
+      if (description !== undefined) body.description = description;
+      if (events !== undefined) body.events = events;
+      if (enabled !== undefined) body.enabled = enabled;
+      if (secret !== undefined) body.secret = secret;
+      return request('/v1/webhooks', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        contentType: 'application/json',
+      });
+    },
+
+    getWebhook(webhookId) {
+      return request(`/v1/webhooks/${encodeURIComponent(webhookId)}`);
+    },
+
+    updateWebhook(webhookId, patch = {}) {
+      const body = {};
+      for (const key of ['url', 'description', 'events', 'enabled']) {
+        if (patch[key] !== undefined) body[key] = patch[key];
+      }
+      return request(`/v1/webhooks/${encodeURIComponent(webhookId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+        contentType: 'application/json',
+      });
+    },
+
+    deleteWebhook(webhookId) {
+      return request(`/v1/webhooks/${encodeURIComponent(webhookId)}`, { method: 'DELETE' });
+    },
+
+    rotateWebhookSecret(webhookId) {
+      return request(`/v1/webhooks/${encodeURIComponent(webhookId)}/rotate-secret`, {
+        method: 'POST',
+        body: '{}',
+        contentType: 'application/json',
+      });
+    },
+
+    testWebhook(webhookId) {
+      return request(`/v1/webhooks/${encodeURIComponent(webhookId)}/test`, {
+        method: 'POST',
+        body: '{}',
+        contentType: 'application/json',
+      });
+    },
+
+    listWebhookDeliveries(webhookId, { limit } = {}) {
+      return request(`/v1/webhooks/${encodeURIComponent(webhookId)}/deliveries${buildQuery({ limit })}`);
+    },
+
+    retryWebhookDelivery(webhookId, deliveryId) {
+      return request(
+        `/v1/webhooks/${encodeURIComponent(webhookId)}/deliveries/${encodeURIComponent(deliveryId)}/retry`,
+        {
+          method: 'POST',
+          body: '{}',
+          contentType: 'application/json',
+        },
+      );
     },
 
     listReports(status) {

@@ -12,12 +12,31 @@ import {
   newShareToken,
   newSiteId,
   newVersionId,
+  newWebhookId,
+  newWebhookSecret,
   serializeDeployToken,
   serializeReport,
   serializeShare,
   serializeSite,
   serializeSiteVersion,
+  serializeWebhook,
+  serializeWebhookDelivery,
 } from './store-util.js';
+import {
+  MAX_SITE_TAGS,
+  SiteTagError,
+  normalizeTagFilter,
+  normalizeTags,
+  parseTagsFromParams,
+} from './site-tags.js';
+import {
+  MAX_WEBHOOK_EVENTS,
+  WEBHOOK_EVENTS,
+  WebhookConfigError,
+  createWebhookDispatcher,
+  normalizeWebhookEvents,
+} from './webhooks.js';
+import { adminConsoleHtml } from './admin-console.js';
 import { hashAccessCode, parseCookies, safeEqual, unlockCookie, verifyAccessCode } from './access-code.js';
 import { createGcRunner } from './gc.js';
 import { extractZip, ZipError } from './zip.js';
@@ -362,11 +381,19 @@ function validateTtl(value, config) {
 
 function parseSiteMeta(params) {
   const read = (key) => String(params.get(key) || '').trim().slice(0, 120);
+  let tags;
+  try {
+    tags = parseTagsFromParams(params);
+  } catch (err) {
+    if (err instanceof SiteTagError) throw new HttpError(400, err.code, err.message);
+    throw err;
+  }
   return {
     owner: read('owner'),
     projectId: read('project_id'),
     taskId: read('task_id'),
     source: read('source'),
+    tags,
   };
 }
 
@@ -409,6 +436,41 @@ function parseSiteRulePatch(body, patch) {
       if (err instanceof SiteRuleError) throw new HttpError(400, err.code, err.message);
       throw err;
     }
+  }
+}
+
+function parseWebhookUrl(value) {
+  if (typeof value !== 'string') {
+    throw new HttpError(400, 'invalid_url', 'url must be an http(s) URL');
+  }
+  const raw = value.trim();
+  if (!raw || raw.length > 1000) {
+    throw new HttpError(400, 'invalid_url', 'url must be an http(s) URL up to 1000 characters');
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new HttpError(400, 'invalid_url', 'url must be an http(s) URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new HttpError(400, 'invalid_url', 'url must use http or https');
+  }
+  return raw;
+}
+
+function parseWebhookDescription(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw new HttpError(400, 'invalid_description', 'description must be a string');
+  return value.trim().slice(0, 200);
+}
+
+function parseWebhookEventsInput(value) {
+  try {
+    return normalizeWebhookEvents(value);
+  } catch (err) {
+    if (err instanceof WebhookConfigError) throw new HttpError(400, err.code, err.message);
+    throw err;
   }
 }
 
@@ -697,6 +759,20 @@ export function createApp({ store, config, logger = console }) {
   }
 
   const gc = createGcRunner({ store, config, sitesDir, tmpDir, logger, audit });
+  const webhooks = createWebhookDispatcher({ store, config, logger });
+
+  async function emitEvent(event, data) {
+    try {
+      await webhooks.emit(event, data);
+    } catch (err) {
+      logger.error?.(JSON.stringify({
+        level: 'error',
+        msg: 'webhook enqueue failed',
+        event,
+        error: err?.message || String(err),
+      }));
+    }
+  }
 
   async function receiveUpload(req) {
     const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
@@ -834,6 +910,7 @@ export function createApp({ store, config, logger = console }) {
         ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}),
         ...meta,
       });
+      await emitEvent('site.created', { site: serializeSite(row) });
       return row;
     } finally {
       await upload.cleanup();
@@ -974,6 +1051,16 @@ export function createApp({ store, config, logger = console }) {
         note,
         ...auditExtra,
       });
+      await emitEvent('site.version.created', {
+        siteId: site.id,
+        siteName: site.name,
+        version: versionNumber,
+        sha256: upload.sha256,
+        fileCount: upload.fileCount,
+        totalBytes: upload.totalBytes,
+        note,
+        ...auditExtra,
+      });
       return { site, versionRow, versionNumber };
     } finally {
       await upload.cleanup();
@@ -1040,6 +1127,14 @@ export function createApp({ store, config, logger = console }) {
     });
     if (!updated) return sendError(res, 404, 'site_not_found', 'site not found');
     await audit('site.version.activate', 'site', siteId, { version: Number(version) });
+    await emitEvent('site.version.activated', {
+      siteId,
+      siteName: updated.name,
+      version: Number(version),
+      sha256: row.sha256,
+      fileCount: row.fileCount,
+      totalBytes: row.totalBytes,
+    });
     return sendJson(res, 200, { site: serializeSite(updated), version: serializeSiteVersion(row, updated.currentVersion) });
   }
 
@@ -1090,6 +1185,10 @@ export function createApp({ store, config, logger = console }) {
       description,
       hasAccessCode: Boolean(accessCodeHash),
       maxViews,
+    });
+    await emitEvent('share.created', {
+      site: { id: row.id, name: row.name },
+      share: shareView(config, shareRow),
     });
     return sendJson(res, 201, {
       site: serializeSite(row),
@@ -1415,6 +1514,7 @@ export function createApp({ store, config, logger = console }) {
       contact,
     });
     await audit('report.create', 'report', row.id, { hasToken: Boolean(token), siteId });
+    await emitEvent('report.created', { report: serializeReport(row) });
     notifyAlert(
       'report.created',
       {
@@ -1472,10 +1572,16 @@ export function createApp({ store, config, logger = console }) {
           'shares.qr_png',
           'analytics.traffic',
           'analytics.export',
+          'sites.tags',
+          'webhooks.events',
+          'webhooks.deliveries',
+          'audit.export',
+          'admin_console',
           'upload.html',
           'unlock.json',
           'range',
         ],
+        webhookEvents: WEBHOOK_EVENTS,
         limits: {
           maxSiteBytes: config.maxSiteBytes,
           maxFiles: config.maxFiles,
@@ -1487,6 +1593,12 @@ export function createApp({ store, config, logger = console }) {
           maxRedirects: MAX_REDIRECTS,
           maxHeaderRules: MAX_HEADER_RULES,
           analyticsRetentionDays: config.analyticsRetentionDays,
+          maxTags: MAX_SITE_TAGS,
+          maxWebhooks: config.maxWebhooks,
+          maxWebhookEvents: MAX_WEBHOOK_EVENTS,
+          webhookMaxAttempts: config.webhookMaxAttempts,
+          webhookTimeoutMs: config.webhookTimeoutMs,
+          webhookDeliveryRetentionDays: config.webhookDeliveryRetentionDays,
         },
       });
     }
@@ -1498,6 +1610,13 @@ export function createApp({ store, config, logger = console }) {
         throw new HttpError(400, 'invalid_sort', 'sort must be one of created, name, bytes, files');
       }
       const q = (url.searchParams.get('q') || '').trim().slice(0, 100);
+      let tag = null;
+      try {
+        tag = normalizeTagFilter(url.searchParams.get('tag'));
+      } catch (err) {
+        if (err instanceof SiteTagError) throw new HttpError(400, err.code, err.message);
+        throw err;
+      }
       const { limit, offset } = parsePagination(url);
       const filters = {
         owner: url.searchParams.get('owner') || '',
@@ -1505,6 +1624,7 @@ export function createApp({ store, config, logger = console }) {
         taskId: url.searchParams.get('task_id') || '',
         source: url.searchParams.get('source') || '',
         q,
+        tag: tag || '',
       };
       const sites = await store.listSites(filters);
       const createdAt = (s) => new Date(s.createdAt || 0).getTime();
@@ -1524,7 +1644,7 @@ export function createApp({ store, config, logger = console }) {
           shares: shares.filter((sh) => !sh.revokedAt).map((sh) => shareView(config, sh)),
         });
       }
-      return sendJson(res, 200, { sites: out, total, limit, offset, sort: rawSort, q });
+      return sendJson(res, 200, { sites: out, total, limit, offset, sort: rawSort, q, tag });
     }
     if (pathname === '/v1/sites/preflight' && method === 'POST') {
       const strict = ['1', 'true'].includes(String(url.searchParams.get('strict') || '').toLowerCase());
@@ -1556,8 +1676,8 @@ export function createApp({ store, config, logger = console }) {
     if (pathname === '/v1/sites/batch' && method === 'POST') {
       const body = await readJsonBody(req, 16 * 1024);
       const action = body.action;
-      if (!['delete', 'set_expires', 'clear_expires'].includes(action)) {
-        throw new HttpError(400, 'invalid_action', 'action must be one of delete, set_expires, clear_expires');
+      if (!['delete', 'set_expires', 'clear_expires', 'set_tags'].includes(action)) {
+        throw new HttpError(400, 'invalid_action', 'action must be one of delete, set_expires, clear_expires, set_tags');
       }
       const rawIds = body.site_ids;
       if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 100) {
@@ -1572,6 +1692,7 @@ export function createApp({ store, config, logger = console }) {
         if (!ids.includes(id)) ids.push(id);
       }
       let expiresAt = null;
+      let batchTags = null;
       if (action === 'set_expires') {
         if (!Object.prototype.hasOwnProperty.call(body, 'expires_at')) {
           throw new HttpError(400, 'invalid_expires_at', 'expires_at is required for set_expires');
@@ -1579,6 +1700,17 @@ export function createApp({ store, config, logger = console }) {
         expiresAt = parseSiteExpiresAt(body.expires_at);
         if (!expiresAt) {
           throw new HttpError(400, 'invalid_expires_at', 'expires_at is required for set_expires');
+        }
+      }
+      if (action === 'set_tags') {
+        if (!Object.prototype.hasOwnProperty.call(body, 'tags')) {
+          throw new HttpError(400, 'invalid_tags', 'tags is required for set_tags');
+        }
+        try {
+          batchTags = normalizeTags(body.tags);
+        } catch (err) {
+          if (err instanceof SiteTagError) throw new HttpError(400, err.code, err.message);
+          throw err;
         }
       }
       const results = [];
@@ -1595,20 +1727,25 @@ export function createApp({ store, config, logger = console }) {
           await store.deleteSite(site.id);
           await fsp.rm(path.join(sitesDir, site.id), { recursive: true, force: true }).catch(() => {});
           await audit('site.delete', 'site', site.id, { name: site.name, batch: true });
+          await emitEvent('site.deleted', { site: serializeSite(site), batch: true });
           results.push({ siteId, ok: true });
           succeeded += 1;
           continue;
         }
-        const nextExpiresAt = action === 'set_expires' ? expiresAt : null;
-        const row = await store.updateSite(site.id, { expiresAt: nextExpiresAt });
+        const patch = action === 'set_tags'
+          ? { tags: batchTags }
+          : { expiresAt: action === 'set_expires' ? expiresAt : null };
+        const row = await store.updateSite(site.id, patch);
         if (!row) {
           results.push({ siteId, ok: false, code: 'site_not_found' });
           failed += 1;
           continue;
         }
         await audit('site.update', 'site', row.id, {
-          fields: ['expiresAt'],
-          expiresAt: nextExpiresAt ? nextExpiresAt.toISOString() : null,
+          fields: action === 'set_tags' ? ['tags'] : ['expiresAt'],
+          ...(action === 'set_tags'
+            ? { tags: batchTags }
+            : { expiresAt: patch.expiresAt ? patch.expiresAt.toISOString() : null }),
           batch: true,
         });
         results.push({ siteId, ok: true, site: serializeSite(row) });
@@ -1696,6 +1833,7 @@ export function createApp({ store, config, logger = console }) {
             continue;
           }
           await audit('share.revoke', 'share', row.id, { siteId: row.siteId, batch: true });
+          await emitEvent('share.revoked', { share: shareView(config, row), batch: true });
           results.push({ shareId, ok: true });
           succeeded += 1;
           continue;
@@ -1748,6 +1886,7 @@ export function createApp({ store, config, logger = console }) {
           expiredSiteRetentionHours: config.gcExpiredSiteRetentionHours,
           tmpRetentionHours: config.gcTmpRetentionHours,
           analyticsRetentionDays: config.analyticsRetentionDays,
+          webhookDeliveryRetentionDays: config.webhookDeliveryRetentionDays,
         },
       });
     }
@@ -1815,6 +1954,167 @@ export function createApp({ store, config, logger = console }) {
       const subjectId = url.searchParams.get('subject_id') || null;
       const rows = await store.listAudit({ limit, action, subjectId });
       return sendJson(res, 200, { events: rows.map(serializeAuditRow) });
+    }
+    if (pathname === '/v1/audit/export' && method === 'GET') {
+      const format = String(url.searchParams.get('format') || 'csv').toLowerCase();
+      if (format !== 'csv') throw new HttpError(400, 'invalid_format', 'format must be csv');
+      const limitRaw = Number(url.searchParams.get('limit') || 5000);
+      const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.floor(limitRaw), 1), 10000) : 5000;
+      const action = url.searchParams.get('action') || null;
+      const subjectId = url.searchParams.get('subject_id') || null;
+      const rows = await store.listAudit({ limit, action, subjectId, maxLimit: 10000 });
+      const lines = ['id,at,action,subject_type,subject_id,detail'];
+      for (const row of rows) {
+        const at = row.at ? new Date(row.at).toISOString() : '';
+        lines.push([
+          row.id,
+          at,
+          row.action,
+          row.subjectType,
+          row.subjectId,
+          JSON.stringify(row.detail ?? {}),
+        ].map(csvCell).join(','));
+      }
+      const body = Buffer.from(`${lines.join('\n')}\n`, 'utf8');
+      const day = new Date().toISOString().slice(0, 10);
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="fd-pages-audit-${day}.csv"`,
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(body);
+    }
+    if (pathname === '/v1/webhooks' && method === 'GET') {
+      const rows = await store.listWebhooks();
+      return sendJson(res, 200, { webhooks: rows.map((row) => serializeWebhook(row)), total: rows.length });
+    }
+    if (pathname === '/v1/webhooks' && method === 'POST') {
+      const body = await readJsonBody(req, 16 * 1024);
+      const urlValue = parseWebhookUrl(body.url);
+      const description = parseWebhookDescription(body.description);
+      const events = parseWebhookEventsInput(body.events);
+      let enabled = true;
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'invalid_enabled', 'enabled must be a boolean');
+        enabled = body.enabled;
+      }
+      let secret = newWebhookSecret();
+      if (body.secret !== undefined && body.secret !== null && body.secret !== '') {
+        if (typeof body.secret !== 'string' || body.secret.trim().length < 8 || body.secret.trim().length > 128) {
+          throw new HttpError(400, 'invalid_secret', 'secret must be a string between 8 and 128 characters');
+        }
+        secret = body.secret.trim();
+      }
+      const existing = await store.listWebhooks();
+      if (existing.length >= config.maxWebhooks) {
+        throw new HttpError(429, 'quota_exceeded', 'webhook count quota exceeded');
+      }
+      const row = await store.createWebhook({
+        id: newWebhookId(),
+        url: urlValue,
+        description,
+        events,
+        secret,
+        enabled,
+      });
+      await audit('webhook.create', 'webhook', row.id, { url: urlValue, description, events, enabled });
+      return sendJson(res, 201, { webhook: serializeWebhook(row, { includeSecret: true }) });
+    }
+    const webhookTestMatch = /^\/v1\/webhooks\/([A-Za-z0-9_]+)\/test$/.exec(pathname);
+    if (webhookTestMatch && method === 'POST') {
+      const webhook = await store.getWebhook(webhookTestMatch[1]);
+      if (!webhook) return sendError(res, 404, 'webhook_not_found', 'webhook not found');
+      if (!webhook.enabled) return sendError(res, 409, 'webhook_disabled', 'webhook is disabled');
+      const delivery = await webhooks.enqueueTest(webhook);
+      await audit('webhook.test', 'webhook', webhook.id, { deliveryId: delivery.id });
+      return sendJson(res, 202, { ok: true, delivery: serializeWebhookDelivery(delivery) });
+    }
+    const webhookRotateMatch = /^\/v1\/webhooks\/([A-Za-z0-9_]+)\/rotate-secret$/.exec(pathname);
+    if (webhookRotateMatch && method === 'POST') {
+      const existing = await store.getWebhook(webhookRotateMatch[1]);
+      if (!existing) return sendError(res, 404, 'webhook_not_found', 'webhook not found');
+      const secret = newWebhookSecret();
+      const row = await store.updateWebhook(existing.id, { secret });
+      await audit('webhook.rotate_secret', 'webhook', existing.id, {});
+      return sendJson(res, 200, { webhook: serializeWebhook(row, { includeSecret: true }) });
+    }
+    const webhookDeliveriesMatch = /^\/v1\/webhooks\/([A-Za-z0-9_]+)\/deliveries$/.exec(pathname);
+    if (webhookDeliveriesMatch && method === 'GET') {
+      const webhook = await store.getWebhook(webhookDeliveriesMatch[1]);
+      if (!webhook) return sendError(res, 404, 'webhook_not_found', 'webhook not found');
+      const rawLimit = Number(url.searchParams.get('limit') || 50);
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 200) : 50;
+      const rows = await store.listWebhookDeliveries(webhook.id, { limit });
+      return sendJson(res, 200, {
+        webhook: serializeWebhook(webhook),
+        deliveries: rows.map(serializeWebhookDelivery),
+      });
+    }
+    const webhookRetryMatch = /^\/v1\/webhooks\/([A-Za-z0-9_]+)\/deliveries\/([A-Za-z0-9_]+)\/retry$/.exec(pathname);
+    if (webhookRetryMatch && method === 'POST') {
+      const webhook = await store.getWebhook(webhookRetryMatch[1]);
+      if (!webhook) return sendError(res, 404, 'webhook_not_found', 'webhook not found');
+      const delivery = await store.getWebhookDelivery(webhookRetryMatch[2]);
+      if (!delivery || delivery.webhookId !== webhook.id) {
+        return sendError(res, 404, 'delivery_not_found', 'webhook delivery not found');
+      }
+      if (delivery.status === 'success') {
+        return sendError(res, 409, 'delivery_already_succeeded', 'delivery already succeeded');
+      }
+      if (!webhook.enabled) return sendError(res, 409, 'webhook_disabled', 'webhook is disabled');
+      const updated = await store.updateWebhookDelivery(delivery.id, {
+        status: 'pending',
+        attempts: 0,
+        lastStatusCode: null,
+        lastError: '',
+        nextAttemptAt: new Date(),
+        deliveredAt: null,
+      });
+      await audit('webhook.delivery.retry', 'webhook', webhook.id, { deliveryId: delivery.id });
+      webhooks.kick();
+      return sendJson(res, 200, { ok: true, delivery: serializeWebhookDelivery(updated) });
+    }
+    const webhookMatch = /^\/v1\/webhooks\/([A-Za-z0-9_]+)$/.exec(pathname);
+    if (webhookMatch && method === 'GET') {
+      const webhook = await store.getWebhook(webhookMatch[1]);
+      if (!webhook) return sendError(res, 404, 'webhook_not_found', 'webhook not found');
+      const deliveries = await store.listWebhookDeliveries(webhook.id, { limit: 20 });
+      return sendJson(res, 200, {
+        webhook: serializeWebhook(webhook),
+        deliveries: deliveries.map(serializeWebhookDelivery),
+      });
+    }
+    if (webhookMatch && method === 'PATCH') {
+      const existing = await store.getWebhook(webhookMatch[1]);
+      if (!existing) return sendError(res, 404, 'webhook_not_found', 'webhook not found');
+      const body = await readJsonBody(req, 16 * 1024);
+      const patch = {};
+      if (Object.prototype.hasOwnProperty.call(body, 'url')) patch.url = parseWebhookUrl(body.url);
+      if (Object.prototype.hasOwnProperty.call(body, 'description')) patch.description = parseWebhookDescription(body.description);
+      if (Object.prototype.hasOwnProperty.call(body, 'events')) patch.events = parseWebhookEventsInput(body.events);
+      if (Object.prototype.hasOwnProperty.call(body, 'enabled')) {
+        if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'invalid_enabled', 'enabled must be a boolean');
+        patch.enabled = body.enabled;
+      }
+      if (Object.keys(patch).length === 0) {
+        throw new HttpError(400, 'empty_update', 'provide at least one of url, description, events, enabled');
+      }
+      const row = await store.updateWebhook(existing.id, patch);
+      await audit('webhook.update', 'webhook', existing.id, {
+        fields: Object.keys(patch),
+        ...(patch.url !== undefined ? { url: patch.url } : {}),
+        ...(patch.events !== undefined ? { events: patch.events } : {}),
+        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      });
+      return sendJson(res, 200, { webhook: serializeWebhook(row) });
+    }
+    if (webhookMatch && method === 'DELETE') {
+      const deleted = await store.deleteWebhook(webhookMatch[1]);
+      if (!deleted) return sendError(res, 404, 'webhook_not_found', 'webhook not found');
+      await audit('webhook.delete', 'webhook', deleted.id, { url: deleted.url });
+      return sendJson(res, 200, { ok: true, id: deleted.id });
     }
     if (pathname === '/v1/gc' && method === 'POST') {
       const result = await gc.runOnce();
@@ -1916,6 +2216,7 @@ export function createApp({ store, config, logger = console }) {
           expiresAt: source.expiresAt || null,
           redirects: source.redirects || [],
           headers: source.headers || [],
+          tags: source.tags || [],
         });
         await store.createSiteVersion({
           id: newVersionId(),
@@ -2045,8 +2346,16 @@ export function createApp({ store, config, logger = console }) {
         break;
       }
       parseSiteRulePatch(body, patch);
+      if (Object.prototype.hasOwnProperty.call(body, 'tags')) {
+        try {
+          patch.tags = normalizeTags(body.tags);
+        } catch (err) {
+          if (err instanceof SiteTagError) throw new HttpError(400, err.code, err.message);
+          throw err;
+        }
+      }
       if (Object.keys(patch).length === 0) {
-        throw new HttpError(400, 'empty_update', 'provide at least one of name, spa, owner, projectId, taskId, source, expires_at, redirects, headers');
+        throw new HttpError(400, 'empty_update', 'provide at least one of name, spa, owner, projectId, taskId, source, tags, expires_at, redirects, headers');
       }
       const row = await store.updateSite(siteMatch[1], patch);
       if (!row) return sendError(res, 404, 'site_not_found', 'site not found');
@@ -2063,6 +2372,7 @@ export function createApp({ store, config, logger = console }) {
       await store.deleteSite(site.id);
       await fsp.rm(path.join(sitesDir, site.id), { recursive: true, force: true }).catch(() => {});
       await audit('site.delete', 'site', site.id, { name: site.name });
+      await emitEvent('site.deleted', { site: serializeSite(site) });
       return sendJson(res, 200, { ok: true, id: site.id });
     }
 
@@ -2176,6 +2486,10 @@ export function createApp({ store, config, logger = console }) {
         hasAccessCode: Boolean(accessCodeHash),
         maxViews,
       });
+      await emitEvent('share.created', {
+        site: { id: site.id, name: site.name },
+        share: shareView(config, row),
+      });
       return sendJson(res, 201, { share: shareView(config, row) });
     }
 
@@ -2261,6 +2575,7 @@ export function createApp({ store, config, logger = console }) {
       const row = await store.revokeShare(shareMatch[1], shareMatch[2]);
       if (!row) return sendError(res, 404, 'share_not_found', 'active share not found');
       await audit('share.revoke', 'share', row.id, { siteId: row.siteId });
+      await emitEvent('share.revoked', { share: shareView(config, row) });
       return sendJson(res, 200, { ok: true, share: shareView(config, row) });
     }
 
@@ -2314,6 +2629,10 @@ export function createApp({ store, config, logger = console }) {
             siteId: linkedShare.siteId,
             reportId: report.id,
           });
+          await emitEvent('share.revoked', {
+            share: shareView(config, revokedRow),
+            reportId: report.id,
+          });
         }
         target = {
           scope: 'share',
@@ -2334,10 +2653,21 @@ export function createApp({ store, config, logger = console }) {
           reportId: report.id,
           reason: 'report_takedown',
         });
+        await emitEvent('site.deleted', {
+          site: serializeSite(site),
+          reportId: report.id,
+          reason: 'report_takedown',
+        });
         target = { scope: 'site', siteId: site.id, deleted: true };
       }
       const updated = await store.updateReportStatus(report.id, 'actioned');
       await audit('report.takedown', 'report', report.id, { scope, ...target });
+      await emitEvent('report.takedown', {
+        reportId: report.id,
+        scope,
+        target,
+        report: serializeReport(updated),
+      });
       notifyAlert(
         'report.takedown',
         { reportId: report.id, siteId: target.siteId || null, scope },
@@ -2374,6 +2704,17 @@ export function createApp({ store, config, logger = console }) {
         return sendText(res, 200, 'User-agent: *\nDisallow: /\n', 'text/plain; charset=utf-8', {
           'Cache-Control': 'public, max-age=3600',
         });
+      }
+      if ((pathname === '/admin' || pathname === '/admin/') && method === 'GET') {
+        const html = adminConsoleHtml({ version: config.version, publicBaseUrl: config.publicBaseUrl });
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(html),
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
+        });
+        return res.end(html);
       }
       if ((pathname === '/' || pathname === '/index.html') && method === 'GET') {
         return sendHtml(res, 200, rootHtml(config.version));
@@ -2431,5 +2772,5 @@ export function createApp({ store, config, logger = console }) {
     }
   }
 
-  return { handler, gc };
+  return { handler, gc, webhooks };
 }

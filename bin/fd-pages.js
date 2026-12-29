@@ -7,8 +7,8 @@ import path from 'node:path';
 import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
 
-const CLI_VERSION = '0.8.0';
-const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'version', 'strict', 'csv']);
+const CLI_VERSION = '0.9.0';
+const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'version', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 
 Environment:
@@ -22,8 +22,8 @@ Usage:
   fd-pages publish <dir|zip|html> [--name N] [--slug S] [--ttl-hours H]
                    [--label L] [--title T] [--description D] [--expires-at ISO]
                    [--access-code C] [--max-views N] [--spa]
-                   [--owner O] [--project P] [--task T] [--source S] [--json]
-  fd-pages sites [--q Q] [--owner O] [--project P] [--task T] [--source S]
+                   [--owner O] [--project P] [--task T] [--source S] [--tags A,B] [--json]
+  fd-pages sites [--q Q] [--tag T] [--owner O] [--project P] [--task T] [--source S]
                  [--sort created|name|bytes|files] [--limit N] [--offset N] [--json]
   fd-pages shares [--q Q] [--status active|expired|revoked|all] [--site ID]
                   [--owner O] [--project P] [--task T] [--source S]
@@ -34,6 +34,7 @@ Usage:
   fd-pages clone <siteId> [--name N]
   fd-pages update <siteId> [--name N] [--owner O] [--project P] [--task T]
                   [--source S] [--spa|--no-spa] [--expires-at ISO|none]
+                  [--tags A,B|--clear-tags]
                   [--redirects-file FILE] [--headers-file FILE] [--json]
   fd-pages export <siteId> <out.zip> [--version N]
   fd-pages qr <token|slug> [--size 240] [--format svg|png] [--out qr.svg] [--json]
@@ -44,6 +45,15 @@ Usage:
   fd-pages diff <siteId> <fromVersion> <toVersion> [--json]
   fd-pages analytics [--days N] [--site ID] [--share ID] [--limit N]
                      [--csv] [--out analytics.csv] [--json]
+  fd-pages audit [--action A] [--subject ID] [--limit N] [--csv] [--out audit.csv] [--json]
+  fd-pages webhook list [--json]
+  fd-pages webhook create <url> [--description D] [--events A,B|*] [--disabled] [--secret S] [--json]
+  fd-pages webhook update <id> [--url U] [--description D] [--events A,B|*] [--enable|--disable] [--json]
+  fd-pages webhook delete <id>
+  fd-pages webhook rotate-secret <id>
+  fd-pages webhook test <id>
+  fd-pages webhook deliveries <id> [--limit N] [--json]
+  fd-pages webhook retry <webhookId> <deliveryId>
   fd-pages help | --version`;
 
 function parseArgs(argv) {
@@ -106,6 +116,7 @@ function siteOptionsFrom(opts, defaultName) {
   if (typeof opts.task === 'string') out.taskId = opts.task;
   if (typeof opts['task-id'] === 'string') out.taskId = opts['task-id'];
   if (typeof opts.source === 'string') out.source = opts.source;
+  if (typeof opts.tags === 'string') out.tags = opts.tags;
   return out;
 }
 
@@ -273,7 +284,7 @@ async function main() {
     if (wantsJson) {
       console.log(JSON.stringify(result, null, 2));
     } else {
-      console.log(`site:  ${result.site.id} (${result.site.name}, v${result.site.currentVersion})`);
+      console.log(`site:  ${result.site.id} (${result.site.name}, v${result.site.currentVersion}, tags=${(result.site.tags || []).join(',') || '-'})`);
       console.log(`share: ${result.share.id}`);
       if (result.share.slug) console.log(`slug:  ${result.share.slug}`);
       console.log(`url:   ${result.share.url}`);
@@ -291,6 +302,7 @@ async function main() {
       projectId: typeof opts.project === 'string' ? opts.project : (typeof opts['project-id'] === 'string' ? opts['project-id'] : undefined),
       taskId: typeof opts.task === 'string' ? opts.task : (typeof opts['task-id'] === 'string' ? opts['task-id'] : undefined),
       source: typeof opts.source === 'string' ? opts.source : undefined,
+      tag: typeof opts.tag === 'string' ? opts.tag : undefined,
       sort: typeof opts.sort === 'string' ? opts.sort : undefined,
       limit: numberOpt(opts, 'limit', 'limit'),
       offset: numberOpt(opts, 'offset', 'offset'),
@@ -300,7 +312,7 @@ async function main() {
     } else {
       console.log(`total=${data.total} limit=${data.limit} offset=${data.offset} sort=${data.sort}`);
       for (const s of data.sites) {
-        console.log(`${s.id}\t${s.name}\tv${s.currentVersion}\t${s.fileCount} files\t${s.totalBytes} bytes\t${s.owner || '-'}`);
+        console.log(`${s.id}\t${s.name}\tv${s.currentVersion}\t${s.fileCount} files\t${s.totalBytes} bytes\t[${(s.tags || []).join(',')}]\t${s.owner || '-'}`);
       }
     }
     return;
@@ -396,10 +408,12 @@ async function main() {
     if (typeof opts['headers-file'] === 'string') {
       patch.headers = await loadRuleArray(opts['headers-file'], 'headers');
     }
+    if (opts['clear-tags']) patch.tags = [];
+    else if (typeof opts.tags === 'string') patch.tags = opts.tags;
     const data = await pages.updateSite(siteId, patch);
     if (wantsJson) console.log(JSON.stringify(data, null, 2));
     else {
-      console.log(`updated ${data.site.id} (${data.site.name}) expires=${data.site.expiresAt || 'never'} spa=${data.site.spa} redirects=${data.site.redirects.length} headers=${data.site.headers.length}`);
+      console.log(`updated ${data.site.id} (${data.site.name}) expires=${data.site.expiresAt || 'never'} spa=${data.site.spa} tags=${(data.site.tags || []).join(',') || '-'} redirects=${data.site.redirects.length} headers=${data.site.headers.length}`);
     }
     return;
   }
@@ -497,6 +511,134 @@ async function main() {
       for (const row of data.topReferrers) console.log(`referrer ${row.referrer} views=${row.views}`);
     }
     return;
+  }
+
+  if (cmd === 'audit') {
+    const options = {
+      action: typeof opts.action === 'string' ? opts.action : undefined,
+      subjectId: typeof opts.subject === 'string' ? opts.subject : undefined,
+      limit: numberOpt(opts, 'limit', 'limit'),
+    };
+    if (opts.csv) {
+      const csv = await pages.exportAuditCsv(options);
+      if (typeof opts.out === 'string') {
+        await fsp.writeFile(opts.out, csv);
+        if (wantsJson) console.log(JSON.stringify({ file: opts.out, bytes: Buffer.byteLength(csv) }, null, 2));
+        else console.log(`wrote ${opts.out} (${Buffer.byteLength(csv)} bytes)`);
+      } else {
+        process.stdout.write(csv);
+      }
+      return;
+    }
+    const data = await pages.listAudit(options);
+    if (wantsJson) {
+      console.log(JSON.stringify(data, null, 2));
+    } else {
+      for (const e of data.events) {
+        console.log(`${e.id}\t${e.at}\t${e.action}\t${e.subjectType}\t${e.subjectId}\t${JSON.stringify(e.detail || {})}`);
+      }
+    }
+    return;
+  }
+
+  if (cmd === 'webhook') {
+    const sub = positionals[1];
+    if (sub === 'list' || !sub) {
+      if (!sub) throw usageError('webhook requires list|create|update|delete|rotate-secret|test|deliveries|retry');
+      const data = await pages.listWebhooks();
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        for (const w of data.webhooks) {
+          console.log(`${w.id}\t${w.enabled ? 'enabled' : 'disabled'}\t${(w.events || []).join(',')}\t${w.url}\tsecretHint=${w.secretHint || '-'}`);
+        }
+      }
+      return;
+    }
+    if (sub === 'create') {
+      const url = positionals[2];
+      if (!url) throw usageError('webhook create requires <url>');
+      let events;
+      if (typeof opts.events === 'string') {
+        events = opts.events.trim() === '*' ? ['*'] : opts.events.split(',').map((s) => s.trim()).filter(Boolean);
+      }
+      const data = await pages.createWebhook({
+        url,
+        description: typeof opts.description === 'string' ? opts.description : undefined,
+        events,
+        enabled: opts.disabled ? false : undefined,
+        secret: typeof opts.secret === 'string' ? opts.secret : undefined,
+      });
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        console.log(`webhook: ${data.webhook.id}`);
+        console.log(`url: ${data.webhook.url}`);
+        console.log(`events: ${(data.webhook.events || []).join(',')}`);
+        console.log(`enabled: ${data.webhook.enabled}`);
+        console.log(`secret: ${data.webhook.secret}  (shown once, save it now)`);
+      }
+      return;
+    }
+    if (sub === 'update') {
+      const id = positionals[2];
+      if (!id) throw usageError('webhook update requires <id>');
+      const patch = {};
+      if (typeof opts.url === 'string') patch.url = opts.url;
+      if (typeof opts.description === 'string') patch.description = opts.description;
+      if (typeof opts.events === 'string') {
+        patch.events = opts.events.trim() === '*' ? ['*'] : opts.events.split(',').map((s) => s.trim()).filter(Boolean);
+      }
+      if (opts.enable) patch.enabled = true;
+      if (opts.disable) patch.enabled = false;
+      const data = await pages.updateWebhook(id, patch);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`updated webhook ${data.webhook.id} enabled=${data.webhook.enabled} events=${data.webhook.events.join(',')}`);
+      return;
+    }
+    if (sub === 'delete') {
+      const id = positionals[2];
+      if (!id) throw usageError('webhook delete requires <id>');
+      const data = await pages.deleteWebhook(id);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`deleted webhook ${id}`);
+      return;
+    }
+    if (sub === 'rotate-secret') {
+      const id = positionals[2];
+      if (!id) throw usageError('webhook rotate-secret requires <id>');
+      const data = await pages.rotateWebhookSecret(id);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`webhook: ${data.webhook.id}\nsecret: ${data.webhook.secret}  (shown once, save it now)`);
+      return;
+    }
+    if (sub === 'test') {
+      const id = positionals[2];
+      if (!id) throw usageError('webhook test requires <id>');
+      const data = await pages.testWebhook(id);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`queued test delivery ${data.delivery.id} (${data.delivery.status})`);
+      return;
+    }
+    if (sub === 'deliveries') {
+      const id = positionals[2];
+      if (!id) throw usageError('webhook deliveries requires <id>');
+      const data = await pages.listWebhookDeliveries(id, { limit: numberOpt(opts, 'limit', 'limit') });
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        for (const d of data.deliveries) {
+          console.log(`${d.id}\t${d.event}\t${d.status}\tattempts=${d.attempts}\tstatusCode=${d.lastStatusCode === null ? '-' : d.lastStatusCode}\t${d.lastError || ''}`);
+        }
+      }
+      return;
+    }
+    if (sub === 'retry') {
+      const [, , webhookId, deliveryId] = positionals;
+      if (!webhookId || !deliveryId) throw usageError('webhook retry requires <webhookId> <deliveryId>');
+      const data = await pages.retryWebhookDelivery(webhookId, deliveryId);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else console.log(`queued retry ${data.delivery.id} (${data.delivery.status})`);
+      return;
+    }
+    throw usageError('webhook requires list|create|update|delete|rotate-secret|test|deliveries|retry');
   }
 
   throw usageError(`unknown command: ${cmd}`);

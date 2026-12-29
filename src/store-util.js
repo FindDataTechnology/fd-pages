@@ -5,6 +5,10 @@ export const newShareId = () => `sh_${crypto.randomBytes(8).toString('hex')}`;
 export const newReportId = () => `rep_${crypto.randomBytes(8).toString('hex')}`;
 export const newVersionId = () => `ver_${crypto.randomBytes(8).toString('hex')}`;
 export const newDeployTokenId = () => `dpt_${crypto.randomBytes(8).toString('hex')}`;
+export const newWebhookId = () => `wh_${crypto.randomBytes(8).toString('hex')}`;
+export const newWebhookDeliveryId = () => `whd_${crypto.randomBytes(8).toString('hex')}`;
+export const newWebhookSecret = () => `whsec_${crypto.randomBytes(24).toString('base64url')}`;
+export const newEventId = () => `evt_${crypto.randomBytes(10).toString('hex')}`;
 // 24 random bytes -> 32 URL-safe characters. The token is the only capability
 // guarding an unlisted page, so it must stay unguessable.
 export const newShareToken = () => crypto.randomBytes(24).toString('base64url');
@@ -28,6 +32,7 @@ export function serializeSite(row) {
     projectId: row.projectId || '',
     taskId: row.taskId || '',
     source: row.source || '',
+    tags: Array.isArray(row.tags) ? row.tags.map((tag) => String(tag)) : [],
     expiresAt: iso(row.expiresAt),
     expired: Boolean(row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()),
     redirects: Array.isArray(row.redirects)
@@ -110,4 +115,39 @@ export function serializeDeployToken(row, { includeToken = false, token = null }
   };
   if (includeToken && token) out.token = token;
   return out;
+}
+
+export function serializeWebhook(row, { includeSecret = false } = {}) {
+  if (!row) return null;
+  const events = Array.isArray(row.events) ? row.events.map((event) => String(event)) : [];
+  const out = {
+    id: row.id,
+    url: row.url,
+    description: row.description || '',
+    events,
+    enabled: Boolean(row.enabled),
+    secretHint: row.secret ? String(row.secret).slice(-4) : '',
+    createdAt: iso(row.createdAt),
+    updatedAt: iso(row.updatedAt),
+  };
+  if (includeSecret) out.secret = row.secret || '';
+  return out;
+}
+
+export function serializeWebhookDelivery(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    webhookId: row.webhookId,
+    event: row.event,
+    status: row.status,
+    attempts: Number(row.attempts ?? 0),
+    lastStatusCode: row.lastStatusCode === null || row.lastStatusCode === undefined ? null : Number(row.lastStatusCode),
+    lastError: row.lastError || '',
+    nextAttemptAt: iso(row.nextAttemptAt),
+    createdAt: iso(row.createdAt),
+    updatedAt: iso(row.updatedAt),
+    deliveredAt: iso(row.deliveredAt),
+    payload: row.payload ?? null,
+  };
 }

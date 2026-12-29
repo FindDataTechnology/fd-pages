@@ -396,7 +396,7 @@ test('sites listing supports q search, sort, pagination and metadata filters', a
   assert.equal(sdk.sort, 'name');
 
   const meta = await client.meta();
-  assert.equal(meta.version, '0.8.0');
+  assert.equal(meta.version, '0.9.0');
   for (const cap of ['upload.html', 'shares.qr', 'shares.rotate_token', 'sites.clone', 'sites.search']) {
     assert.ok(meta.capabilities.includes(cap), `meta exposes ${cap}`);
   }

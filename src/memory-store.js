@@ -23,6 +23,8 @@ export class MemoryStore {
     this.reports = new Map();
     this.auditLog = [];
     this.auditSeq = 1;
+    this.webhooks = new Map();
+    this.webhookDeliveries = new Map();
   }
 
   async init() {}
@@ -43,6 +45,7 @@ export class MemoryStore {
       projectId: site.projectId || '',
       taskId: site.taskId || '',
       source: site.source || '',
+      tags: Array.isArray(site.tags) ? site.tags.map((tag) => String(tag)) : [],
       expiresAt: site.expiresAt ? new Date(site.expiresAt) : null,
       redirects: copyRules(site.redirects),
       headers: copyRules(site.headers),
@@ -64,10 +67,11 @@ export class MemoryStore {
       .filter((s) => (!filters.projectId || s.projectId === filters.projectId))
       .filter((s) => (!filters.taskId || s.taskId === filters.taskId))
       .filter((s) => (!filters.source || s.source === filters.source))
+      .filter((s) => (!filters.tag || (Array.isArray(s.tags) && s.tags.includes(filters.tag))))
       .filter((s) => {
         if (!filters.q || !String(filters.q).trim()) return true;
         const needle = String(filters.q).trim().toLowerCase();
-        const haystack = [s.name, s.id, s.owner, s.projectId, s.taskId, s.source]
+        const haystack = [s.name, s.id, s.owner, s.projectId, s.taskId, s.source, ...(s.tags || [])]
           .filter(Boolean)
           .join('\n')
           .toLowerCase();
@@ -85,6 +89,9 @@ export class MemoryStore {
     }
     for (const key of ['redirects', 'headers']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = copyRules(patch[key]);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'tags')) {
+      row.tags = Array.isArray(patch.tags) ? patch.tags.map((tag) => String(tag)) : [];
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'expiresAt')) {
       row.expiresAt = patch.expiresAt ? new Date(patch.expiresAt) : null;
@@ -670,13 +677,138 @@ export class MemoryStore {
     this.auditLog.push({ id: this.auditSeq++, action, subjectType, subjectId, detail, at: new Date() });
   }
 
-  async listAudit({ limit = 100, action = null, subjectId = null } = {}) {
-    const max = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  async listAudit({ limit = 100, action = null, subjectId = null, maxLimit = 500 } = {}) {
+    const cap = Math.max(1, Number(maxLimit) || 500);
+    const max = Math.min(Math.max(Number(limit) || 100, 1), cap);
     return this.auditLog
       .filter((e) => (!action || e.action === action) && (!subjectId || e.subjectId === subjectId))
       .slice()
       .reverse()
       .slice(0, max)
-      .map((e) => ({ ...e, detail: { ...e.detail } }));
+      .map((e) => ({ ...e, detail: { ...(e.detail || {}) } }));
+  }
+
+  // --- webhooks ----------------------------------------------------------
+  async createWebhook(row) {
+    const now = new Date();
+    const record = {
+      id: row.id,
+      url: row.url,
+      description: row.description || '',
+      events: Array.isArray(row.events) ? [...row.events] : ['*'],
+      secret: row.secret,
+      enabled: row.enabled === undefined ? true : Boolean(row.enabled),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.webhooks.set(record.id, record);
+    return { ...record, events: [...record.events] };
+  }
+
+  async getWebhook(id) {
+    const row = this.webhooks.get(id);
+    return row ? { ...row, events: [...row.events] } : null;
+  }
+
+  async listWebhooks() {
+    return [...this.webhooks.values()]
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      .map((row) => ({ ...row, events: [...row.events] }));
+  }
+
+  async updateWebhook(id, patch = {}) {
+    const row = this.webhooks.get(id);
+    if (!row) return null;
+    for (const key of ['url', 'description', 'secret']) {
+      if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = patch[key];
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'events')) {
+      row.events = Array.isArray(patch.events) ? [...patch.events] : ['*'];
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'enabled')) row.enabled = Boolean(patch.enabled);
+    row.updatedAt = new Date();
+    return { ...row, events: [...row.events] };
+  }
+
+  async deleteWebhook(id) {
+    const row = this.webhooks.get(id);
+    if (!row) return null;
+    this.webhooks.delete(id);
+    for (const [deliveryId, delivery] of this.webhookDeliveries.entries()) {
+      if (delivery.webhookId === id) this.webhookDeliveries.delete(deliveryId);
+    }
+    return { ...row, events: [...row.events] };
+  }
+
+  async createWebhookDelivery(row) {
+    const now = new Date();
+    const record = {
+      id: row.id,
+      webhookId: row.webhookId,
+      event: row.event,
+      payload: row.payload ?? {},
+      status: row.status || 'pending',
+      attempts: Number(row.attempts || 0),
+      lastStatusCode: row.lastStatusCode === undefined ? null : row.lastStatusCode,
+      lastError: row.lastError || '',
+      nextAttemptAt: row.nextAttemptAt ? new Date(row.nextAttemptAt) : now,
+      createdAt: row.createdAt ? new Date(row.createdAt) : now,
+      updatedAt: now,
+      deliveredAt: row.deliveredAt ? new Date(row.deliveredAt) : null,
+    };
+    this.webhookDeliveries.set(record.id, record);
+    return { ...record };
+  }
+
+  async getWebhookDelivery(id) {
+    const row = this.webhookDeliveries.get(id);
+    return row ? { ...row } : null;
+  }
+
+  async updateWebhookDelivery(id, patch = {}) {
+    const row = this.webhookDeliveries.get(id);
+    if (!row) return null;
+    for (const key of ['status', 'attempts', 'lastStatusCode', 'lastError']) {
+      if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = patch[key];
+    }
+    for (const key of ['nextAttemptAt', 'deliveredAt']) {
+      if (Object.prototype.hasOwnProperty.call(patch, key)) {
+        row[key] = patch[key] ? new Date(patch[key]) : null;
+      }
+    }
+    row.updatedAt = new Date();
+    return { ...row };
+  }
+
+  async listWebhookDeliveries(webhookId, { limit = 50 } = {}) {
+    const cap = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    return [...this.webhookDeliveries.values()]
+      .filter((row) => row.webhookId === webhookId)
+      .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
+      .slice(0, cap)
+      .map((row) => ({ ...row }));
+  }
+
+  async listDueWebhookDeliveries(now = new Date(), limit = 20) {
+    const nowMs = new Date(now).getTime();
+    const cap = Math.min(Math.max(Number(limit) || 20, 1), 100);
+    return [...this.webhookDeliveries.values()]
+      .filter((row) => row.status === 'pending' && row.nextAttemptAt && new Date(row.nextAttemptAt).getTime() <= nowMs)
+      .sort((a, b) => new Date(a.nextAttemptAt).getTime() - new Date(b.nextAttemptAt).getTime() || a.id.localeCompare(b.id))
+      .slice(0, cap)
+      .map((row) => ({ ...row }));
+  }
+
+  async deleteWebhookDeliveriesBefore(cutoff) {
+    const cutoffMs = new Date(cutoff).getTime();
+    let deleted = 0;
+    for (const [id, row] of this.webhookDeliveries.entries()) {
+      if (row.status === 'pending') continue;
+      if (new Date(row.createdAt).getTime() < cutoffMs) {
+        this.webhookDeliveries.delete(id);
+        deleted += 1;
+      }
+    }
+    return deleted;
   }
 }

@@ -36,7 +36,7 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
   }
 
   async function runOnce(now = new Date()) {
-    if (running) return { skipped: true, sharesDeleted: 0, sitesDeleted: 0, expiredSitesDeleted: 0, analyticsRowsDeleted: 0, tmpRemoved: 0, deletedSiteIds: [], expiredSiteIds: [] };
+    if (running) return { skipped: true, sharesDeleted: 0, sitesDeleted: 0, expiredSitesDeleted: 0, analyticsRowsDeleted: 0, webhookDeliveriesDeleted: 0, tmpRemoved: 0, deletedSiteIds: [], expiredSiteIds: [] };
     running = true;
     try {
       const nowMs = new Date(now).getTime();
@@ -85,6 +85,18 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
         });
       }
 
+      const webhookRetentionDays = config.webhookDeliveryRetentionDays ?? 30;
+      const webhookCutoff = new Date(nowMs - webhookRetentionDays * 86400000);
+      const webhookDeliveriesDeleted = typeof store.deleteWebhookDeliveriesBefore === 'function'
+        ? await store.deleteWebhookDeliveriesBefore(webhookCutoff)
+        : 0;
+      if (webhookDeliveriesDeleted > 0) {
+        await audit('gc.webhooks', 'system', 'pages_webhook_deliveries', {
+          cutoff: webhookCutoff.toISOString(),
+          deleted: webhookDeliveriesDeleted,
+        });
+      }
+
       const tmpRemoved = await cleanupTmp(nowMs);
       const result = {
         skipped: false,
@@ -92,12 +104,13 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
         sitesDeleted: expiredSiteIds.length + deletedSiteIds.length,
         expiredSitesDeleted: expiredSiteIds.length,
         analyticsRowsDeleted,
+        webhookDeliveriesDeleted,
         tmpRemoved,
         deletedSiteIds: [...expiredSiteIds, ...deletedSiteIds],
         expiredSiteIds,
       };
       lastRun = { at: new Date(), ...result };
-      if (result.sharesDeleted || result.sitesDeleted || result.analyticsRowsDeleted || result.tmpRemoved) {
+      if (result.sharesDeleted || result.sitesDeleted || result.analyticsRowsDeleted || result.webhookDeliveriesDeleted || result.tmpRemoved) {
         logger.log?.(JSON.stringify({
           level: 'info',
           msg: 'gc',
@@ -105,6 +118,7 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
           sitesDeleted: result.sitesDeleted,
           expiredSitesDeleted: result.expiredSitesDeleted,
           analyticsRowsDeleted: result.analyticsRowsDeleted,
+          webhookDeliveriesDeleted: result.webhookDeliveriesDeleted,
           tmpRemoved: result.tmpRemoved,
         }));
       }
