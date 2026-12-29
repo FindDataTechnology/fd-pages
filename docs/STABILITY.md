@@ -69,3 +69,25 @@ rm -f /tmp/fd_pages_*.dump /tmp/fd_pages_sites_*.tgz
 ## 6. 本轮未自动化的部分（诚实边界）
 
 - CDN 接入、对象存储文件后端、多副本 Deployment/PDB、SafeLine 多活、备份定时任务与恢复演练脚本**尚未在本轮实施**（涉及生产基础设施与外部账号，需单独变更窗口）。本轮交付的是明确的现状、方案与操作手册；如需我继续在部署仓实施其中某项，可按部署仓流程逐项落地。
+
+## 7. 自定义域名独立边缘（v0.18 方案与回滚策略）
+
+### 7.1 拓扑定位
+
+自定义域名边缘是**独立于 SafeLine 主站链路**的新入口：用户域名 DNS（CNAME 到 `PAGES_CUSTOM_DOMAIN_CNAME_TARGET` 或 A 到 `PAGES_CUSTOM_DOMAIN_EDGE_IPS`）→ 自定义域名边缘（Caddy on-demand TLS，按域 ACME 自动签发/续期，持久化证书存储）→ 经 tailnet 转发到 fd-pages NodePort（保留原始 Host）。`pages.finddatatech.cloud` → SafeLine 雷池 → cheap-1 Caddy 的主站链路与配置**保持不变、不受影响**。
+
+### 7.2 部署仓路径与配置契约
+
+- fd-infra-deploy 仓 `edge/custom-domains/Caddyfile`：Caddy 自定义域名边缘配置，包含 `on_demand_tls` ask 回调指向 fd-pages `GET /v1/edge/ask?domain={host}` 并带请求头 `X-FD-Pages-Edge-Token`（值来自 `PAGES_EDGE_ASK_TOKEN`，不落日志/不提交明文）；ACME 账户与证书存储目录持久化；按 Host 反代到 fd-pages NodePort 并透传 `X-FD-Pages-Edge` 等响应头；ask 失败/超时/非 200/非 `allowed:true` 一律 fail-closed 拒绝签发。
+- fd-infra-deploy 仓 `tools/host/custom-domain-edge/`：主机侧安装、`validate`/`check` 健康检查（Caddy 配置语法、ask 回调连通性与保留域拒绝校验、证书存储可写、证书到期时间告警阈值 ≥30 天）、证书续期巡检与 `rollback` 脚本；部署/回滚操作文档。
+- fd-pages 侧环境变量：`PAGES_EDGE_ASK_TOKEN`（与边缘配置一致，空值 fail-closed）、`PAGES_CUSTOM_DOMAIN_CNAME_TARGET`、`PAGES_CUSTOM_DOMAIN_EDGE_IPS`、`PAGES_DOMAIN_CHECK_TIMEOUT_MS`、`PAGES_RESERVED_DOMAIN_SUFFIXES`。
+- 认证与撤销：边缘只用专用服务令牌头 `X-FD-Pages-Edge-Token` 调 `GET /v1/edge/ask`；fd-pages 仅对 TXT 已验证、站点未暂停/未过期/未删除的域名返回 `allowed:true`（200）；暂停站点访问返回 410，过期/删除/未知 Host 返回带 `X-FD-Pages-Edge: custom-domain` 与 `Cache-Control: no-store` 的 404，不再落入平台首页；撤销立即生效（每次 ask 实时查库，边缘不长期缓存授权）。
+
+### 7.3 发布、校验与回滚演练
+
+1. 部署前：在 fd-infra-deploy 校验 `edge/custom-domains/Caddyfile` 语法并确认主站 SafeLine/Caddy 配置未被修改；边缘主机 `tools/host/custom-domain-edge/` 校验 ask 端点连通、保留后缀被拒、证书目录权限与磁盘空间充足。
+2. 发布：部署边缘配置并重载服务；健康检查脚本验证进程监听、ask 回调返回结构符合契约、证书存储持久化；观察既有 `pages.finddatatech.cloud` `/healthz` 与主站证书无变化。
+3. 验证（使用真实可控测试域名）：TXT 验证 → DNS 指向边缘 → `POST .../domains/<id>/activate` 返回 202 → 轮询到 `active` → HTTPS 返回正确站点内容与 `X-FD-Pages-Edge: custom-domain` → 暂停返回 410 → 恢复 200 → 过期/删除返回 404 且 `/v1/edge/ask` 拒绝；证书复用与续期不要求逐域重启。
+4. **回滚**：部署前保留上一版配置与证书存储快照；故障时在部署仓 `git revert`/恢复 `edge/custom-domains/Caddyfile` 备份并执行 `tools/host/custom-domain-edge/` 的 rollback 流程重载边缘服务，确认主站 `pages.finddatatech.cloud` 与 SafeLine 链路恢复原状；如需立即停止所有自定义域名证书签发，清空 fd-pages 的 `PAGES_EDGE_ASK_TOKEN`（ask 端点 fail-closed 503），并在 fd-pages 删除/暂停对应域名使 Host 返回 404/410。回滚后重新运行健康检查与主站冒烟。
+
+> 说明：以上部署仓与边缘主机侧落地（任务 1.3/3.x/4.x）涉及独立仓库与生产主机，不在 fd-pages 工作树内直接执行；本仓库提供应用侧契约、自动化测试与可操作的回滚方案，部署阶段按上述路径实施并留存实测证据。

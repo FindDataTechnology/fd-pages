@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { domainToASCII } from 'node:url';
 
 import {
+  activationStatusOf,
   newApiToken,
   newApiTokenId,
   newDeployToken,
@@ -251,6 +252,35 @@ function bearerToken(authHeader) {
   return m ? m[1].trim() : null;
 }
 
+function edgeTokenMatches(presented, expected) {
+  if (!presented || !expected || typeof presented !== 'string' || typeof expected !== 'string') return false;
+  const a = crypto.createHash('sha256').update(presented.trim()).digest();
+  const b = crypto.createHash('sha256').update(expected.trim()).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+// Strict hostname parser for the edge authorization endpoint: no scheme, port,
+// path, wildcard, whitespace or single-label hosts.
+function normalizeEdgeAskHostname(raw) {
+  if (typeof raw !== 'string') return null;
+  let value = raw.trim().toLowerCase();
+  if (!value) return null;
+  if (/[\s/\\?#@:*]/.test(value)) return null;
+  while (value.endsWith('.')) value = value.slice(0, -1);
+  if (!value || value.startsWith('.') || value.includes('..')) return null;
+  const ascii = domainToASCII(value);
+  if (!ascii || ascii.length > 253) return null;
+  const labels = ascii.split('.');
+  if (labels.length < 2) return null;
+  for (const label of labels) {
+    if (!label || label.length > 63) return null;
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return null;
+  }
+  if (net.isIP(ascii)) return null;
+  if (ascii === 'localhost' || ascii.endsWith('.localhost')) return null;
+  return ascii;
+}
+
 function clientIp(req, config) {
   if (config.trustProxy) {
     const xff = req.headers['x-forwarded-for'];
@@ -440,23 +470,36 @@ function domainTlsStatusOf(row) {
 function siteDomainView(config, row) {
   const out = serializeSiteDomain(row);
   const tlsStatus = domainTlsStatusOf(row);
+  const activationStatus = activationStatusOf(row);
   const summary = row.tlsSummary && typeof row.tlsSummary === 'object' ? row.tlsSummary : null;
-  const blockers = tlsStatus === 'active' ? [] : (Array.isArray(summary?.blockers) ? [...summary.blockers] : []);
+  const summaryBlockers = Array.isArray(summary?.blockers) ? summary.blockers.map((v) => String(v)) : [];
+  const storedBlockers = Array.isArray(row.activationBlockers) ? row.activationBlockers.map((v) => String(v)) : [];
+  let activationBlockers;
+  if (activationStatus === 'active') activationBlockers = [];
+  else if (storedBlockers.length > 0) activationBlockers = storedBlockers;
+  else if (activationStatus === 'blocked') activationBlockers = summaryBlockers;
+  else activationBlockers = [];
+  out.domainId = row.id;
   out.verification = {
     txtName: `_fd-pages-verify.${row.hostname}`,
     txtValue: `fd-pages-verify=${row.verificationToken}`,
     cnameName: row.hostname,
     cnameTarget: config.customDomainCnameTarget,
+    edgeIps: Array.isArray(config.customDomainEdgeIps) ? [...config.customDomainEdgeIps] : [],
   };
   out.url = row.status === 'active' ? `https://${row.hostname}/` : null;
   out.tlsStatus = tlsStatus;
+  out.activationStatus = activationStatus;
+  out.activationBlockers = activationBlockers;
+  out.activated = activationStatus === 'active' && tlsStatus === 'active';
+  const blockers = tlsStatus === 'active' ? [] : (activationBlockers.length > 0 ? activationBlockers : summaryBlockers);
   let note;
   if (tlsStatus === 'active') {
-    note = 'Activation self-check passed: DNS points at the platform entry, the edge certificate is valid for this hostname and the Host route serves platform responses.';
+    note = 'Activation passed: DNS points at the platform entry, the edge certificate is valid for this hostname and the Host route serves platform responses.';
   } else if (tlsStatus === 'edge_activation_required') {
     note = blockers.length > 0
-      ? `DNS ownership verified. Activation self-check is blocked by: ${blockers.join(', ')}.`
-      : 'DNS ownership verified. Before public HTTPS traffic can reach this hostname, point its CNAME at the target above and ensure the platform edge has a certificate/SAN for it, then run the activation check.';
+      ? `DNS ownership verified. Activation is blocked by: ${blockers.join(', ')}.`
+      : 'DNS ownership verified. Point its CNAME at the target (or A at the edge IPs) above, then trigger activation so the platform edge can authorize and issue HTTPS for this hostname.';
   } else {
     note = 'Verify DNS ownership first; TLS activation happens after the domain becomes active.';
   }
@@ -1264,6 +1307,151 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
     }
     await store.touchApiToken(row.id).catch(() => {});
     return { root: false, id: row.id, name: row.name, owner: row.owner || '', scopes: Array.isArray(row.scopes) ? row.scopes : [] };
+  }
+
+  // v0.18 custom-domain edge authorization endpoint. Called by the dedicated
+  // custom-domain edge during on-demand TLS ask; authenticates with the shared
+  // service token header and fails closed when it is not configured.
+  async function handleEdgeAsk(req, res, method, url) {
+    if (method !== 'GET') {
+      return sendJson(res, 405, { allowed: false, reason: 'method_not_allowed' }, { Allow: 'GET' });
+    }
+    const rawDomain = url.searchParams.get('domain');
+    const auditSubject = rawDomain === null ? '' : String(rawDomain).trim().slice(0, 253);
+    const deny = async (status, reason, hostname = auditSubject) => {
+      await audit('edge.ask', 'domain', hostname || '_', { hostname, allowed: false, reason });
+      return sendJson(res, status, { allowed: false, reason });
+    };
+    const expected = String(config.edgeAskToken || '').trim();
+    if (!expected) {
+      return deny(503, 'edge_ask_unconfigured');
+    }
+    const headerToken = typeof req.headers['x-fd-pages-edge-token'] === 'string'
+      ? req.headers['x-fd-pages-edge-token'].trim()
+      : '';
+    if (!headerToken) {
+      return deny(req.headers.authorization ? 403 : 401, req.headers.authorization ? 'invalid_token' : 'missing_token');
+    }
+    if (!edgeTokenMatches(headerToken, expected)) {
+      return deny(403, 'invalid_token');
+    }
+    const hostname = normalizeEdgeAskHostname(rawDomain);
+    if (!hostname) {
+      return deny(400, 'invalid_domain');
+    }
+    let platformHost = '';
+    try { platformHost = new URL(config.publicBaseUrl).hostname.toLowerCase(); } catch { /* ignore */ }
+    if (hostname === platformHost
+      || config.reservedDomainSuffixes.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`))) {
+      return deny(403, 'reserved_hostname', hostname);
+    }
+    const domain = await store.getSiteDomainByHostname(hostname).catch(() => null);
+    if (!domain) return deny(403, 'domain_not_found', hostname);
+    if (domain.status !== 'active' || !domain.verifiedAt) return deny(403, 'domain_not_verified', hostname);
+    const site = await store.getSite(domain.siteId).catch(() => null);
+    if (!site) return deny(403, 'domain_not_found', hostname);
+    if (isSiteSuspended(site)) return deny(403, 'site_suspended', hostname);
+    if (isSiteExpired(site)) return deny(403, 'site_expired', hostname);
+    await audit('edge.ask', 'domain', hostname, { hostname, allowed: true, reason: 'ok' });
+    return sendJson(res, 200, { allowed: true, domain: hostname, reason: 'ok' });
+  }
+
+  function activationResponseFromView(view, activated) {
+    return {
+      domainId: view.domainId || view.id,
+      hostname: view.hostname,
+      activationStatus: view.activationStatus,
+      activationBlockers: view.activationBlockers,
+      activationUpdatedAt: view.activationUpdatedAt,
+      activated: Boolean(activated),
+      tlsStatus: view.tlsStatus,
+      tls: view.tls,
+    };
+  }
+
+  async function performDomainActivation(site, domain) {
+    const checkedAt = new Date();
+    const nowMs = checkedAt.getTime();
+    let activationStatus;
+    let blockers;
+    let tlsStatus;
+    let summary;
+    if (!site) {
+      activationStatus = 'blocked';
+      blockers = ['site_not_found'];
+      tlsStatus = 'edge_activation_required';
+      summary = { ok: false, checks: {}, blockers, checkedAt: checkedAt.toISOString() };
+    } else if (isSiteSuspended(site)) {
+      activationStatus = 'blocked';
+      blockers = ['site_suspended'];
+      tlsStatus = 'edge_activation_required';
+      summary = { ok: false, checks: {}, blockers, checkedAt: checkedAt.toISOString() };
+    } else if (isSiteExpired(site, nowMs)) {
+      activationStatus = 'blocked';
+      blockers = ['site_expired'];
+      tlsStatus = 'edge_activation_required';
+      summary = { ok: false, checks: {}, blockers, checkedAt: checkedAt.toISOString() };
+    } else {
+      const result = await runDomainActivationChecks({
+        hostname: domain.hostname,
+        cnameTarget: config.customDomainCnameTarget,
+        expectedIps: Array.isArray(config.customDomainEdgeIps) ? config.customDomainEdgeIps : [],
+        dnsResolver,
+        tlsProbe,
+        fetchImpl,
+        timeoutMs: config.domainCheckTimeoutMs || 5000,
+        nowMs: checkedAt.getTime(),
+      });
+      activationStatus = result.ok ? 'active' : 'blocked';
+      blockers = result.ok ? [] : [...result.blockers];
+      tlsStatus = result.ok ? 'active' : 'edge_activation_required';
+      summary = {
+        ok: result.ok,
+        checks: result.checks,
+        blockers,
+        checkedAt: checkedAt.toISOString(),
+      };
+    }
+    const saved = await store.recordSiteDomainActivation(domain.siteId, domain.id, {
+      activationStatus,
+      blockers,
+      tlsStatus,
+      checkedAt,
+      summary,
+    });
+    if (!saved) return null;
+    const row = saved.domain;
+    const activated = activationStatus === 'active' && saved.previousTlsStatus !== 'active';
+    await audit('site.domain.activate', 'site', row.siteId, {
+      domainId: row.id,
+      hostname: row.hostname,
+      activated,
+      activationStatus,
+      tlsStatus,
+      blockers,
+    });
+    const view = siteDomainView(config, row);
+    if (activated) {
+      await emitEvent('site.domain.activated', { siteId: row.siteId, domain: view });
+    }
+    return { row, view, activated };
+  }
+
+  async function runActivationInBackground(siteId, domainId) {
+    try {
+      const site = await store.getSite(siteId).catch(() => null);
+      const domain = await store.getSiteDomain(siteId, domainId).catch(() => null);
+      if (!domain) return;
+      await performDomainActivation(site, domain);
+    } catch (err) {
+      logger.error?.(JSON.stringify({
+        level: 'error',
+        msg: 'domain activation failed',
+        siteId,
+        domainId,
+        error: err?.message || String(err),
+      }));
+    }
   }
 
   const gc = createGcRunner({ store, config, sitesDir, tmpDir, logger, audit });
@@ -2955,6 +3143,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
           'sites.custom_domains',
           'sites.domain_verify',
           'sites.domain_activation_check',
+          'sites.domain_activate',
           'sites.allow_index',
           'content.safety_scan',
           'sites.rescan',
@@ -2992,6 +3181,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
           maxSuspendReasonLength: MAX_SUSPEND_REASON,
           maxDomainsPerSite: config.maxDomainsPerSite,
           customDomainCnameTarget: config.customDomainCnameTarget,
+          customDomainEdgeIps: Array.isArray(config.customDomainEdgeIps) ? [...config.customDomainEdgeIps] : [],
           domainCheckTimeoutMs: config.domainCheckTimeoutMs,
           scanMode: config.scanMode,
           scanMaxFiles: config.scanMaxFiles,
@@ -4454,10 +4644,41 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
         checkedAt: checkedAt.toISOString(),
         blockers: result.blockers,
         checks: result.checks,
+        activationStatus: view.activationStatus,
+        activationBlockers: view.activationBlockers,
+        activationUpdatedAt: view.activationUpdatedAt,
+        tls: view.tls,
         domain: view,
       });
     }
+    const siteDomainActivateMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/domains\/([A-Za-z0-9_]+)\/activate$/.exec(pathname);
+    if (siteDomainActivateMatch && method === 'POST') {
+      const site = await store.getSite(siteDomainActivateMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const domain = await store.getSiteDomain(site.id, siteDomainActivateMatch[2]);
+      if (!domain) return sendError(res, 404, 'domain_not_found', 'custom domain not found');
+      if (domain.status !== 'active' || !domain.verifiedAt) {
+        return sendError(res, 409, 'domain_not_verified', 'verify domain ownership via TXT before activating the domain');
+      }
+      if (activationStatusOf(domain) === 'active') {
+        const outcome = await performDomainActivation(site, domain);
+        if (!outcome) return sendError(res, 404, 'domain_not_found', 'custom domain not found');
+        return sendJson(res, 200, activationResponseFromView(outcome.view, false));
+      }
+      const provisioning = await store.beginSiteDomainActivation(site.id, domain.id, { updatedAt: new Date() });
+      if (!provisioning) return sendError(res, 404, 'domain_not_found', 'custom domain not found');
+      const pView = siteDomainView(config, provisioning);
+      setImmediate(() => { runActivationInBackground(site.id, domain.id); });
+      return sendJson(res, 202, activationResponseFromView(pView, false));
+    }
     const siteDomainMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/domains\/([A-Za-z0-9_]+)$/.exec(pathname);
+    if (siteDomainMatch && method === 'GET') {
+      const site = await store.getSite(siteDomainMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const row = await store.getSiteDomain(site.id, siteDomainMatch[2]);
+      if (!row) return sendError(res, 404, 'domain_not_found', 'custom domain not found');
+      return sendJson(res, 200, { domain: siteDomainView(config, row) });
+    }
     if (siteDomainMatch && method === 'DELETE') {
       const site = await store.getSite(siteDomainMatch[1]);
       if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
@@ -5385,8 +5606,17 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
             }
             return await handleCustomDomain(req, res, method, pathname, domain);
           }
+          // v0.18: an arbitrary Host that is neither the platform hostname nor
+          // an active custom domain (deleted/revoked/unbound) must never fall
+          // through to platform routes/homepage.
+          return sendHtml(res, 404, notFoundHtml(), {
+            'X-FD-Pages-Edge': 'custom-domain',
+            'Cache-Control': 'no-store',
+          });
         }
       }
+
+      if (pathname === '/v1/edge/ask') return await handleEdgeAsk(req, res, method, url);
 
       if ((pathname === '/healthz' || pathname === '/readyz') && method === 'GET') {
         try {

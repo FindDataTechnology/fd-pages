@@ -148,6 +148,24 @@ CREATE TABLE IF NOT EXISTS pages_site_domains (
 ALTER TABLE pages_site_domains ADD COLUMN IF NOT EXISTS tls_status TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_site_domains ADD COLUMN IF NOT EXISTS tls_checked_at TIMESTAMPTZ;
 ALTER TABLE pages_site_domains ADD COLUMN IF NOT EXISTS tls_summary JSONB;
+ALTER TABLE pages_site_domains ADD COLUMN IF NOT EXISTS activation_status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE pages_site_domains ADD COLUMN IF NOT EXISTS activation_blockers JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE pages_site_domains ADD COLUMN IF NOT EXISTS activation_updated_at TIMESTAMPTZ;
+-- v0.18 in-place migration: derive activation state for rows written by v0.17
+-- without touching hostname/verification/TLS data.
+UPDATE pages_site_domains
+SET activation_status = 'active',
+    activation_blockers = '[]'::jsonb,
+    activation_updated_at = COALESCE(tls_checked_at, now())
+WHERE tls_status = 'active' AND activation_updated_at IS NULL;
+UPDATE pages_site_domains
+SET activation_status = 'blocked',
+    activation_blockers = COALESCE(tls_summary->'blockers', '[]'::jsonb),
+    activation_updated_at = COALESCE(tls_checked_at, now())
+WHERE tls_status = 'edge_activation_required'
+  AND activation_updated_at IS NULL
+  AND tls_summary IS NOT NULL
+  AND jsonb_array_length(COALESCE(tls_summary->'blockers', '[]'::jsonb)) > 0;
 CREATE INDEX IF NOT EXISTS pages_site_domains_site_idx ON pages_site_domains (site_id);
 
 CREATE TABLE IF NOT EXISTS pages_share_daily_views (
@@ -283,7 +301,7 @@ const AUDIT_COLS = `id, at, action, subject_type AS "subjectType", subject_id AS
 const WEBHOOK_COLS = `id, url, description, events, secret, enabled, site_ids AS "siteIds", created_at AS "createdAt", updated_at AS "updatedAt"`;
 const WEBHOOK_DELIVERY_COLS = `id, webhook_id AS "webhookId", event, payload, status, attempts, last_status_code AS "lastStatusCode", last_error AS "lastError", next_attempt_at AS "nextAttemptAt", created_at AS "createdAt", updated_at AS "updatedAt", delivered_at AS "deliveredAt"`;
 const API_TOKEN_COLS = `id, name, owner, token_hint AS "tokenHint", scopes, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
-const DOMAIN_COLS = `id, site_id AS "siteId", hostname, verification_token AS "verificationToken", status, verified_at AS "verifiedAt", last_checked_at AS "lastCheckedAt", tls_status AS "tlsStatus", tls_checked_at AS "tlsCheckedAt", tls_summary AS "tlsSummary", created_at AS "createdAt"`;
+const DOMAIN_COLS = `id, site_id AS "siteId", hostname, verification_token AS "verificationToken", status, verified_at AS "verifiedAt", last_checked_at AS "lastCheckedAt", tls_status AS "tlsStatus", tls_checked_at AS "tlsCheckedAt", tls_summary AS "tlsSummary", activation_status AS "activationStatus", activation_blockers AS "activationBlockers", activation_updated_at AS "activationUpdatedAt", created_at AS "createdAt"`;
 const OWNER_QUOTA_COLS = `owner, max_sites AS "maxSites", max_total_bytes AS "maxTotalBytes", max_shares AS "maxShares", updated_at AS "updatedAt"`;
 
 const USAGE_BYTES_SQL = `(
@@ -694,11 +712,20 @@ export class PgStore {
     return rows[0] || null;
   }
 
-  async recordSiteDomainCheck(siteId, domainId, { tlsStatus, checkedAt, summary } = {}) {
+  async recordSiteDomainCheck(siteId, domainId, { tlsStatus, checkedAt, summary, activationStatus, blockers } = {}) {
     const when = checkedAt ? new Date(checkedAt) : new Date();
+    const nextActivationStatus = activationStatus
+      || (tlsStatus === 'active'
+        ? 'active'
+        : (Array.isArray(summary?.blockers) && summary.blockers.length > 0 ? 'blocked' : 'pending'));
+    const nextBlockers = Array.isArray(blockers)
+      ? blockers
+      : (nextActivationStatus === 'active'
+        ? []
+        : (Array.isArray(summary?.blockers) ? summary.blockers : []));
     const { rows } = await this.pool.query(
       `WITH prev AS (
-         SELECT id, tls_status AS "previousTlsStatus"
+         SELECT id, tls_status AS "previousTlsStatus", activation_status AS "previousActivationStatus"
          FROM pages_site_domains
          WHERE site_id = $1 AND id = $2
          FOR UPDATE
@@ -707,20 +734,60 @@ export class PgStore {
        SET tls_status = $3,
            tls_checked_at = $4,
            tls_summary = $5::jsonb,
-           last_checked_at = $4
+           last_checked_at = $4,
+           activation_status = $6,
+           activation_blockers = $7::jsonb,
+           activation_updated_at = $4
        FROM prev
        WHERE d.id = prev.id
        RETURNING d.id, d.site_id AS "siteId", d.hostname, d.verification_token AS "verificationToken",
          d.status, d.verified_at AS "verifiedAt", d.last_checked_at AS "lastCheckedAt",
          d.tls_status AS "tlsStatus", d.tls_checked_at AS "tlsCheckedAt", d.tls_summary AS "tlsSummary",
-         d.created_at AS "createdAt", prev."previousTlsStatus" AS "previousTlsStatus"`,
-      [siteId, domainId, tlsStatus, when, JSON.stringify(summary ?? null)],
+         d.activation_status AS "activationStatus", d.activation_blockers AS "activationBlockers",
+         d.activation_updated_at AS "activationUpdatedAt", d.created_at AS "createdAt",
+         prev."previousTlsStatus" AS "previousTlsStatus",
+         prev."previousActivationStatus" AS "previousActivationStatus"`,
+      [
+        siteId,
+        domainId,
+        tlsStatus,
+        when,
+        JSON.stringify(summary ?? null),
+        nextActivationStatus,
+        JSON.stringify(nextBlockers),
+      ],
     );
     const row = rows[0];
     if (!row) return null;
     const previousTlsStatus = row.previousTlsStatus || '';
+    const previousActivationStatus = row.previousActivationStatus || '';
     delete row.previousTlsStatus;
-    return { domain: row, previousTlsStatus };
+    delete row.previousActivationStatus;
+    return { domain: row, previousTlsStatus, previousActivationStatus };
+  }
+
+  async recordSiteDomainActivation(siteId, domainId, { activationStatus, blockers, tlsStatus, checkedAt, summary } = {}) {
+    return this.recordSiteDomainCheck(siteId, domainId, {
+      tlsStatus,
+      checkedAt,
+      summary,
+      activationStatus,
+      blockers,
+    });
+  }
+
+  async beginSiteDomainActivation(siteId, domainId, { updatedAt } = {}) {
+    const when = updatedAt ? new Date(updatedAt) : new Date();
+    const { rows } = await this.pool.query(
+      `UPDATE pages_site_domains
+       SET activation_status = 'provisioning',
+           activation_blockers = '[]'::jsonb,
+           activation_updated_at = $3
+       WHERE site_id = $1 AND id = $2
+       RETURNING ${DOMAIN_COLS}`,
+      [siteId, domainId, when],
+    );
+    return rows[0] || null;
   }
 
   async deleteSiteDomain(siteId, domainId) {

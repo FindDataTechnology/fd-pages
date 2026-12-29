@@ -222,8 +222,21 @@ export function serializeWebhookDelivery(row) {
   };
 }
 
+export function activationStatusOf(row) {
+  if (!row) return 'pending';
+  if (row.activationStatus) return row.activationStatus;
+  if (row.tlsStatus === 'active') return 'active';
+  const blockers = row.tlsSummary && Array.isArray(row.tlsSummary.blockers) ? row.tlsSummary.blockers : [];
+  if (row.tlsStatus === 'edge_activation_required' && blockers.length > 0) return 'blocked';
+  return 'pending';
+}
+
 export function serializeSiteDomain(row) {
   if (!row) return null;
+  const activationStatus = activationStatusOf(row);
+  const blockers = activationStatus === 'active'
+    ? []
+    : (Array.isArray(row.activationBlockers) ? row.activationBlockers.map((v) => String(v)) : []);
   return {
     id: row.id,
     siteId: row.siteId,
@@ -235,6 +248,9 @@ export function serializeSiteDomain(row) {
     tlsStatus: row.tlsStatus || '',
     tlsCheckedAt: iso(row.tlsCheckedAt),
     tlsSummary: row.tlsSummary ?? null,
+    activationStatus,
+    activationBlockers: blockers,
+    activationUpdatedAt: iso(row.activationUpdatedAt),
     createdAt: iso(row.createdAt),
   };
 }

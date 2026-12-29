@@ -60,6 +60,7 @@ Usage:
   fd-pages domain add <siteId> <hostname> [--json]
   fd-pages domain verify <siteId> <domainId> [--json]
   fd-pages domain check <siteId> <domainId> [--json]
+  fd-pages domain activate <siteId> <domainId> [--json]
   fd-pages domain delete <siteId> <domainId> [--json]
   fd-pages version upload <siteId> <dir|zip|html> [--note N] [--spa|--no-spa]
                            [--no-activate] [--base64] [--json]
@@ -804,7 +805,7 @@ async function main() {
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
       else {
         for (const d of data.domains || []) {
-          console.log(`${d.id}\t${d.hostname}\tsite=${d.siteId}\tstatus=${d.status}\turl=${d.url || '-'}\ttls=${d.tls?.status || '-'}`);
+          console.log(`${d.id}\t${d.hostname}\tsite=${d.siteId}\tstatus=${d.status}\turl=${d.url || '-'}\ttls=${d.tls?.status || '-'}\tactivation=${d.activationStatus || '-'}`);
         }
       }
       return;
@@ -817,10 +818,13 @@ async function main() {
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
       else {
         const d = data.domain;
-        console.log(`domain: ${d.id} ${d.hostname} status=${d.status}`);
+        console.log(`domain: ${d.id} ${d.hostname} status=${d.status} activation=${d.activationStatus || 'pending'}`);
         if (d.verification) {
           console.log(`verify TXT: ${d.verification.txtName} = ${d.verification.txtValue}`);
-          console.log(`cname: ${d.verification.cnameTarget}`);
+          console.log(`cname: ${d.verification.cnameName || d.hostname} -> ${d.verification.cnameTarget}`);
+          if (Array.isArray(d.verification.edgeIps) && d.verification.edgeIps.length) {
+            console.log(`edge A: ${d.verification.edgeIps.join(', ')}`);
+          }
         }
         console.log(`next: fd-pages domain verify ${siteId} ${d.id}`);
       }
@@ -854,6 +858,38 @@ async function main() {
       if (data.ok !== true) process.exitCode = 2;
       return;
     }
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    if (sub === 'activate') {
+      const siteId = positionals[2];
+      const domainId = positionals[3];
+      if (!siteId || !domainId) throw usageError('domain activate requires <siteId> <domainId>');
+      const started = await pages.activateDomain(siteId, domainId);
+      let view = null;
+      if (started.activationStatus === 'active' || started.activationStatus === 'blocked') {
+        const got = await pages.getDomain(siteId, domainId);
+        view = got.domain || got;
+      } else {
+        let tries = 0;
+        while (tries < 240) {
+          await sleep(250);
+          const got = await pages.getDomain(siteId, domainId);
+          view = got.domain || got;
+          if (view.activationStatus === 'active' || view.activationStatus === 'blocked') break;
+          tries += 1;
+        }
+      }
+      if (!view) view = started;
+      if (wantsJson) {
+        console.log(JSON.stringify(view, null, 2));
+      } else {
+        const blockers = Array.isArray(view.activationBlockers) && view.activationBlockers.length
+          ? view.activationBlockers.join(',')
+          : '-';
+        console.log(`domain ${view.hostname || domainId}: activation=${view.activationStatus} tls=${view.tlsStatus} activated=${view.activated ? 'true' : 'false'} blockers=${blockers} updatedAt=${view.activationUpdatedAt || '-'}`);
+      }
+      if (view.activationStatus !== 'active') process.exitCode = 2;
+      return;
+    }
     if (sub === 'delete') {
       const siteId = positionals[2];
       const domainId = positionals[3];
@@ -863,7 +899,7 @@ async function main() {
       else console.log(`deleted domain ${domainId}`);
       return;
     }
-    throw usageError('domain requires list|add|verify|check|delete');
+    throw usageError('domain requires list|add|verify|check|activate|delete');
   }
 
   if (cmd === 'manifest') {

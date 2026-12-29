@@ -82,6 +82,9 @@ export function loadConfig(env = process.env) {
       .split(',')
       .map((item) => item.trim())
       .filter(Boolean),
+    // v0.18: shared service token for the custom-domain edge authorization
+    // endpoint (`GET /v1/edge/ask`). Empty means the endpoint fails closed.
+    edgeAskToken: String(env.PAGES_EDGE_ASK_TOKEN || '').trim(),
     domainCheckTimeoutMs: intEnv(env.PAGES_DOMAIN_CHECK_TIMEOUT_MS, 5000),
     reservedDomainSuffixes: String(env.PAGES_RESERVED_DOMAIN_SUFFIXES || 'finddatatech.cloud')
       .split(',')

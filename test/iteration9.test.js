@@ -554,7 +554,7 @@ test('admin console page, meta capabilities, stats and config env', async (t) =>
   for (const cap of ['sites.tags', 'webhooks.events', 'webhooks.deliveries', 'audit.export', 'api_tokens', 'quotas.owner', 'sites.export_csv', 'admin_console']) {
     assert.ok(meta.capabilities.includes(cap), `missing capability ${cap}`);
   }
-  assert.equal(meta.capabilities.length, 67);
+  assert.equal(meta.capabilities.length, 68);
   assert.equal(meta.limits.maxTags, 10);
   assert.equal(meta.limits.maxWebhooks, 7);
   assert.equal(meta.limits.maxWebhookEvents, 20);

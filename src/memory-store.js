@@ -407,6 +407,9 @@ export class MemoryStore {
       tlsStatus: '',
       tlsCheckedAt: null,
       tlsSummary: null,
+      activationStatus: 'pending',
+      activationBlockers: [],
+      activationUpdatedAt: null,
       createdAt: new Date(),
     };
     this.siteDomains.set(record.id, record);
@@ -464,16 +467,50 @@ export class MemoryStore {
     return { ...row };
   }
 
-  async recordSiteDomainCheck(siteId, domainId, { tlsStatus, checkedAt, summary } = {}) {
+  async recordSiteDomainCheck(siteId, domainId, { tlsStatus, checkedAt, summary, activationStatus, blockers } = {}) {
     const row = this.siteDomains.get(domainId);
     if (!row || row.siteId !== siteId) return null;
     const previousTlsStatus = row.tlsStatus || '';
+    const previousActivationStatus = row.activationStatus
+      || (row.tlsStatus === 'active' ? 'active' : 'pending');
     const when = checkedAt ? new Date(checkedAt) : new Date();
+    const nextActivationStatus = activationStatus
+      || (tlsStatus === 'active'
+        ? 'active'
+        : (Array.isArray(summary?.blockers) && summary.blockers.length > 0 ? 'blocked' : 'pending'));
+    const nextBlockers = Array.isArray(blockers)
+      ? [...blockers]
+      : (nextActivationStatus === 'active'
+        ? []
+        : (Array.isArray(summary?.blockers) ? [...summary.blockers] : []));
     row.tlsStatus = tlsStatus;
     row.tlsCheckedAt = when;
     row.tlsSummary = summary ?? null;
     row.lastCheckedAt = when;
-    return { domain: { ...row }, previousTlsStatus };
+    row.activationStatus = nextActivationStatus;
+    row.activationBlockers = nextActivationStatus === 'active' ? [] : nextBlockers;
+    row.activationUpdatedAt = when;
+    return { domain: { ...row }, previousTlsStatus, previousActivationStatus };
+  }
+
+  async recordSiteDomainActivation(siteId, domainId, { activationStatus, blockers, tlsStatus, checkedAt, summary } = {}) {
+    return this.recordSiteDomainCheck(siteId, domainId, {
+      tlsStatus,
+      checkedAt,
+      summary,
+      activationStatus,
+      blockers,
+    });
+  }
+
+  async beginSiteDomainActivation(siteId, domainId, { updatedAt } = {}) {
+    const row = this.siteDomains.get(domainId);
+    if (!row || row.siteId !== siteId) return null;
+    const when = updatedAt ? new Date(updatedAt) : new Date();
+    row.activationStatus = 'provisioning';
+    row.activationBlockers = [];
+    row.activationUpdatedAt = when;
+    return { ...row };
   }
 
   async deleteSiteDomain(siteId, domainId) {

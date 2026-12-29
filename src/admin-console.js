@@ -425,9 +425,14 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     var scanStatus = data.site.scanStatus || 'pending';
     var scanText = scanStatus + (scanFindings.length ? (' · ' + scanFindings.length + ' 项提示') : '');
     var domains = (data.domains || []).map(function (d) {
-      var verifyText = d.verification ? ('TXT ' + d.verification.txtName + ' = ' + d.verification.txtValue + ' · CNAME ' + d.verification.cnameTarget) : '';
+      var verification = d.verification || {};
+      var edgeIps = Array.isArray(verification.edgeIps) && verification.edgeIps.length ? verification.edgeIps : [];
+      var verifyText = d.verification ? ('TXT ' + verification.txtName + ' = ' + verification.txtValue + ' · CNAME ' + verification.cnameName + ' -> ' + verification.cnameTarget + (edgeIps.length ? (' · A ' + edgeIps.join(',')) : '')) : '';
       var tls = d.tls || {};
       var tlsStatus = tls.status || '-';
+      var activationStatus = d.activationStatus || 'pending';
+      var activationBlockers = Array.isArray(d.activationBlockers) ? d.activationBlockers : [];
+      var activationText = ' · 激活状态 ' + activationStatus + ' · activated=' + (d.activated ? 'true' : 'false') + (activationBlockers.length ? (' · 阻塞项 ' + activationBlockers.join(',')) : '') + (d.activationUpdatedAt ? (' · 更新于 ' + fmtTime(d.activationUpdatedAt)) : '');
       var checkText = '';
       if (tls.checkedAt) {
         var parts = ['dnsA', 'dnsCname', 'httpsCertificate', 'httpsHost'].map(function (name) {
@@ -437,13 +442,13 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         checkText = ' · 最近自检 ' + fmtTime(tls.checkedAt) + '（' + parts.join(' ') + '）';
       }
       var blockers = Array.isArray(tls.blockers) && tls.blockers.length ? (' · 阻塞项 ' + tls.blockers.join(',')) : '';
-      return '<li>' + esc(d.hostname) + ' · ' + esc(d.status) + ' · TLS ' + esc(tlsStatus) + esc(blockers) + esc(checkText) + (verifyText ? ' · ' + esc(verifyText) : '') + ' <button class="small" data-action="domain-check" data-site-id="' + esc(data.site.id) + '" data-id="' + esc(d.id) + '">激活自检</button> <button class="small" data-action="domain-verify" data-site-id="' + esc(data.site.id) + '" data-id="' + esc(d.id) + '">验证域名</button> <button class="small" data-action="domain-delete" data-site-id="' + esc(data.site.id) + '" data-id="' + esc(d.id) + '">删除域名</button></li>';
+      return '<li>' + esc(d.hostname) + ' · ' + esc(d.status) + ' · TLS ' + esc(tlsStatus) + esc(activationText) + esc(blockers) + esc(checkText) + (verifyText ? ' · ' + esc(verifyText) : '') + ' <button class="small" data-action="domain-activate" data-site-id="' + esc(data.site.id) + '" data-id="' + esc(d.id) + '">一键激活</button> <button class="small" data-action="domain-check" data-site-id="' + esc(data.site.id) + '" data-id="' + esc(d.id) + '">激活自检</button> <button class="small" data-action="domain-verify" data-site-id="' + esc(data.site.id) + '" data-id="' + esc(d.id) + '">验证域名</button> <button class="small" data-action="domain-delete" data-site-id="' + esc(data.site.id) + '" data-id="' + esc(d.id) + '">删除域名</button></li>';
     }).join('');
     $('site-detail').innerHTML = '<div class="card" style="margin-top:12px"><h3>站点详情 ' + esc(data.site.name) + '</h3>' +
       '<div class="small muted">ID: <code>' + esc(data.site.id) + '</code> · 状态：' + (data.site.suspended ? ('已暂停（' + esc(data.site.suspendReason || '无原因') + '）') : '正常') + ' · 版本保留：' + esc(retentionText) + ' <button class="small" data-action="site-version-limit" data-id="' + esc(data.site.id) + '" data-max="' + esc(maxVersions === null || maxVersions === undefined ? '' : maxVersions) + '">设置版本保留</button> · 规则：重定向 ' + esc((data.site.redirects || []).length) + ' 条，自定义头 ' + esc((data.site.headers || []).length) + ' 组</div>' +
       '<div class="small muted" style="margin-top:6px">' + scheduleText + ' <button class="small" data-action="site-schedule" data-id="' + esc(data.site.id) + '" data-max-version="' + esc(maxVersionNum) + '">设置定时发布</button></div>' +
       '<div class="small muted" style="margin-top:6px">搜索引擎收录：' + (allowIndex ? '允许（allow-index）' : '禁止（noindex）') + ' <button class="small" data-action="site-toggle-index" data-id="' + esc(data.site.id) + '" data-allow="' + (allowIndex ? '0' : '1') + '">' + (allowIndex ? '关闭收录' : '允许收录') + '</button> · 内容扫描：' + esc(scanText) + ' <button class="small" data-action="site-rescan" data-id="' + esc(data.site.id) + '">重新扫描</button></div>' +
-      '<h3>自定义域名</h3><div class="small muted">配置 TXT 验证所有权；域名变为 active 后由平台边缘提供 HTTPS（当前 TLS 状态会如实显示 edge_activation_required、pending_domain_verification 或 active）。点击“激活自检”对 DNS A/CNAME、边缘证书与 Host 路由做公网探测，全部通过并持久化后才显示 active。</div><ul class="small">' + (domains || '<li>暂无自定义域名</li>') + '</ul><button class="small" data-action="domain-add" data-id="' + esc(data.site.id) + '">添加域名</button>' +
+      '<h3>自定义域名</h3><div class="small muted">域名绑定状态取值 pending_domain_verification / active；TLS 自检状态取值 edge_activation_required / active。配置 TXT 验证所有权，并按 TXT 与 CNAME/A（自定义域名边缘 CNAME 或边缘 IP）指引完成解析；激活状态会如实显示 pending、provisioning、active 或 blocked 与阻塞项。点击“一键激活”调用激活接口并轮询 GET /v1/sites/:siteId/domains/:domainId 直到终态，全部探测通过并持久化后才显示 active；也保留“激活自检”单次探测。</div><ul class="small">' + (domains || '<li>暂无自定义域名</li>') + '</ul><button class="small" data-action="domain-add" data-id="' + esc(data.site.id) + '">添加域名</button>' +
       '<h3>版本</h3><ul class="small">' + (versions || '<li>无版本记录</li>') + '</ul>' +      '<h3>分享</h3><ul class="small">' + (shares || '<li>暂无分享</li>') + '</ul>' +
       '<button class="small" data-action="site-detail-close">关闭详情</button></div>';
   }
@@ -978,6 +983,22 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         var vRes = await api('/v1/sites/' + encodeURIComponent(verifySiteId) + '/domains/' + encodeURIComponent(domainId) + '/verify', { method: 'POST', body: {} });
         notice('global-notice', '域名验证结果：' + ((vRes.domain && vRes.domain.hostname) || '') + ' · ' + ((vRes.domain && vRes.domain.status) || ''), 'ok');
         await siteDetail(verifySiteId);
+      }
+      else if (action === 'domain-activate') {
+        var actSiteId = btn.getAttribute('data-site-id');
+        var actDomainId = btn.getAttribute('data-id');
+        var aRes = await api('/v1/sites/' + encodeURIComponent(actSiteId) + '/domains/' + encodeURIComponent(actDomainId) + '/activate', { method: 'POST', body: {} });
+        var actView = aRes.domain || aRes;
+        var actTries = 0;
+        while (actView.activationStatus !== 'active' && actView.activationStatus !== 'blocked' && actTries < 120) {
+          await new Promise(function (resolve) { setTimeout(resolve, 500); });
+          var polled = await api('/v1/sites/' + encodeURIComponent(actSiteId) + '/domains/' + encodeURIComponent(actDomainId));
+          actView = polled.domain || polled;
+          actTries += 1;
+        }
+        var actBlockers = (actView.activationBlockers || []).join(', ');
+        notice('global-notice', '域名激活结果：' + actView.activationStatus + (actBlockers ? ('，阻塞项：' + actBlockers) : ''), actView.activationStatus === 'active' ? 'ok' : 'error');
+        await siteDetail(actSiteId);
       }
       else if (action === 'domain-check') {
         var checkSiteId = btn.getAttribute('data-site-id');

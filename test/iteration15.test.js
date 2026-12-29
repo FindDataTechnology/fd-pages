@@ -54,7 +54,7 @@ test('v0.15 share max downloads, clone/batch/publish/CSV and download analytics'
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
   assert.equal(meta.version, '0.17.0');
-  assert.equal(meta.capabilities.length, 67);
+  assert.equal(meta.capabilities.length, 68);
   for (const cap of ['shares.max_downloads', 'analytics.downloads', 'sites.version_schedule', 'sites.deploy_token_rotate', 'sites.deploy_draft']) {
     assert.ok(meta.capabilities.includes(cap), `missing capability ${cap}`);
   }
@@ -446,7 +446,7 @@ test('v0.15 config env, meta and admin console v0.15 markers', async (t) => {
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
   assert.equal(meta.version, '0.17.0');
-  assert.equal(meta.capabilities.length, 67);
+  assert.equal(meta.capabilities.length, 68);
   const admin = await (await fetch(`${baseUrl}/admin`)).text();
   assert.ok(admin.includes('0.17.0'));
   for (const text of ['share-max-downloads', '下载上限', '剩余下载', '交付包下载', 'site-schedule', '设置定时发布', '取消定时', '定时发布']) {
@@ -482,7 +482,7 @@ test('CLI v0.15: max-downloads, scheduled version, deploy rotate, draft deploy a
   assert.equal(r.stdout.trim(), '0.17.0');
   r = await runCli(['meta', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(JSON.parse(r.stdout).capabilities.length, 67);
+  assert.equal(JSON.parse(r.stdout).capabilities.length, 68);
 
   // Publish with download flags and hit the cap over public HTTP.
   r = await runCli(['publish', htmlPath, '--name', 'cli-v15-pub', '--allow-download', 'on', '--max-downloads', '2', '--json'], env, tmp);

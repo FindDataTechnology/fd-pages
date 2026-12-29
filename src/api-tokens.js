@@ -69,7 +69,7 @@ export function requiredScopesFor(method, pathname) {
       return m === 'GET' ? ['sites:read'] : ['sites:write'];
     }
     if (rest.startsWith('/deploy-tokens')) return ['sites:write'];
-    if (rest === '/domains' || /^\/domains\/[A-Za-z0-9_]+(?:\/(?:verify|check))?$/.test(rest)) {
+    if (rest === '/domains' || /^\/domains\/[A-Za-z0-9_]+(?:\/(?:verify|check|activate))?$/.test(rest)) {
       if (m === 'GET') return ['sites:read'];
       return ['sites:write'];
     }

@@ -90,7 +90,7 @@ test('scheduled shares: starts_at visibility, banner injection, validation, batc
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
   assert.equal(meta.version, '0.17.0');
-  assert.equal(meta.capabilities.length, 67);
+  assert.equal(meta.capabilities.length, 68);
   for (const cap of ['shares.schedule', 'shares.review_banner', 'webhooks.site_filter', 'sites.version_retention', 'audit.time_range', 'audit.pagination']) {
     assert.ok(meta.capabilities.includes(cap), `missing ${cap}`);
   }

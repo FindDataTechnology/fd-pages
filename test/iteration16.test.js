@@ -219,12 +219,15 @@ test('v0.16 custom domains: add, verify via DNS TXT, host routing, robots/noinde
   res = await api(baseUrl, `/v1/sites/${site.id}`, { method: 'PATCH', body: { suspended: false } });
   assert.equal(res.status, 200);
 
-  // delete domain: host no longer routes to custom site content
+  // delete domain: host no longer routes to custom site content; unknown Host is
+  // answered with an edge-marked 404 instead of falling through to the platform homepage.
   res = await api(baseUrl, `/v1/sites/${site.id}/domains/${domain.id}`, { method: 'DELETE' });
   assert.equal(res.status, 200);
   assert.equal(res.json.ok, true);
   rr = await rawRequest(baseUrl, '/', { headers: { Host: 'shop.example.test' } });
-  assert.equal(rr.status, 200);
+  assert.equal(rr.status, 404);
+  assert.equal(rr.headers['x-fd-pages-edge'], 'custom-domain');
+  assert.equal(rr.headers['cache-control'], 'no-store');
   assert.ok(!rr.body.includes('Shop Home'));
 
   // SDK domain + whoami helpers work end-to-end
