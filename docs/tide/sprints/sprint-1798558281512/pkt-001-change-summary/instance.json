@@ -1,0 +1,102 @@
+{
+  "schema": "object-instance/1",
+  "envelope": "spec-envelope/1",
+  "id": "pkt-001-change-summary",
+  "title": "变更摘要：自定义域名边缘激活自检",
+  "version": "1.0.0",
+  "status": "approved",
+  "owner": "tide",
+  "objectType": "document",
+  "kind": "change-summary",
+  "template": {
+    "id": "doc-change-summary",
+    "version": "1.0.0",
+    "digest": "sha256:95e0fec7433b391bb86f76ae330ecdbb23b91725dfa56634fc3db7f5049bb5e7"
+  },
+  "blocks": {
+    "summary": "为 fd-pages 增加自定义域名边缘激活自检：新增 POST /v1/sites/{siteId}/domains/{domainId}/check、SDK/CLI `fd-pages domain check` 与管理台入口，对 DNS A、DNS CNAME、HTTPS 证书和 Host 路由做四重探测，持久化 tlsStatus/checkedAt/blockers，并在域名首次可激活或从失效恢复时只写一次 site.domain.activated Webhook。",
+    "changes": [
+      {
+        "area": "src/domain-activation.js",
+        "description": "新增自定义域名边缘激活探测器：解析并校验 DNS A/CNAME（含 apex 直连 A 记录、PAGES_CUSTOM_DOMAIN_CNAME_TARGET 与 PAGES_CUSTOM_DOMAIN_EDGE_IPS）、TLS 证书链/有效期/主机名覆盖、HTTPS Host 路由响应，并输出结构化检查项与 blockers。"
+      },
+      {
+        "area": "src/app.js、src/config.js、src/store-util.js",
+        "description": "接入域名激活自检路由 POST /v1/sites/:siteId/domains/:domainId/check，补齐鉴权、scope、owner 边界与审计 site.domain.check；支持 PAGES_CUSTOM_DOMAIN_EDGE_IPS 配置和探测结果归一化。"
+      },
+      {
+        "area": "src/memory-store.js、src/pg-store.js",
+        "description": "持久化域名 tlsStatus、checkedAt 与最近一次探测摘要，并在 MemoryStore/PgStore 中保持一致的域名视图和状态更新语义。"
+      },
+      {
+        "area": "src/webhooks.js、src/api-tokens.js",
+        "description": "新增并分发 site.domain.activated Webhook 事件，保证非 active 到 active 的首次激活只写一次，重复自检和状态回落不重复触发。"
+      },
+      {
+        "area": "bin/fd-pages.js、sdk/fd-pages-client.js、src/admin-console.js",
+        "description": "补齐 CLI `fd-pages domain check <siteId> <domainId> [--json]`、SDK `checkDomain` 方法和管理台站点详情的激活自检入口及状态展示。"
+      },
+      {
+        "area": "test/domain-activation.test.js 及既有回归测试",
+        "description": "新增 12 组行为与边界测试，覆盖 DNS 未指向/HTTPS 未就绪阻塞、激活与幂等、未验证域名 409、apex 直连、混合 A 记录、降级再激活、证书错误原因、认证与 owner 边界、配置覆盖、单元解析和 CLI/管理台；同步更新迭代回归测试。"
+      },
+      {
+        "area": "docs/tide/sprints/sprint-1798558281512/pkt-001-feature-spec 与 pkt-001-change-summary",
+        "description": "补全并批准 BDD 行为规格文档与变更摘要对象，记录真实测试证据及剩余风险。"
+      }
+    ],
+    "verification": [
+      {
+        "command": "node --test test/domain-activation.test.js",
+        "result": "12 tests / 12 pass / 0 fail（覆盖 SCN-A1-*、SCN-A2-*、未验证域名 409、apex 直连 A、混合 A 记录、降级再激活、证书原因、鉴权边界、EDGE_IPS 配置、TLS 单元与 CLI/管理台）",
+        "status": "passed"
+      },
+      {
+        "command": "npm test（pkt-001 worktree）",
+        "result": "tests 110 / pass 107 / fail 0 / skipped 3（仅需要真实 PostgreSQL 的用例跳过）",
+        "status": "passed"
+      },
+      {
+        "command": "git show --stat --oneline c17bf80",
+        "result": "22 files changed, 1740 insertions(+), 21 deletions(-)（与 sprint/sprint-1798558281512/pkt-001 上同树提交 005d2f6 一致）",
+        "status": "passed"
+      }
+    ],
+    "risks": [
+      "真实公网 DNS/TLS/边缘 Host 路由只能在部署后对真实域名验收，本地测试使用受控探测桩。",
+      "生产边缘反向代理需原样透传平台返回的 X-FD-Pages-Edge: custom-domain 响应头，否则 httpsHost 检查会误判；需在生产域名验收时确认。"
+    ],
+    "followUps": [
+      "其余 packet 完成后执行串行集成并部署 v0.17.0。",
+      "用生产域名实测激活自检（含 DNS/TLS/Host 全通过和失败阻塞两类路径），并更新 README 与产品蓝图状态。"
+    ]
+  },
+  "refs": [
+    {
+      "id": "product-blueprint",
+      "path": "../../../../../product-blueprints/fd-pages.yaml"
+    },
+    {
+      "id": "feature-spec",
+      "path": "../pkt-001-feature-spec/instance.json"
+    },
+    {
+      "id": "domain-activation-source",
+      "path": "../../../../../src/domain-activation.js"
+    },
+    {
+      "id": "domain-activation-test",
+      "path": "../../../../../test/domain-activation.test.js"
+    }
+  ],
+  "changelog": [
+    {
+      "version": "1.0.0",
+      "change": "补全 pkt-001 变更摘要并记录实现范围、测试结果与剩余风险"
+    },
+    {
+      "version": "1.0.0",
+      "change": "对齐验证证据：补充 domain-activation 单测 12/12 回执，并将提交引用修正为当前工作树提交 c17bf80（与 005d2f6 同树）"
+    }
+  ]
+}

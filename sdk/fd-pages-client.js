@@ -237,6 +237,14 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
+    checkDomain(siteId, domainId) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/domains/${encodeURIComponent(domainId)}/check`, {
+        method: 'POST',
+        body: '{}',
+        contentType: 'application/json',
+      });
+    },
+
     deleteDomain(siteId, domainId) {
       return request(`/v1/sites/${encodeURIComponent(siteId)}/domains/${encodeURIComponent(domainId)}`, { method: 'DELETE' });
     },

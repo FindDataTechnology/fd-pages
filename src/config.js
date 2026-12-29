@@ -78,6 +78,11 @@ export function loadConfig(env = process.env) {
     // v0.16: custom domains, SEO, content safety scan, large/encoded uploads, git deploys.
     maxDomainsPerSite: intEnv(env.PAGES_MAX_DOMAINS_PER_SITE, 10),
     customDomainCnameTarget: String(env.PAGES_CUSTOM_DOMAIN_CNAME_TARGET || 'pages.finddatatech.cloud').trim(),
+    customDomainEdgeIps: String(env.PAGES_CUSTOM_DOMAIN_EDGE_IPS || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
+    domainCheckTimeoutMs: intEnv(env.PAGES_DOMAIN_CHECK_TIMEOUT_MS, 5000),
     reservedDomainSuffixes: String(env.PAGES_RESERVED_DOMAIN_SUFFIXES || 'finddatatech.cloud')
       .split(',')
       .map((item) => item.trim().toLowerCase())

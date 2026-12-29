@@ -11,6 +11,7 @@ export const WEBHOOK_EVENTS = [
   'site.resumed',
   'site.domain.created',
   'site.domain.verified',
+  'site.domain.activated',
   'site.domain.deleted',
   'share.created',
   'share.updated',

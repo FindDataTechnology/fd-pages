@@ -58,6 +58,7 @@ Usage:
   fd-pages domain list --all [--json]
   fd-pages domain add <siteId> <hostname> [--json]
   fd-pages domain verify <siteId> <domainId> [--json]
+  fd-pages domain check <siteId> <domainId> [--json]
   fd-pages domain delete <siteId> <domainId> [--json]
   fd-pages version upload <siteId> <dir|zip|html> [--note N] [--spa|--no-spa]
                            [--no-activate] [--base64] [--json]
@@ -830,6 +831,25 @@ async function main() {
       else console.log(`domain ${data.domain.hostname}: ${data.domain.status} tls=${data.domain.tls?.status || '-'}`);
       return;
     }
+    if (sub === 'check') {
+      const siteId = positionals[2];
+      const domainId = positionals[3];
+      if (!siteId || !domainId) throw usageError('domain check requires <siteId> <domainId>');
+      const data = await pages.checkDomain(siteId, domainId);
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        const d = data.domain || {};
+        console.log(`domain ${d.hostname || domainId}: tls=${data.tlsStatus} ok=${data.ok ? 'true' : 'false'}${data.activated ? ' activated=true' : ''}`);
+        for (const name of ['dnsA', 'dnsCname', 'httpsCertificate', 'httpsHost']) {
+          const c = (data.checks || {})[name];
+          if (!c) continue;
+          console.log(`  ${name}: ${c.ok ? 'ok' : 'fail'} (${c.reason})${c.ok ? '' : ` - ${c.detail || ''}`}`);
+        }
+        if (data.checkedAt) console.log(`checkedAt: ${data.checkedAt}`);
+      }
+      if (data.ok !== true) process.exitCode = 2;
+      return;
+    }
     if (sub === 'delete') {
       const siteId = positionals[2];
       const domainId = positionals[3];
@@ -839,7 +859,7 @@ async function main() {
       else console.log(`deleted domain ${domainId}`);
       return;
     }
-    throw usageError('domain requires list|add|verify|delete');
+    throw usageError('domain requires list|add|verify|check|delete');
   }
 
   if (cmd === 'manifest') {

@@ -78,6 +78,7 @@ import {
 } from './site-rules.js';
 import { analyzeSiteDir } from './preflight.js';
 import { diffVersionDirs } from './version-diff.js';
+import { runDomainActivationChecks } from './domain-activation.js';
 import { buildSiteManifest } from './site-manifest.js';
 import { scanSiteDir, summarizeScanFindings } from './content-scan.js';
 import QRCode from 'qrcode';
@@ -423,8 +424,17 @@ function deployTokenView(config, row, { token = null } = {}) {
   return out;
 }
 
+function domainTlsStatusOf(row) {
+  if (!row || row.status !== 'active' || !row.verifiedAt) return 'pending_domain_verification';
+  if (row.tlsStatus === 'active') return 'active';
+  return 'edge_activation_required';
+}
+
 function siteDomainView(config, row) {
   const out = serializeSiteDomain(row);
+  const tlsStatus = domainTlsStatusOf(row);
+  const summary = row.tlsSummary && typeof row.tlsSummary === 'object' ? row.tlsSummary : null;
+  const blockers = tlsStatus === 'active' ? [] : (Array.isArray(summary?.blockers) ? [...summary.blockers] : []);
   out.verification = {
     txtName: `_fd-pages-verify.${row.hostname}`,
     txtValue: `fd-pages-verify=${row.verificationToken}`,
@@ -432,12 +442,24 @@ function siteDomainView(config, row) {
     cnameTarget: config.customDomainCnameTarget,
   };
   out.url = row.status === 'active' ? `https://${row.hostname}/` : null;
+  out.tlsStatus = tlsStatus;
+  let note;
+  if (tlsStatus === 'active') {
+    note = 'Activation self-check passed: DNS points at the platform entry, the edge certificate is valid for this hostname and the Host route serves platform responses.';
+  } else if (tlsStatus === 'edge_activation_required') {
+    note = blockers.length > 0
+      ? `DNS ownership verified. Activation self-check is blocked by: ${blockers.join(', ')}.`
+      : 'DNS ownership verified. Before public HTTPS traffic can reach this hostname, point its CNAME at the target above and ensure the platform edge has a certificate/SAN for it, then run the activation check.';
+  } else {
+    note = 'Verify DNS ownership first; TLS activation happens after the domain becomes active.';
+  }
   out.tls = {
     mode: 'platform_edge',
-    status: row.status === 'active' ? 'edge_activation_required' : 'pending_domain_verification',
-    note: row.status === 'active'
-      ? 'DNS ownership verified. Before public HTTPS traffic can reach this hostname, point its CNAME at the target above and ensure the platform edge has a certificate/SAN for it.'
-      : 'Verify DNS ownership first; TLS activation happens after the domain becomes active.',
+    status: tlsStatus,
+    checkedAt: out.tlsCheckedAt,
+    blockers,
+    summary,
+    note,
   };
   return out;
 }
@@ -1061,7 +1083,7 @@ function unlockHtml(token, error = '', bannerText = '', next = '') {
 
 // ---------------------------------------------------------------------------
 
-export function createApp({ store, config, logger = console, dnsResolver = dns, fetchImpl = globalThis.fetch }) {
+export function createApp({ store, config, logger = console, dnsResolver = dns, fetchImpl = globalThis.fetch, tlsProbe }) {
   const processStartedAt = Date.now();
   const dataDir = path.resolve(config.dataDir);
   const sitesDir = path.join(dataDir, 'sites');
@@ -2636,6 +2658,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
           'range',
           'sites.custom_domains',
           'sites.domain_verify',
+          'sites.domain_activation_check',
           'sites.allow_index',
           'content.safety_scan',
           'sites.rescan',
@@ -2673,6 +2696,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
           maxSuspendReasonLength: MAX_SUSPEND_REASON,
           maxDomainsPerSite: config.maxDomainsPerSite,
           customDomainCnameTarget: config.customDomainCnameTarget,
+          domainCheckTimeoutMs: config.domainCheckTimeoutMs,
           scanMode: config.scanMode,
           scanMaxFiles: config.scanMaxFiles,
           scanMaxFileBytes: config.scanMaxFileBytes,
@@ -4072,6 +4096,59 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
       await emitEvent('site.domain.verified', { siteId: site.id, domain: siteDomainView(config, row) });
       return sendJson(res, 200, { verified: true, domain: siteDomainView(config, row) });
     }
+    const siteDomainCheckMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/domains\/([A-Za-z0-9_]+)\/check$/.exec(pathname);
+    if (siteDomainCheckMatch && method === 'POST') {
+      const site = await store.getSite(siteDomainCheckMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const domain = await store.getSiteDomain(site.id, siteDomainCheckMatch[2]);
+      if (!domain) return sendError(res, 404, 'domain_not_found', 'custom domain not found');
+      if (domain.status !== 'active' || !domain.verifiedAt) {
+        return sendError(res, 409, 'domain_not_verified', 'verify domain ownership via TXT before running the activation check');
+      }
+      const checkedAt = new Date();
+      const result = await runDomainActivationChecks({
+        hostname: domain.hostname,
+        cnameTarget: config.customDomainCnameTarget,
+        expectedIps: Array.isArray(config.customDomainEdgeIps) ? config.customDomainEdgeIps : [],
+        dnsResolver,
+        tlsProbe,
+        fetchImpl,
+        timeoutMs: config.domainCheckTimeoutMs || 5000,
+        nowMs: checkedAt.getTime(),
+      });
+      const tlsStatus = result.ok ? 'active' : 'edge_activation_required';
+      const summary = {
+        ok: result.ok,
+        checks: result.checks,
+        blockers: result.blockers,
+        checkedAt: checkedAt.toISOString(),
+      };
+      const saved = await store.recordSiteDomainCheck(site.id, domain.id, { tlsStatus, checkedAt, summary });
+      if (!saved) return sendError(res, 404, 'domain_not_found', 'custom domain not found');
+      const row = saved.domain;
+      const activated = result.ok && saved.previousTlsStatus !== 'active';
+      await audit('site.domain.check', 'site', site.id, {
+        domainId: row.id,
+        hostname: row.hostname,
+        ok: result.ok,
+        tlsStatus,
+        blockers: result.blockers,
+        activated,
+      });
+      const view = siteDomainView(config, row);
+      if (activated) {
+        await emitEvent('site.domain.activated', { siteId: site.id, domain: view });
+      }
+      return sendJson(res, 200, {
+        ok: result.ok,
+        tlsStatus,
+        activated,
+        checkedAt: checkedAt.toISOString(),
+        blockers: result.blockers,
+        checks: result.checks,
+        domain: view,
+      });
+    }
     const siteDomainMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/domains\/([A-Za-z0-9_]+)$/.exec(pathname);
     if (siteDomainMatch && method === 'DELETE') {
       const site = await store.getSite(siteDomainMatch[1]);
@@ -4868,13 +4945,14 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
   async function handleCustomDomain(req, res, method, pathname, domain) {
     const site = await store.getSite(domain.siteId);
     const now = Date.now();
-    if (!site || isSiteExpired(site, now)) return sendHtml(res, 404, notFoundHtml(), { 'Cache-Control': 'no-store' });
-    if (isSiteSuspended(site)) return sendHtml(res, 410, suspendedHtml(), { 'Cache-Control': 'no-store' });
+    const edgeMarker = { 'X-FD-Pages-Edge': 'custom-domain' };
+    if (!site || isSiteExpired(site, now)) return sendHtml(res, 404, notFoundHtml(), { ...edgeMarker, 'Cache-Control': 'no-store' });
+    if (isSiteSuspended(site)) return sendHtml(res, 410, suspendedHtml(), { ...edgeMarker, 'Cache-Control': 'no-store' });
     const allowIndex = Boolean(site.allowIndex);
     const securityHeaders = { ...SECURITY_HEADERS };
     if (allowIndex) delete securityHeaders['X-Robots-Tag'];
     const siteHeaders = resolveHeaderRules(site.headers || [], pathname);
-    const baseHeaders = { ...securityHeaders, ...siteHeaders };
+    const baseHeaders = { ...edgeMarker, ...securityHeaders, ...siteHeaders };
     const siteDir = siteContentDir(sitesDir, site);
 
     if (pathname === '/robots.txt') {

@@ -232,6 +232,9 @@ export function serializeSiteDomain(row) {
     verified: Boolean(row.verifiedAt),
     verifiedAt: iso(row.verifiedAt),
     lastCheckedAt: iso(row.lastCheckedAt),
+    tlsStatus: row.tlsStatus || '',
+    tlsCheckedAt: iso(row.tlsCheckedAt),
+    tlsSummary: row.tlsSummary ?? null,
     createdAt: iso(row.createdAt),
   };
 }
