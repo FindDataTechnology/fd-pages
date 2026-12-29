@@ -51,6 +51,7 @@ export function serializeShare(row, { includeToken = true } = {}) {
   const out = {
     id: row.id,
     siteId: row.siteId,
+    slug: row.slug || null,
     label: row.label || '',
     expiresAt: iso(row.expiresAt),
     revokedAt: iso(row.revokedAt),

@@ -18,6 +18,7 @@ import {
 import { hashAccessCode, parseCookies, safeEqual, unlockCookie, verifyAccessCode } from './access-code.js';
 import { createGcRunner } from './gc.js';
 import { extractZip, ZipError } from './zip.js';
+import { buildStoredZip } from './zip-export.js';
 import {
   contentTypeFor,
   injectBadge,
@@ -39,6 +40,8 @@ class HttpError extends Error {
 const REPORT_STATUSES = new Set(['open', 'reviewed', 'actioned', 'dismissed']);
 const SHARE_STATUSES = new Set(['active', 'expired', 'revoked']);
 const MAX_SHARE_MAX_VIEWS = 1_000_000;
+const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,46}[a-z0-9])$/;
+const PUBLIC_ID_RE = /^[A-Za-z0-9_-]{3,128}$/;
 const ZIP_ERROR_MAP = {
   invalid_zip: [400, 'invalid_zip'],
   bad_entry: [400, 'bad_entry'],
@@ -237,15 +240,58 @@ async function saveBodyToFile(req, filePath, maxBytes) {
   return { size, sha256: hash.digest('hex') };
 }
 
-function shareUrl(config, token) {
-  return `${config.publicBaseUrl}/p/${token}/`;
+function shareUrl(config, token, slug = null) {
+  return `${config.publicBaseUrl}/p/${slug || token}/`;
 }
 
 function shareView(config, row) {
   const out = serializeShare(row);
   const active = !row.revokedAt && (!row.expiresAt || new Date(row.expiresAt) > new Date());
-  if (active) out.url = shareUrl(config, row.token);
+  if (active) out.url = shareUrl(config, row.token, row.slug);
   return out;
+}
+
+function parseSlug(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string') {
+    throw new HttpError(400, 'invalid_slug', 'slug must be a string (3-48 lowercase letters, digits or hyphens)');
+  }
+  const slug = value.trim();
+  if (!SLUG_RE.test(slug)) {
+    throw new HttpError(400, 'invalid_slug', 'slug must be 3-48 lowercase letters, digits or hyphens, starting and ending with a letter or digit');
+  }
+  return slug;
+}
+
+async function findShareByIdentifier(store, identifier) {
+  const byToken = await store.getShareByToken(identifier);
+  if (byToken) return byToken;
+  if (SLUG_RE.test(identifier)) return store.getShareBySlug(identifier);
+  return null;
+}
+
+async function assertSlugAvailable(store, slug, excludeShareId = null) {
+  if (!slug) return;
+  const bySlug = await store.getShareBySlug(slug);
+  if (bySlug && bySlug.id !== excludeShareId) {
+    throw new HttpError(409, 'slug_taken', 'slug is already used by another share');
+  }
+  const byToken = await store.getShareByToken(slug);
+  if (byToken && byToken.id !== excludeShareId) {
+    throw new HttpError(409, 'slug_taken', 'slug conflicts with an existing share token');
+  }
+}
+
+function rethrowSlugConflict(err) {
+  if (err && err.code === 'slug_taken') {
+    throw new HttpError(409, 'slug_taken', 'slug is already used by another share');
+  }
+  throw err;
+}
+
+function sanitizeFilename(value) {
+  const cleaned = String(value || '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  return cleaned || 'site';
 }
 
 function validateTtl(value, config) {
@@ -805,6 +851,8 @@ export function createApp({ store, config, logger = console }) {
     const accessCode = parseAccessCode(url.searchParams.get('access_code'));
     const accessCodeHash = accessCode ? hashAccessCode(accessCode) : '';
     const maxViews = parseMaxViews(url.searchParams.get('max_views'));
+    const slug = parseSlug(url.searchParams.get('slug'));
+    await assertSlugAvailable(store, slug);
     const row = await ingestSite(req, url);
     let shareRow;
     try {
@@ -812,6 +860,7 @@ export function createApp({ store, config, logger = console }) {
         id: newShareId(),
         siteId: row.id,
         token: newShareToken(),
+        slug,
         label,
         accessCodeHash,
         maxViews,
@@ -820,12 +869,16 @@ export function createApp({ store, config, logger = console }) {
     } catch (err) {
       await store.deleteSite(row.id).catch(() => {});
       await fsp.rm(path.join(sitesDir, row.id), { recursive: true, force: true }).catch(() => {});
+      if (err && err.code === 'slug_taken') {
+        throw new HttpError(409, 'slug_taken', 'slug is already used by another share');
+      }
       throw err;
     }
     await audit('share.create', 'share', shareRow.id, {
       siteId: row.id,
       ttlHours,
       label,
+      slug,
       hasAccessCode: Boolean(accessCodeHash),
       maxViews,
     });
@@ -835,9 +888,9 @@ export function createApp({ store, config, logger = console }) {
     });
   }
 
-  async function handleUnlock(req, res, token) {
+  async function handleUnlock(req, res, ident) {
     const wantsJson = String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json');
-    const share = await store.getShareByToken(token);
+    const share = await findShareByIdentifier(store, ident);
     const now = Date.now();
     if (!share || share.revokedAt || (share.expiresAt && new Date(share.expiresAt).getTime() <= now)) {
       if (wantsJson) return sendError(res, 404, 'share_not_found', 'share not found');
@@ -845,7 +898,7 @@ export function createApp({ store, config, logger = console }) {
     }
     if (!share.accessCodeHash) {
       if (wantsJson) return sendJson(res, 200, { ok: true, unlocked: true, share: serializeShare(share, { includeToken: false }) });
-      res.writeHead(303, { Location: `/p/${share.token}/`, 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
+      res.writeHead(303, { Location: `/p/${ident}/`, 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
       return res.end();
     }
     const ip = clientIp(req, config);
@@ -853,7 +906,7 @@ export function createApp({ store, config, logger = console }) {
       if (wantsJson) {
         return sendError(res, 429, 'rate_limited', 'too many unlock attempts from this address, try again later');
       }
-      return sendHtml(res, 429, unlockHtml(token, '尝试过于频繁，请稍后再试。'), {
+      return sendHtml(res, 429, unlockHtml(ident, '尝试过于频繁，请稍后再试。'), {
         'Cache-Control': 'no-store',
         Vary: 'Cookie',
       });
@@ -880,14 +933,14 @@ export function createApp({ store, config, logger = console }) {
     }
     if (!verifyAccessCode(code.trim(), share.accessCodeHash)) {
       if (wantsJson) return sendError(res, 401, 'invalid_access_code', 'invalid access code');
-      return sendHtml(res, 401, unlockHtml(token, '访问口令不正确。'), {
+      return sendHtml(res, 401, unlockHtml(ident, '访问口令不正确。'), {
         'Cache-Control': 'no-store',
         Vary: 'Cookie',
       });
     }
     const cookie = unlockCookie(config.apiToken, share);
     const secure = String(config.publicBaseUrl).startsWith('https://') ? '; Secure' : '';
-    const setCookie = `${cookie.name}=${encodeURIComponent(cookie.value)}; Path=/p/${share.token}; HttpOnly; SameSite=Lax; Max-Age=43200${secure}`;
+    const setCookie = `${cookie.name}=${encodeURIComponent(cookie.value)}; Path=/p/${ident}; HttpOnly; SameSite=Lax; Max-Age=43200${secure}`;
     if (wantsJson) {
       return sendJson(
         res,
@@ -897,7 +950,7 @@ export function createApp({ store, config, logger = console }) {
       );
     }
     res.writeHead(303, {
-      Location: `/p/${share.token}/`,
+      Location: `/p/${ident}/`,
       'Set-Cookie': setCookie,
       'Cache-Control': 'no-store',
       ...SECURITY_HEADERS,
@@ -905,15 +958,15 @@ export function createApp({ store, config, logger = console }) {
     return res.end();
   }
 
-  async function handleLock(req, res, token) {
+  async function handleLock(req, res, ident) {
     const wantsJson = String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json');
     const secure = String(config.publicBaseUrl).startsWith('https://') ? '; Secure' : '';
-    const setCookie = `fd_pages_unlock=; Path=/p/${token}; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+    const setCookie = `fd_pages_unlock=; Path=/p/${ident}; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
     if (wantsJson) {
       return sendJson(res, 200, { ok: true, locked: true }, { 'Set-Cookie': setCookie });
     }
     res.writeHead(303, {
-      Location: `/p/${token}/`,
+      Location: `/p/${ident}/`,
       'Set-Cookie': setCookie,
       'Cache-Control': 'no-store',
       ...SECURITY_HEADERS,
@@ -924,16 +977,16 @@ export function createApp({ store, config, logger = console }) {
   async function handlePublic(req, res, method, pathname) {
     const rawRest = pathname.slice('/p/'.length);
     const slash = rawRest.indexOf('/');
-    const token = slash === -1 ? rawRest : rawRest.slice(0, slash);
+    const ident = slash === -1 ? rawRest : rawRest.slice(0, slash);
     const tail = slash === -1 ? '' : rawRest.slice(slash + 1);
-    if (!/^[A-Za-z0-9_-]{16,128}$/.test(token)) return sendHtml(res, 404, notFoundHtml());
-    if (tail === 'unlock' && method === 'POST') return handleUnlock(req, res, token);
-    if (tail === 'lock' && method === 'POST') return handleLock(req, res, token);
+    if (!PUBLIC_ID_RE.test(ident)) return sendHtml(res, 404, notFoundHtml());
+    if (tail === 'unlock' && method === 'POST') return handleUnlock(req, res, ident);
+    if (tail === 'lock' && method === 'POST') return handleLock(req, res, ident);
     if (method !== 'GET' && method !== 'HEAD') {
       return sendError(res, 405, 'method_not_allowed', 'only GET and HEAD are supported', { Allow: 'GET, HEAD' });
     }
 
-    const share = await store.getShareByToken(token);
+    const share = await findShareByIdentifier(store, ident);
     const now = Date.now();
     if (!share || share.revokedAt || (share.expiresAt && new Date(share.expiresAt).getTime() <= now)) {
       return sendHtml(res, 404, notFoundHtml());
@@ -943,7 +996,7 @@ export function createApp({ store, config, logger = console }) {
       const cookies = parseCookies(req.headers.cookie);
       const expected = unlockCookie(config.apiToken, share).value;
       if (!safeEqual(cookies.fd_pages_unlock || '', expected)) {
-        return sendHtml(res, 401, unlockHtml(token), {
+        return sendHtml(res, 401, unlockHtml(ident), {
           'Cache-Control': 'no-store',
           Vary: 'Cookie',
         });
@@ -966,7 +1019,7 @@ export function createApp({ store, config, logger = console }) {
       let custom404 = null;
       try {
         const buf = await fsp.readFile(path.join(siteDir, '404.html'));
-        custom404 = injectBadge(rewriteHtmlUrls(buf.toString('utf8'), token), token);
+        custom404 = injectBadge(rewriteHtmlUrls(buf.toString('utf8'), ident), share.token);
       } catch { /* no custom 404 page */ }
       return sendHtml(res, 404, custom404 || notFoundHtml(), gateHeaders);
     }
@@ -992,12 +1045,12 @@ export function createApp({ store, config, logger = console }) {
         return sendHtml(res, 410, limitReachedHtml(), gateHeaders);
       }
       const raw = await fsp.readFile(resolved.filePath);
-      const html = injectBadge(rewriteHtmlUrls(raw.toString('utf8'), token), token);
+      const html = injectBadge(rewriteHtmlUrls(raw.toString('utf8'), ident), share.token);
       const body = Buffer.from(html);
       if (method !== 'HEAD') {
         const recorded = await store.recordView(share.id).catch(() => false);
         if (!recorded) {
-          const latest = await store.getShareByToken(token);
+          const latest = await store.getShare(share.siteId, share.id);
           const latestNow = Date.now();
           if (!latest || latest.revokedAt || (latest.expiresAt && new Date(latest.expiresAt).getTime() <= latestNow)) {
             return sendHtml(res, 404, notFoundHtml(), gateHeaders);
@@ -1010,7 +1063,7 @@ export function createApp({ store, config, logger = console }) {
     }
     if (contentType.startsWith('text/css')) {
       const raw = await fsp.readFile(resolved.filePath);
-      const body = Buffer.from(rewriteCssUrls(raw.toString('utf8'), token));
+      const body = Buffer.from(rewriteCssUrls(raw.toString('utf8'), ident));
       res.writeHead(200, { ...baseHeaders, 'Content-Length': body.length });
       return res.end(method === 'HEAD' ? undefined : body);
     }
@@ -1060,7 +1113,8 @@ export function createApp({ store, config, logger = console }) {
 
     let siteId = null;
     if (token) {
-      const share = await store.getShareByToken(token).catch(() => null);
+      let share = await store.getShareByToken(token).catch(() => null);
+      if (!share && SLUG_RE.test(token)) share = await store.getShareBySlug(token).catch(() => null);
       siteId = share?.siteId || null;
     }
     const row = await store.createReport({
@@ -1100,6 +1154,34 @@ export function createApp({ store, config, logger = console }) {
       });
     }
 
+    if (pathname === '/v1/meta' && method === 'GET') {
+      return sendJson(res, 200, {
+        name: 'fd-pages',
+        version: config.version,
+        publicBaseUrl: config.publicBaseUrl,
+        capabilities: [
+          'sites.versions',
+          'sites.export',
+          'shares.slug',
+          'shares.max_views',
+          'shares.access_code',
+          'shares.batch',
+          'shares.analytics',
+          'shares.search',
+          'unlock.json',
+          'range',
+        ],
+        limits: {
+          maxSiteBytes: config.maxSiteBytes,
+          maxFiles: config.maxFiles,
+          maxFileBytes: config.maxFileBytes,
+          maxTtlHours: config.maxTtlHours,
+          maxSiteVersions: config.maxSiteVersions,
+          maxSites: config.maxSites,
+          maxTotalBytes: config.maxTotalBytes,
+        },
+      });
+    }
     if (pathname === '/v1/publish' && method === 'POST') return handlePublish(req, res, url);
     if (pathname === '/v1/sites' && method === 'POST') return handleUpload(req, res, url);
     if (pathname === '/v1/sites' && method === 'GET') {
@@ -1134,6 +1216,7 @@ export function createApp({ store, config, logger = console }) {
         projectId: url.searchParams.get('project_id') || null,
         taskId: url.searchParams.get('task_id') || null,
         source: url.searchParams.get('source') || null,
+        q: (url.searchParams.get('q') || '').trim().slice(0, 100) || null,
         limit,
         offset,
       });
@@ -1149,6 +1232,83 @@ export function createApp({ store, config, logger = console }) {
         },
       }));
       return sendJson(res, 200, { shares, total, limit, offset });
+    }
+    if (pathname === '/v1/shares/batch' && method === 'POST') {
+      const body = await readJsonBody(req, 16 * 1024);
+      const action = body.action;
+      if (action !== 'revoke' && action !== 'renew') {
+        throw new HttpError(400, 'invalid_action', 'action must be one of revoke, renew');
+      }
+      const rawIds = body.share_ids;
+      if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 100) {
+        throw new HttpError(400, 'invalid_share_ids', 'share_ids must be an array of 1-100 share ids');
+      }
+      const ids = [];
+      for (const raw of rawIds) {
+        if (typeof raw !== 'string' || !/^[A-Za-z0-9_]{3,64}$/.test(raw.trim())) {
+          throw new HttpError(400, 'invalid_share_ids', 'share_ids must contain valid share ids');
+        }
+        const id = raw.trim();
+        if (!ids.includes(id)) ids.push(id);
+      }
+      let ttlHours = null;
+      if (action === 'renew') {
+        if (body.ttl_hours === undefined || body.ttl_hours === null || body.ttl_hours === '') {
+          throw new HttpError(400, 'invalid_ttl', `ttl_hours is required (1-${config.maxTtlHours})`);
+        }
+        ttlHours = validateTtl(body.ttl_hours, config);
+      }
+      const results = [];
+      let succeeded = 0;
+      let failed = 0;
+      for (const shareId of ids) {
+        const share = await store.getShareById(shareId);
+        if (!share) {
+          results.push({ shareId, ok: false, code: 'share_not_found' });
+          failed += 1;
+          continue;
+        }
+        if (action === 'revoke') {
+          if (share.revokedAt) {
+            results.push({ shareId, ok: false, code: 'already_revoked' });
+            failed += 1;
+            continue;
+          }
+          const row = await store.revokeShare(share.siteId, share.id);
+          if (!row) {
+            results.push({ shareId, ok: false, code: 'share_not_found' });
+            failed += 1;
+            continue;
+          }
+          await audit('share.revoke', 'share', row.id, { siteId: row.siteId, batch: true });
+          results.push({ shareId, ok: true });
+          succeeded += 1;
+          continue;
+        }
+        if (share.revokedAt) {
+          results.push({ shareId, ok: false, code: 'share_revoked' });
+          failed += 1;
+          continue;
+        }
+        const row = await store.updateShare(share.siteId, share.id, {
+          expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000),
+        });
+        if (!row) {
+          results.push({ shareId, ok: false, code: 'share_not_found' });
+          failed += 1;
+          continue;
+        }
+        await audit('share.update', 'share', row.id, {
+          siteId: row.siteId,
+          fields: ['expiresAt'],
+          ttlHours,
+          batch: true,
+        });
+        results.push({ shareId, ok: true, share: shareView(config, row) });
+        succeeded += 1;
+      }
+      await audit('shares.batch', 'system', action, { action, total: ids.length, succeeded, failed });
+      return sendJson(res, 200, { action, total: ids.length, succeeded, failed, results });
     }
     if (pathname === '/v1/stats' && method === 'GET') {
       const stats = await store.getStats();
@@ -1225,6 +1385,62 @@ export function createApp({ store, config, logger = console }) {
       const result = await gc.runOnce();
       await audit('admin.gc', 'system', 'gc', result);
       return sendJson(res, 200, { ok: true, result });
+    }
+
+    const exportMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/export$/.exec(pathname);
+    if (exportMatch && method === 'GET') {
+      const site = await store.getSite(exportMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      let version = Number(site.currentVersion || 0);
+      if (url.searchParams.has('version')) {
+        const raw = url.searchParams.get('version') || '';
+        if (!/^\d+$/.test(raw) || Number(raw) <= 0) {
+          throw new HttpError(400, 'invalid_version', 'version must be a positive integer');
+        }
+        const v = Number(raw);
+        const row = await store.getSiteVersion(site.id, v);
+        if (!row) return sendError(res, 404, 'version_not_found', 'site version not found');
+        version = v;
+      }
+      const sourceDir = version > 0
+        ? siteVersionDir(sitesDir, site.id, version)
+        : path.join(sitesDir, site.id);
+      try {
+        const st = await fsp.stat(sourceDir);
+        if (!st.isDirectory()) throw new Error('not a directory');
+      } catch {
+        return sendError(res, 404, 'site_files_missing', 'site files are missing');
+      }
+      await fsp.mkdir(tmpDir, { recursive: true });
+      const zipPath = path.join(tmpDir, `export-${site.id}-${crypto.randomBytes(6).toString('hex')}.zip`);
+      const built = await buildStoredZip(sourceDir, zipPath);
+      let stat;
+      try {
+        stat = await fsp.stat(zipPath);
+      } catch (err) {
+        await fsp.rm(zipPath, { force: true }).catch(() => {});
+        throw err;
+      }
+      const baseName = sanitizeFilename(site.name || site.id);
+      const filename = `${baseName}${version > 0 ? `-v${version}` : ''}.zip`;
+      await audit('site.export', 'site', site.id, {
+        version,
+        fileCount: built.fileCount,
+        bytes: built.totalBytes,
+      });
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Content-Length': stat.size,
+        'Cache-Control': 'no-store',
+      });
+      try {
+        await pipeline(fs.createReadStream(zipPath), res);
+      } finally {
+        await fsp.rm(zipPath, { force: true }).catch(() => {});
+      }
+      return;
     }
 
     const siteMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)$/.exec(pathname);
@@ -1328,20 +1544,29 @@ export function createApp({ store, config, logger = console }) {
       const accessCode = body.access_code === undefined ? '' : parseAccessCode(body.access_code);
       const accessCodeHash = accessCode ? hashAccessCode(accessCode) : '';
       const maxViews = parseMaxViews(body.max_views);
+      const slug = parseSlug(body.slug);
+      await assertSlugAvailable(store, slug);
       const expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000);
-      const row = await store.createShare({
-        id: newShareId(),
-        siteId: site.id,
-        token: newShareToken(),
-        label,
-        accessCodeHash,
-        maxViews,
-        expiresAt,
-      });
+      let row;
+      try {
+        row = await store.createShare({
+          id: newShareId(),
+          siteId: site.id,
+          token: newShareToken(),
+          slug,
+          label,
+          accessCodeHash,
+          maxViews,
+          expiresAt,
+        });
+      } catch (err) {
+        rethrowSlugConflict(err);
+      }
       await audit('share.create', 'share', row.id, {
         siteId: site.id,
         ttlHours,
         label,
+        slug,
         hasAccessCode: Boolean(accessCodeHash),
         maxViews,
       });
@@ -1370,14 +1595,26 @@ export function createApp({ store, config, logger = console }) {
       if (Object.prototype.hasOwnProperty.call(body, 'max_views')) {
         patch.maxViews = parseMaxViews(body.max_views);
       }
-      if (Object.keys(patch).length === 0) {
-        throw new HttpError(400, 'empty_update', 'provide at least one of ttl_hours, label, access_code, max_views');
+      if (Object.prototype.hasOwnProperty.call(body, 'slug')) {
+        patch.slug = parseSlug(body.slug);
+        if (patch.slug !== (existing.slug || null)) {
+          await assertSlugAvailable(store, patch.slug, existing.id);
+        }
       }
-      const row = await store.updateShare(shareMatch[1], shareMatch[2], patch);
+      if (Object.keys(patch).length === 0) {
+        throw new HttpError(400, 'empty_update', 'provide at least one of ttl_hours, label, access_code, max_views, slug');
+      }
+      let row;
+      try {
+        row = await store.updateShare(shareMatch[1], shareMatch[2], patch);
+      } catch (err) {
+        rethrowSlugConflict(err);
+      }
       if (!row) return sendError(res, 409, 'share_not_found', 'share was revoked or removed');
       await audit('share.update', 'share', row.id, {
         siteId: row.siteId,
         fields: Object.keys(patch).filter((k) => k !== 'accessCodeHash'),
+        slug: row.slug || null,
         hasAccessCode: Boolean(row.accessCodeHash),
         maxViews: row.maxViews === null || row.maxViews === undefined ? null : Number(row.maxViews),
       });
@@ -1425,7 +1662,10 @@ export function createApp({ store, config, logger = console }) {
       if (scope !== 'share' && scope !== 'site') {
         throw new HttpError(400, 'invalid_scope', 'scope must be share or site');
       }
-      const linkedShare = report.token ? await store.getShareByToken(report.token) : null;
+      let linkedShare = report.token ? await store.getShareByToken(report.token) : null;
+      if (!linkedShare && report.token && SLUG_RE.test(report.token)) {
+        linkedShare = await store.getShareBySlug(report.token);
+      }
       let target;
       if (scope === 'share') {
         if (!linkedShare) throw new HttpError(409, 'no_target', 'report is not linked to a share');

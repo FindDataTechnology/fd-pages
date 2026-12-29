@@ -55,7 +55,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
     return data;
   }
 
-  function siteQuery({ name, spa, ttlHours, label, accessCode, maxViews, owner, projectId, taskId, source } = {}) {
+  function siteQuery({ name, spa, ttlHours, label, accessCode, maxViews, slug, owner, projectId, taskId, source } = {}) {
     return buildQuery({
       name,
       spa: spa ? '1' : undefined,
@@ -63,6 +63,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       label,
       access_code: accessCode,
       max_views: maxViews,
+      slug,
       owner,
       project_id: projectId,
       task_id: taskId,
@@ -140,12 +141,13 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    createShare(siteId, { ttlHours, label, accessCode, maxViews } = {}) {
+    createShare(siteId, { ttlHours, label, accessCode, maxViews, slug } = {}) {
       const body = {};
       if (ttlHours !== undefined) body.ttl_hours = ttlHours;
       if (label !== undefined) body.label = label;
       if (accessCode !== undefined) body.access_code = accessCode;
       if (maxViews !== undefined) body.max_views = maxViews;
+      if (slug !== undefined) body.slug = slug;
       return request(`/v1/sites/${encodeURIComponent(siteId)}/shares`, {
         method: 'POST',
         body: JSON.stringify(body),
@@ -159,6 +161,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       if (patch.label !== undefined) body.label = patch.label;
       if (patch.accessCode !== undefined) body.access_code = patch.accessCode;
       if (patch.maxViews !== undefined) body.max_views = patch.maxViews;
+      if (patch.slug !== undefined) body.slug = patch.slug;
       return request(
         `/v1/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(shareId)}`,
         {
@@ -169,7 +172,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       );
     },
 
-    listShares({ status, siteId, owner, projectId, taskId, source, limit, offset } = {}) {
+    listShares({ status, siteId, owner, projectId, taskId, source, q, limit, offset } = {}) {
       return request(`/v1/shares${buildQuery({
         status,
         site_id: siteId,
@@ -177,9 +180,46 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
         project_id: projectId,
         task_id: taskId,
         source,
+        q,
         limit,
         offset,
       })}`);
+    },
+
+    batchShares({ action, shareIds, ttlHours } = {}) {
+      const body = { action, share_ids: shareIds };
+      if (ttlHours !== undefined) body.ttl_hours = ttlHours;
+      return request('/v1/shares/batch', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        contentType: 'application/json',
+      });
+    },
+
+    async exportSite(siteId, { version } = {}) {
+      const query = buildQuery({ version });
+      const res = await fetchImpl(`${base}/v1/sites/${encodeURIComponent(siteId)}/export${query}`, {
+        headers: authHeaders,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = null;
+        }
+        throw new PagesApiError(
+          res.status,
+          data?.error?.code || `http_${res.status}`,
+          data?.error?.message || text || res.statusText,
+        );
+      }
+      return Buffer.from(await res.arrayBuffer());
+    },
+
+    meta() {
+      return request('/v1/meta');
     },
 
     revokeShare(siteId, shareId) {

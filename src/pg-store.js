@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS pages_shares (
   id TEXT PRIMARY KEY,
   site_id TEXT NOT NULL REFERENCES pages_sites(id) ON DELETE CASCADE,
   token TEXT NOT NULL UNIQUE,
+  slug TEXT,
   label TEXT NOT NULL DEFAULT '',
   access_code_hash TEXT NOT NULL DEFAULT '',
   max_views INTEGER,
@@ -56,6 +57,8 @@ CREATE TABLE IF NOT EXISTS pages_shares (
 );
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS access_code_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS max_views INTEGER;
+ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS slug TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS pages_shares_slug_key ON pages_shares (slug) WHERE slug IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pages_shares_site_idx ON pages_shares (site_id);
 CREATE INDEX IF NOT EXISTS pages_shares_expires_idx ON pages_shares (expires_at);
 CREATE INDEX IF NOT EXISTS pages_shares_revoked_idx ON pages_shares (revoked_at);
@@ -96,7 +99,7 @@ const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "
   current_version AS "currentVersion", owner, project_id AS "projectId", task_id AS "taskId", source,
   created_at AS "createdAt"`;
 const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, created_at AS "createdAt"`;
-const SHARE_COLS = `id, site_id AS "siteId", token, label, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
+const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
 const AUDIT_COLS = `id, at, action, subject_type AS "subjectType", subject_id AS "subjectId", detail`;
 
@@ -106,6 +109,19 @@ const USAGE_BYTES_SQL = `(
   + COALESCE((SELECT SUM(s2.total_bytes) FROM pages_sites s2
               WHERE s2.status = 'active' AND s2.current_version = 0), 0)
 )`;
+
+function mapShareWriteError(err) {
+  if (err && err.code === '23505' && /slug/i.test(`${err.constraint || ''} ${err.detail || ''}`)) {
+    const out = new Error('slug is already used by another share');
+    out.code = 'slug_taken';
+    return out;
+  }
+  return err;
+}
+
+function escapeLike(value) {
+  return String(value).replace(/[\\%_]/g, '\\$&');
+}
 
 export class PgStore {
   constructor(databaseUrl) {
@@ -307,26 +323,47 @@ export class PgStore {
 
   // --- shares ------------------------------------------------------------
   async createShare(share) {
-    const { rows } = await this.pool.query(
-      `INSERT INTO pages_shares (id, site_id, token, label, access_code_hash, max_views, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${SHARE_COLS}`,
-      [
-        share.id,
-        share.siteId,
-        share.token,
-        share.label || '',
-        share.accessCodeHash || '',
-        share.maxViews === undefined || share.maxViews === null ? null : Number(share.maxViews),
-        share.expiresAt || null,
-      ],
-    );
-    return rows[0];
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO pages_shares (id, site_id, token, slug, label, access_code_hash, max_views, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ${SHARE_COLS}`,
+        [
+          share.id,
+          share.siteId,
+          share.token,
+          share.slug || null,
+          share.label || '',
+          share.accessCodeHash || '',
+          share.maxViews === undefined || share.maxViews === null ? null : Number(share.maxViews),
+          share.expiresAt || null,
+        ],
+      );
+      return rows[0];
+    } catch (err) {
+      throw mapShareWriteError(err);
+    }
   }
 
   async getShareByToken(token) {
     const { rows } = await this.pool.query(
       `SELECT ${SHARE_COLS} FROM pages_shares WHERE token = $1`,
       [token],
+    );
+    return rows[0] || null;
+  }
+
+  async getShareBySlug(slug) {
+    const { rows } = await this.pool.query(
+      `SELECT ${SHARE_COLS} FROM pages_shares WHERE slug = $1`,
+      [slug],
+    );
+    return rows[0] || null;
+  }
+
+  async getShareById(shareId) {
+    const { rows } = await this.pool.query(
+      `SELECT ${SHARE_COLS} FROM pages_shares WHERE id = $1`,
+      [shareId],
     );
     return rows[0] || null;
   }
@@ -350,6 +387,7 @@ export class PgStore {
   async updateShare(siteId, shareId, patch = {}) {
     const cols = {
       label: 'label',
+      slug: 'slug',
       expiresAt: 'expires_at',
       accessCodeHash: 'access_code_hash',
       maxViews: 'max_views',
@@ -364,13 +402,17 @@ export class PgStore {
     }
     if (sets.length === 0) return this.getShare(siteId, shareId);
     params.push(shareId, siteId);
-    const { rows } = await this.pool.query(
-      `UPDATE pages_shares SET ${sets.join(', ')}
-       WHERE id = $${params.length - 1} AND site_id = $${params.length} AND revoked_at IS NULL
-       RETURNING ${SHARE_COLS}`,
-      params,
-    );
-    return rows[0] || null;
+    try {
+      const { rows } = await this.pool.query(
+        `UPDATE pages_shares SET ${sets.join(', ')}
+         WHERE id = $${params.length - 1} AND site_id = $${params.length} AND revoked_at IS NULL
+         RETURNING ${SHARE_COLS}`,
+        params,
+      );
+      return rows[0] || null;
+    } catch (err) {
+      throw mapShareWriteError(err);
+    }
   }
 
   async revokeShare(siteId, shareId) {
@@ -445,7 +487,7 @@ export class PgStore {
 
   async getShareDailyViews(sinceDay, { siteId = null, limit = 20 } = {}) {
     const { rows } = await this.pool.query(
-      `SELECT sh.id AS "shareId", sh.site_id AS "siteId", sh.label,
+      `SELECT sh.id AS "shareId", sh.site_id AS "siteId", sh.slug, sh.label,
               sh.view_count AS "viewCount", s.name AS "siteName",
               SUM(d.views)::int AS views
        FROM pages_share_daily_views d
@@ -453,7 +495,7 @@ export class PgStore {
        JOIN pages_sites s ON s.id = sh.site_id
        WHERE d.day >= $1::date
          AND ($2::text IS NULL OR sh.site_id = $2)
-       GROUP BY sh.id, sh.site_id, sh.label, sh.view_count, s.name
+       GROUP BY sh.id, sh.site_id, sh.slug, sh.label, sh.view_count, s.name
        ORDER BY views DESC, sh.id ASC
        LIMIT $3`,
       [sinceDay, siteId || null, limit],
@@ -468,6 +510,7 @@ export class PgStore {
     projectId = null,
     taskId = null,
     source = null,
+    q = null,
     limit = 50,
     offset = 0,
   } = {}) {
@@ -485,6 +528,11 @@ export class PgStore {
     if (projectId) add('s.project_id = ?', projectId);
     if (taskId) add('s.task_id = ?', taskId);
     if (source) add('s.source = ?', source);
+    if (q && String(q).trim()) {
+      params.push(`%${escapeLike(String(q).trim())}%`);
+      const p = `$${params.length}`;
+      where.push(`(sh.label ILIKE ${p} ESCAPE '\\' OR COALESCE(sh.slug, '') ILIKE ${p} ESCAPE '\\' OR sh.id ILIKE ${p} ESCAPE '\\' OR sh.token ILIKE ${p} ESCAPE '\\' OR s.name ILIKE ${p} ESCAPE '\\' OR s.owner ILIKE ${p} ESCAPE '\\' OR s.project_id ILIKE ${p} ESCAPE '\\' OR s.task_id ILIKE ${p} ESCAPE '\\' OR s.source ILIKE ${p} ESCAPE '\\')`);
+    }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const countQ = await this.pool.query(
       `SELECT COUNT(*)::int AS total FROM pages_shares sh JOIN pages_sites s ON s.id = sh.site_id ${whereSql}`,
@@ -493,7 +541,7 @@ export class PgStore {
     const limitPos = params.length + 1;
     const offsetPos = params.length + 2;
     const { rows } = await this.pool.query(
-      `SELECT sh.id, sh.site_id AS "siteId", sh.token, sh.label,
+      `SELECT sh.id, sh.site_id AS "siteId", sh.token, sh.slug, sh.label,
               sh.access_code_hash AS "accessCodeHash", sh.max_views AS "maxViews",
               sh.expires_at AS "expiresAt", sh.revoked_at AS "revokedAt",
               sh.created_at AS "createdAt", sh.view_count AS "viewCount",

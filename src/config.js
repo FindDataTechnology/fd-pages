@@ -56,6 +56,6 @@ export function loadConfig(env = process.env) {
     // creation and takedown send a structured JSON payload with a text field.
     alertWebhookUrl: String(env.PAGES_ALERT_WEBHOOK_URL || '').trim(),
     trustProxy: env.PAGES_TRUST_PROXY !== '0',
-    version: '0.4.0',
+    version: '0.5.0',
   };
 }

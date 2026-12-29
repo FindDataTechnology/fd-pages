@@ -8,6 +8,7 @@ export class MemoryStore {
     this.siteVersions = new Map(); // siteId -> Map(version -> row)
     this.shares = new Map();
     this.sharesByToken = new Map();
+    this.sharesBySlug = new Map();
     this.dailyViews = new Map(); // shareId -> Map(day -> count)
     this.reports = new Map();
     this.auditLog = [];
@@ -124,6 +125,7 @@ export class MemoryStore {
     if (!share) return;
     this.shares.delete(shareId);
     this.sharesByToken.delete(share.token);
+    if (share.slug) this.sharesBySlug.delete(share.slug);
     this.dailyViews.delete(shareId);
   }
 
@@ -187,10 +189,17 @@ export class MemoryStore {
 
   // --- shares ------------------------------------------------------------
   async createShare(share) {
+    const slug = share.slug || null;
+    if (slug && this.sharesBySlug.has(slug)) {
+      const err = new Error('slug is already used by another share');
+      err.code = 'slug_taken';
+      throw err;
+    }
     const row = {
       id: share.id,
       siteId: share.siteId,
       token: share.token,
+      slug,
       label: share.label || '',
       accessCodeHash: share.accessCodeHash || '',
       maxViews: share.maxViews === undefined || share.maxViews === null ? null : Number(share.maxViews),
@@ -202,12 +211,23 @@ export class MemoryStore {
     };
     this.shares.set(row.id, row);
     this.sharesByToken.set(row.token, row.id);
+    if (slug) this.sharesBySlug.set(slug, row.id);
     return { ...row };
   }
 
   async getShareByToken(token) {
     const id = this.sharesByToken.get(token);
     return id ? { ...this.shares.get(id) } : null;
+  }
+
+  async getShareBySlug(slug) {
+    const id = this.sharesBySlug.get(slug);
+    return id ? { ...this.shares.get(id) } : null;
+  }
+
+  async getShareById(shareId) {
+    const row = this.shares.get(shareId);
+    return row ? { ...row } : null;
   }
 
   async getShare(siteId, shareId) {
@@ -225,6 +245,17 @@ export class MemoryStore {
   async updateShare(siteId, shareId, patch = {}) {
     const row = this.shares.get(shareId);
     if (!row || row.siteId !== siteId || row.revokedAt) return null;
+    if (Object.prototype.hasOwnProperty.call(patch, 'slug')) {
+      const nextSlug = patch.slug || null;
+      if (nextSlug && nextSlug !== row.slug && this.sharesBySlug.has(nextSlug)) {
+        const err = new Error('slug is already used by another share');
+        err.code = 'slug_taken';
+        throw err;
+      }
+      if (row.slug) this.sharesBySlug.delete(row.slug);
+      row.slug = nextSlug;
+      if (nextSlug) this.sharesBySlug.set(nextSlug, row.id);
+    }
     for (const key of ['label', 'expiresAt', 'accessCodeHash', 'maxViews']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = patch[key];
     }
@@ -238,6 +269,7 @@ export class MemoryStore {
     projectId = null,
     taskId = null,
     source = null,
+    q = null,
     limit = 50,
     offset = 0,
   } = {}) {
@@ -258,6 +290,14 @@ export class MemoryStore {
       if (projectId && site.projectId !== projectId) continue;
       if (taskId && site.taskId !== taskId) continue;
       if (source && site.source !== source) continue;
+      if (q && String(q).trim()) {
+        const needle = String(q).trim().toLowerCase();
+        const haystack = [share.label, share.slug, share.id, share.token, site.name, site.owner, site.projectId, site.taskId, site.source]
+          .filter(Boolean)
+          .join('\n')
+          .toLowerCase();
+        if (!haystack.includes(needle)) continue;
+      }
       rows.push({
         ...share,
         siteName: site.name,
@@ -371,6 +411,7 @@ export class MemoryStore {
       rows.push({
         shareId: share.id,
         siteId: share.siteId,
+        slug: share.slug || null,
         label: share.label || '',
         viewCount: Number(share.viewCount || 0),
         siteName: site.name,

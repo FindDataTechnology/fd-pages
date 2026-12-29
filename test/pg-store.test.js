@@ -366,9 +366,101 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     const noViews = await store.pool.query('SELECT count(*)::int AS n FROM pages_share_daily_views');
     assert.equal(noViews.rows[0].n, 0);
 
-    // v0.2 -> v0.4 schema migration: an existing v0.2 database (no
-    // current_version / access_code_hash / max_views / versions / daily views)
-    // migrates in place and keeps legacy rows readable with currentVersion=0.
+    // v0.5: share slug uniqueness, global search, and share analytics slugs.
+    await store.createSite({
+      id: 'sit_v5a',
+      name: 'V5 Shop',
+      sha256: '5'.repeat(64),
+      fileCount: 1,
+      totalBytes: 10,
+      owner: 'v5-owner',
+      projectId: 'v5-project',
+      taskId: 'v5-task',
+      source: 'v5-source',
+    });
+    await store.createSite({
+      id: 'sit_v5b',
+      name: 'V5 Docs',
+      sha256: '6'.repeat(64),
+      fileCount: 1,
+      totalBytes: 10,
+      owner: 'v5-other',
+      source: 'v5-other-source',
+    });
+    const s1 = await store.createShare({
+      id: 'sh_v5a1',
+      siteId: 'sit_v5a',
+      token: 'tok_v5a1_abcdefghijklmnop',
+      slug: 'v5-shop',
+      label: 'V5 Shop Preview',
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    assert.equal(s1.slug, 'v5-shop');
+    const s2 = await store.createShare({
+      id: 'sh_v5b1',
+      siteId: 'sit_v5b',
+      token: 'tok_v5b1_abcdefghijklmnop',
+      label: 'Docs Landing',
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    assert.equal(s2.slug, null);
+    assert.equal((await store.getShareBySlug('v5-shop')).id, 'sh_v5a1');
+    assert.equal(await store.getShareBySlug('missing-slug'), null);
+    assert.equal((await store.getShareById('sh_v5b1')).siteId, 'sit_v5b');
+    assert.equal(await store.getShareById('sh_missing'), null);
+
+    let slugErr = null;
+    try {
+      await store.createShare({
+        id: 'sh_v5dup',
+        siteId: 'sit_v5b',
+        token: 'tok_v5dup_abcdefghijklmnop',
+        slug: 'v5-shop',
+        expiresAt: new Date(Date.now() + 3600_000),
+      });
+    } catch (e) {
+      slugErr = e;
+    }
+    assert.equal(slugErr?.code, 'slug_taken');
+    slugErr = null;
+    try {
+      await store.updateShare('sit_v5b', 'sh_v5b1', { slug: 'v5-shop' });
+    } catch (e) {
+      slugErr = e;
+    }
+    assert.equal(slugErr?.code, 'slug_taken');
+    const renamedV5 = await store.updateShare('sit_v5a', 'sh_v5a1', { slug: 'v5-shop-renamed' });
+    assert.equal(renamedV5.slug, 'v5-shop-renamed');
+    assert.equal(await store.getShareBySlug('v5-shop'), null);
+    assert.equal((await store.getShareBySlug('v5-shop-renamed')).id, 'sh_v5a1');
+    const slottedV5 = await store.updateShare('sit_v5b', 'sh_v5b1', { slug: 'v5-docs' });
+    assert.equal(slottedV5.slug, 'v5-docs');
+
+    assert.equal(await store.recordView('sh_v5a1'), true);
+    const qSlug = await store.listAllShares({ q: 'V5-SHOP-RENAMED' });
+    assert.equal(qSlug.total, 1);
+    assert.equal(qSlug.rows[0].id, 'sh_v5a1');
+    assert.equal(qSlug.rows[0].slug, 'v5-shop-renamed');
+    assert.equal((await store.listAllShares({ q: 'v5-other-source' })).total, 1);
+    assert.equal((await store.listAllShares({ q: 'Docs Landing' })).total, 1);
+    assert.equal((await store.listAllShares({ q: 'v5-project' })).total, 1);
+    assert.equal((await store.listAllShares({ q: '%' })).total, 0);
+    assert.equal((await store.listAllShares({ q: '_nomatch_' })).total, 0);
+    const qCombined = await store.listAllShares({ q: 'shop', owner: 'v5-owner', limit: 1, offset: 0 });
+    assert.equal(qCombined.total, 1);
+    const todayV5 = new Date().toISOString().slice(0, 10);
+    const shareViewsV5 = await store.getShareDailyViews(todayV5, { siteId: 'sit_v5a', limit: 10 });
+    assert.equal(shareViewsV5[0].shareId, 'sh_v5a1');
+    assert.equal(shareViewsV5[0].slug, 'v5-shop-renamed');
+    assert.equal(shareViewsV5[0].views, 1);
+    await store.deleteSite('sit_v5a');
+    await store.deleteSite('sit_v5b');
+    assert.equal(await store.getShareBySlug('v5-shop-renamed'), null);
+    assert.equal((await store.listAllShares({})).total, 0);
+
+    // v0.2 -> v0.5 schema migration: an existing v0.2 database (no
+    // current_version / access_code_hash / max_views / slug / versions / daily
+    // views) migrates in place and keeps legacy rows readable with currentVersion=0.
     await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
     await store.pool.query(`
       CREATE TABLE pages_sites (
@@ -416,6 +508,7 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       assert.equal(legacyShare.label, 'old');
       assert.equal(legacyShare.accessCodeHash, '');
       assert.equal(legacyShare.maxViews, null);
+      assert.equal(legacyShare.slug, null);
 
       await migrated.createSiteVersion({
         id: 'ver_legacy_1',
@@ -433,10 +526,14 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
         totalBytes: 42,
       });
       assert.equal(Number(current.currentVersion), 1);
-      await migrated.updateShare('sit_legacy_v2', 'sh_legacy_v2', {
+      const legacyMigrated = await migrated.updateShare('sit_legacy_v2', 'sh_legacy_v2', {
         accessCodeHash: 'scrypt$migrated$hash',
         maxViews: 1,
+        slug: 'legacy-v5',
       });
+      assert.equal(legacyMigrated.slug, 'legacy-v5');
+      assert.equal((await migrated.getShareBySlug('legacy-v5')).id, 'sh_legacy_v2');
+      assert.equal((await migrated.listAllShares({ q: 'legacy-v5' })).total, 1);
       assert.equal(await migrated.recordView('sh_legacy_v2'), true);
       assert.equal(await migrated.recordView('sh_legacy_v2'), false);
       assert.equal((await migrated.getDailyViews(new Date().toISOString().slice(0, 10)))[0].views, 1);
