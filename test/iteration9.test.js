@@ -550,7 +550,7 @@ test('admin console page, meta capabilities, stats and config env', async (t) =>
   });
   const client = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await client.meta();
-  assert.equal(meta.version, '0.16.0');
+  assert.equal(meta.version, '0.17.0');
   for (const cap of ['sites.tags', 'webhooks.events', 'webhooks.deliveries', 'audit.export', 'api_tokens', 'quotas.owner', 'sites.export_csv', 'admin_console']) {
     assert.ok(meta.capabilities.includes(cap), `missing capability ${cap}`);
   }
@@ -585,7 +585,7 @@ test('admin console page, meta capabilities, stats and config env', async (t) =>
     PAGES_MAX_API_TOKENS: '11',
     PAGES_API_TOKEN_MAX_TTL_HOURS: '240',
   });
-  assert.equal(cfg.version, '0.16.0');
+  assert.equal(cfg.version, '0.17.0');
   assert.equal(cfg.maxWebhooks, 9);
   assert.equal(cfg.webhookTimeoutMs, 1500);
   assert.equal(cfg.webhookMaxAttempts, 6);
@@ -620,7 +620,7 @@ test('admin console page, meta capabilities, stats and config env', async (t) =>
   assert.ok(html.includes('id="audit-content"'));
   assert.ok(html.includes('sessionStorage'));
   assert.ok(html.includes('X-FD-Pages-Signature'));
-  assert.ok(html.includes('v0.16.0'));
+  assert.ok(html.includes('v0.17.0'));
   assert.equal(html.includes(TEST_TOKEN), false);
   // Inline script contains an HTML escape helper for all dynamic fields.
   assert.ok(html.includes('function esc(v)'));
