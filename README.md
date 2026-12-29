@@ -184,4 +184,5 @@ TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node
 - 部署清单：`fd-infra-deploy/all-services/prod/fd-pages.yaml`（ns `fd-prod`，NodePort 31924，PVC `fd-pages-data`，Secret `fd-pages-env` 在集群内单独维护；`PAGES_ALERT_WEBHOOK_URL` 引用 `mattermost-alert-webhook` 的 `url` 键）。
 - 边缘：`pages.finddatatech.cloud` A → 103.236.89.212，雷池 site 31 加域并重签 SAN 证书，cheap1 Caddy 增加 `pages.finddatatech.cloud:8080` → 各节点 `:31924`。
 - 健康检查：`GET /healthz`。
-- 生产状态（2026-12-29）：已部署 `fd-prod/fd-pages`（v0.1.0 镜像 `sha-047ff99`），`https://pages.finddatatech.cloud/` 返回 200；site31 证书 29 SAN（含 `pages.finddatatech.cloud`，不再含由 EdgeOne 托管证书的 `www`）。v0.2.0 迭代已实现并在本地通过单测与 PG 集成测试，待构建镜像后滚动更新。
+- 生产状态（2026-12-29）：已部署 `fd-prod/fd-pages` v0.2.0（镜像 `sha-223f9db`），`https://pages.finddatatech.cloud/healthz` 返回 `{"ok":true,"service":"fd-pages","version":"0.2.0"}`；site31 证书 29 SAN（含 `pages.finddatatech.cloud`，不再含由 EdgeOne 托管证书的 `www`）。
+- v0.2.0 生产验收：公网 `https://pages.finddatatech.cloud/` 与分享页 200；`/v1/publish` + 零依赖 SDK 发布、按 `owner/project_id/task_id/source` 过滤通过；举报创建与下架通知均投递到 `mattermost-alert-webhook`（pod 日志 `alert webhook delivered`）；`takedown` 后分享页 404、工单 `actioned`；`POST /v1/gc` 对回填过期分享与孤儿站点完成 DB + 磁盘清理（审计含 `gc.site.delete` / `admin.gc`）；验收数据已清理，`sites/shares/reports` 均回到 0。
