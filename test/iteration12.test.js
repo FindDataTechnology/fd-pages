@@ -304,7 +304,7 @@ test('share batch set_access, share.updated webhooks, audits, share CSV export a
   const { baseUrl, store, app } = await startTestServer(t, { trustProxy: true, webhookIntervalMs: 20 });
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
-  assert.equal(meta.version, '0.17.0');
+  assert.equal(meta.version, '0.18.0');
   assert.equal(meta.capabilities.length, 68);
   for (const cap of ['shares.pinned_version', 'shares.ip_allowlist', 'shares.batch_access', 'shares.export_csv']) {
     assert.ok(meta.capabilities.includes(cap), `missing capability ${cap}`);
@@ -492,7 +492,7 @@ test('share batch set_access, share.updated webhooks, audits, share CSV export a
   const adminRes = await fetch(`${baseUrl}/admin`);
   assert.equal(adminRes.status, 200);
   const html = await adminRes.text();
-  assert.ok(html.includes('v0.17.0'));
+  assert.ok(html.includes('v0.18.0'));
   assert.ok(html.includes('id="shares-export-btn"'));
   assert.ok(html.includes('data-action="share-edit"'));
   assert.ok(html.includes('分享 IP 上限'));

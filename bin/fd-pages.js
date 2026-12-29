@@ -8,7 +8,7 @@ import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
 import { verifyBackupZip } from '../src/site-backup.js';
 
-const CLI_VERSION = '0.17.0';
+const CLI_VERSION = '0.18.0';
 const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled', 'no-activate', 'suspended', 'active', 'allow-index', 'no-allow-index', 'base64', 'rename']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 

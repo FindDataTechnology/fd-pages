@@ -77,7 +77,7 @@ test('v0.16 custom domains: add, verify via DNS TXT, host routing, robots/noinde
 
   const meta = await api(baseUrl, '/v1/meta');
   assert.equal(meta.status, 200);
-  assert.equal(meta.json.version, '0.17.0');
+  assert.equal(meta.json.version, '0.18.0');
   for (const cap of ['sites.custom_domains', 'sites.domain_verify', 'sites.allow_index', 'content.safety_scan', 'sites.rescan']) {
     assert.ok(meta.json.capabilities.includes(cap), `missing capability ${cap}`);
   }
@@ -613,9 +613,9 @@ test('v0.16 Git repository deploy: GitHub/Gitee archive fetch, subdir, validatio
 test('v0.16 admin console, config defaults and SDK exports include v0.16 surfaces', async (t) => {
   const { adminConsoleHtml } = await import('../src/admin-console.js');
   const { loadConfig } = await import('../src/config.js');
-  const html = adminConsoleHtml({ version: '0.17.0', publicBaseUrl: 'https://pages.finddatatech.cloud' });
+  const html = adminConsoleHtml({ version: '0.18.0', publicBaseUrl: 'https://pages.finddatatech.cloud' });
   for (const text of [
-    '0.17.0',
+    '0.18.0',
     'upload-allow-index',
     '允许搜索引擎收录',
     'token-owner',
@@ -635,7 +635,7 @@ test('v0.16 admin console, config defaults and SDK exports include v0.16 surface
     assert.ok(html.includes(text), `admin html missing ${text}`);
   }
   const cfg = loadConfig({ DATABASE_URL: 'postgres://unused', PAGES_API_TOKEN: TEST_TOKEN });
-  assert.equal(cfg.version, '0.17.0');
+  assert.equal(cfg.version, '0.18.0');
   assert.equal(cfg.maxDomainsPerSite, 10);
   assert.equal(cfg.scanMode, 'block');
   assert.equal(cfg.base64UploadMaxBytes, 25 * 1024 * 1024);
@@ -657,7 +657,7 @@ test('v0.16 admin console, config defaults and SDK exports include v0.16 surface
   const page = await fetch(`${server.baseUrl}/admin`);
   assert.equal(page.status, 200);
   const text = await page.text();
-  assert.ok(text.includes('v0.17.0'));
+  assert.ok(text.includes('v0.18.0'));
   assert.ok(text.includes('允许搜索引擎收录'));
   assert.ok(text.includes('自定义域名'));
   assert.ok(text.includes('限定 owner'));

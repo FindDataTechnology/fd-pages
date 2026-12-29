@@ -1,4 +1,4 @@
-export function adminConsoleHtml({ version = '0.17.0', publicBaseUrl = '' } = {}) {
+export function adminConsoleHtml({ version = '0.18.0', publicBaseUrl = '' } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>

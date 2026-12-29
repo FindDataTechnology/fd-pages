@@ -101,7 +101,7 @@ test('scoped API tokens: create, scopes, rotate, expiry, revoke, audit and SDK',
   const sites = await reader.listSites();
   assert.equal(sites.total, 0);
   assert.equal((await reader.stats()).sites, 0);
-  assert.equal((await reader.meta()).version, '0.17.0');
+  assert.equal((await reader.meta()).version, '0.18.0');
   await expectApiError(reader.uploadHtmlSite('<html>x</html>', { name: 'blocked' }), 403, 'forbidden');
   await expectApiError(reader.listApiTokens(), 403, 'forbidden');
   await expectApiError(reader.listOwnerQuotas(), 403, 'forbidden');
@@ -411,7 +411,7 @@ test('sites CSV inventory export: filters, RFC4180 escaping, headers and SDK', a
   assert.ok(html.includes('id="sites-export-btn"'));
   assert.ok(html.includes('id="tokens-list"'));
   assert.ok(html.includes('id="quotas-list"'));
-  assert.ok(html.includes('v0.17.0'));
+  assert.ok(html.includes('v0.18.0'));
   assert.equal(html.includes(TEST_TOKEN), false);
   const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, 'expected inline admin script');
