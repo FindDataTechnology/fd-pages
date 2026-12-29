@@ -3,14 +3,14 @@
 `https://pages.finddatatech.cloud/p/<token>/`
 
 用户把自己 / AI harness 做好的静态页面（zip 包）上传后，平台生成一个不可猜测的路径型分享链接；
-也可以绑定自定义域名（v0.16，DNS TXT 验证 + Host 路由，HTTPS 需边缘激活）作为站点入口。
+也可以绑定自定义域名（v0.16，DNS TXT 验证 + Host 路由；v0.17 增加 DNS/HTTPS/Host 激活自检）作为站点入口。
 分享链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
 页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
 ## 能力边界（v0.16）
 
 - 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
-- 支持**平台自有域名下的路径型链接**，并支持**自定义域名绑定**（v0.16）：DNS TXT 归属验证、Host 路由、每站点最多 10 个；公网 HTTPS 证书仍由平台边缘人工激活（API 如实返回 `tls.status=edge_activation_required`，详见 `docs/CUSTOM_DOMAINS.md`）。
+- 支持**平台自有域名下的路径型链接**，并支持**自定义域名绑定**（v0.16）：DNS TXT 归属验证、Host 路由、每站点最多 10 个；公网 HTTPS 证书仍由平台边缘配置，边缘就绪后用 v0.17 激活自检确认并持久化 `tls.status=active`（未通过检查时如实保持 `edge_activation_required` 与阻塞项，详见 `docs/CUSTOM_DOMAINS.md`）。
 - 搜索引擎收录开关 `allow_index` 仅对已验证自定义域名生效；平台 `/p/<ident>/` 分享链接保持强制 `noindex` 且根 `robots.txt` 禁止抓取。
 - 稳定性、CDN/HA/备份边界见 `docs/STABILITY.md`；动态 ERP / 店铺运行时不在本服务范围，见 `docs/RUNTIME_BOUNDARY.md`。
 - 分享支持下载次数上限 `max_downloads`（独立于 `max_views`，按日记录下载量）；站点版本支持定时发布（后台 worker 自动激活）；部署令牌支持轮换与草稿部署。
@@ -90,6 +90,7 @@
 - v0.16 WAF 兼容 base64 上传：`Content-Type: text/plain` + `X-FD-Pages-Encoding: base64` + `X-FD-Pages-Content-Type: application/zip|text/html` 接收任意上传端点（含 deploy 令牌部署），上限 `PAGES_BASE64_UPLOAD_MAX_BYTES`（默认 25MB，取站点上限较小值），流式解码校验，非法 `400 invalid_base64`、缺少内容类型 `400 invalid_upload`、超限 `413 too_large`；管理台与 CLI 遇公网 WAF 无 JSON 的 403 自动改走 base64 重试。
 - v0.16 Git 部署：`POST /deploy/<token>/git`，JSON `{provider:'github'|'gitee', repo:'owner/name', ref?, branch?, subdir?, spa?, activate?, note?}`，服务端拉取对应仓库 archive zip（超时 `PAGES_GIT_FETCH_TIMEOUT_MS` 默认 30s，可注入 `fetchImpl`），解压/子目录抽取/内容扫描后创建版本（`activate` 默认 true），写审计 `deploy_token.use`（via=git）；错误码 `invalid_provider/invalid_repo/invalid_ref/invalid_subdir/subdir_not_found`(400)、`git_fetch_failed`(502)、`content_blocked`(422)。
 - v0.16 管理控制台与工具：管理台 v0.16 上传增加「允许搜索引擎收录」、收录开关、重新扫描、自定义域名列表/TXT 指引/TLS 状态/添加验证删除、令牌 owner 输入；SDK 新增 `listDomains/addDomain/verifyDomain/deleteDomain/listAllDomains/scanSite/whoami/deployGit` 并支持 base64 上传与 `allowIndex`；CLI v0.16 新增 `whoami`、`scan`、`domain list [--all]` / `add` / `verify` / `delete`、`deploy-git`、`--allow-index/--no-index`、`--base64`、`tokens create --owner`；`/v1/meta` 版本 `0.16.0`，capabilities 增补 `sites.custom_domains` / `sites.domain_verify` / `sites.allow_index` / `content.safety_scan` / `sites.rescan` / `sites.git_deploy` / `uploads.base64` / `api_tokens.owner_scope` / `auth.whoami` 共 64 项，limits 增补 `maxDomainsPerSite:10` / `scanMode` / `scanMaxFiles:500` / `scanMaxFileBytes:1048576` / `base64UploadMaxBytes:26214400` / `gitFetchTimeoutMs:30000`。
+- v0.17 自定义域名边缘激活自检：新增 `POST /v1/sites/<siteId>/domains/<domainId>/check`（需 `sites:write`，未通过 TXT 归属验证返回 `409 domain_not_verified` 且不探测），对 `dnsA`/`dnsCname`/`httpsCertificate`/`httpsHost` 四项做公网探测并返回 `{ok,tlsStatus,activated,checkedAt,blockers,checks,domain}`；`dnsA` 校验主机名 A 记录全部命中平台入口（`PAGES_CUSTOM_DOMAIN_EDGE_IPS` 未配置时解析 `PAGES_CUSTOM_DOMAIN_CNAME_TARGET` 的 A 记录），`dnsCname` 校验 CNAME 指向平台目标（apex 直连 A 记录视为 `a_record_direct`），`httpsCertificate` 校验 `hostname:443` 证书链/主机名覆盖/有效期，`httpsHost` 请求 `https://<hostname>/` 并校验平台路由响应头 `X-FD-Pages-Edge: custom-domain`（自定义域名路由所有响应均带该头）；四项全部通过才持久化 `tlsStatus=active`（含 `tls.checkedAt`、`tls.summary`、`tls.blockers` 空），任一失败保持 `edge_activation_required` 并带 `blockers`；仅在非 `active`→`active` 翻转时返回 `activated=true` 并写一次 Webhook `site.domain.activated`（共 16 项），重复自检幂等不重复发事件，已激活域名探测失败会如实降级并在修复后再次激活；审计 `site.domain.check`，不修改站点内容/版本/发布状态；CLI `fd-pages domain check <siteId> <domainId> [--json]`（未通过退出码 2）、SDK `checkDomain`、管理台站点详情「激活自检」按钮与阻塞项/最近自检摘要展示；`/v1/meta` capabilities 增补 `sites.domain_activation_check` 共 65 项，limits 增补 `domainCheckTimeoutMs`；新增环境变量 `PAGES_CUSTOM_DOMAIN_EDGE_IPS`、`PAGES_DOMAIN_CHECK_TIMEOUT_MS`；详见 `docs/CUSTOM_DOMAINS.md`。
 
 ## 环境变量
 
@@ -135,6 +136,8 @@
 
 | `PAGES_MAX_DOMAINS_PER_SITE` | 否 | `10` | 单站点自定义域名数量上限 |
 | `PAGES_CUSTOM_DOMAIN_CNAME_TARGET` | 否 | `pages.finddatatech.cloud` | 自定义域名 CNAME 建议目标 |
+| `PAGES_CUSTOM_DOMAIN_EDGE_IPS` | 否 | 空 | 激活自检期望的平台入口 IP 列表（逗号分隔）；为空时解析 `PAGES_CUSTOM_DOMAIN_CNAME_TARGET` 的 A 记录 |
+| `PAGES_DOMAIN_CHECK_TIMEOUT_MS` | 否 | `5000` | 域名激活自检单项探测超时（毫秒） |
 | `PAGES_SCAN_MODE` | 否 | `block` | 上传内容安全扫描模式 `off`/`warn`/`block` |
 | `PAGES_SCAN_MAX_FILES` | 否 | `500` | 内容安全扫描最多检查文件数 |
 | `PAGES_SCAN_MAX_FILE_BYTES` | 否 | `1048576` | 内容安全扫描单文件上限（1MB） |

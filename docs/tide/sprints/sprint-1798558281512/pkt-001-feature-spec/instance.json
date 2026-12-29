@@ -194,6 +194,10 @@
     {
       "version": "0.1.0",
       "change": "由模板 doc-bdd-scenarios@1.0.0 初始化并补全行为场景（specify 阶段）"
+    },
+    {
+      "version": "1.0.0",
+      "change": "行为规格评审通过并标记 approved（8 个 Given/When/Then 场景，覆盖 A1/A2、边界与失败路径）"
     }
   ]
 }

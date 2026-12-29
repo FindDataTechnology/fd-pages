@@ -41,6 +41,10 @@
         "description": "新增 12 组行为与边界测试，覆盖 DNS 未指向/HTTPS 未就绪阻塞、激活与幂等、未验证域名 409、apex 直连、混合 A 记录、降级再激活、证书错误原因、认证与 owner 边界、配置覆盖、单元解析和 CLI/管理台；同步更新迭代回归测试。"
       },
       {
+        "area": "docs/CUSTOM_DOMAINS.md、README.md",
+        "description": "补充 v0.17 激活自检接口、四项探测判定与原因、状态/事件幂等语义、X-FD-Pages-Edge 响应头约定、CLI/SDK/管理台入口、新增环境变量与持久化说明。"
+      },
+      {
         "area": "docs/tide/sprints/sprint-1798558281512/pkt-001-feature-spec 与 pkt-001-change-summary",
         "description": "补全并批准 BDD 行为规格文档与变更摘要对象，记录真实测试证据及剩余风险。"
       }
@@ -52,8 +56,13 @@
         "status": "passed"
       },
       {
-        "command": "npm test（pkt-001 worktree）",
+        "command": "npm test（sprint-1798558281512 integration 工作树，pkt-001 合并后复跑）",
         "result": "tests 110 / pass 107 / fail 0 / skipped 3（仅需要真实 PostgreSQL 的用例跳过）",
+        "status": "passed"
+      },
+      {
+        "command": "文档对象校验（blocks.schema.json 必填项/枚举、模板 pin、无占位符、refs 路径存在）",
+        "result": "2 个对象实例校验通过：feature-spec 8 个场景全部 passing；change-summary 8 项改动、4 条验证记录、6 个 refs，VALIDATION OK",
         "status": "passed"
       },
       {
@@ -68,7 +77,7 @@
     ],
     "followUps": [
       "其余 packet 完成后执行串行集成并部署 v0.17.0。",
-      "用生产域名实测激活自检（含 DNS/TLS/Host 全通过和失败阻塞两类路径），并更新 README 与产品蓝图状态。"
+      "用生产域名实测激活自检（含 DNS/TLS/Host 全通过和失败阻塞两类路径），并更新产品蓝图状态。"
     ]
   },
   "refs": [
@@ -87,6 +96,14 @@
     {
       "id": "domain-activation-test",
       "path": "../../../../../test/domain-activation.test.js"
+    },
+    {
+      "id": "custom-domains-doc",
+      "path": "../../../../CUSTOM_DOMAINS.md"
+    },
+    {
+      "id": "readme",
+      "path": "../../../../../README.md"
     }
   ],
   "changelog": [
@@ -97,6 +114,10 @@
     {
       "version": "1.0.0",
       "change": "对齐验证证据：补充 domain-activation 单测 12/12 回执，并将提交引用修正为当前工作树提交 c17bf80（与 005d2f6 同树）"
+    },
+    {
+      "version": "1.0.0",
+      "change": "补充 docs/CUSTOM_DOMAINS.md 与 README 的 v0.17 激活自检文档及 refs，并更新后续事项"
     }
   ]
 }
