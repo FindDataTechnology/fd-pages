@@ -91,6 +91,7 @@
 - v0.16 Git 部署：`POST /deploy/<token>/git`，JSON `{provider:'github'|'gitee', repo:'owner/name', ref?, branch?, subdir?, spa?, activate?, note?}`，服务端拉取对应仓库 archive zip（超时 `PAGES_GIT_FETCH_TIMEOUT_MS` 默认 30s，可注入 `fetchImpl`），解压/子目录抽取/内容扫描后创建版本（`activate` 默认 true），写审计 `deploy_token.use`（via=git）；错误码 `invalid_provider/invalid_repo/invalid_ref/invalid_subdir/subdir_not_found`(400)、`git_fetch_failed`(502)、`content_blocked`(422)。
 - v0.16 管理控制台与工具：管理台 v0.16 上传增加「允许搜索引擎收录」、收录开关、重新扫描、自定义域名列表/TXT 指引/TLS 状态/添加验证删除、令牌 owner 输入；SDK 新增 `listDomains/addDomain/verifyDomain/deleteDomain/listAllDomains/scanSite/whoami/deployGit` 并支持 base64 上传与 `allowIndex`；CLI v0.16 新增 `whoami`、`scan`、`domain list [--all]` / `add` / `verify` / `delete`、`deploy-git`、`--allow-index/--no-index`、`--base64`、`tokens create --owner`；`/v1/meta` 版本 `0.16.0`，capabilities 增补 `sites.custom_domains` / `sites.domain_verify` / `sites.allow_index` / `content.safety_scan` / `sites.rescan` / `sites.git_deploy` / `uploads.base64` / `api_tokens.owner_scope` / `auth.whoami` 共 64 项，limits 增补 `maxDomainsPerSite:10` / `scanMode` / `scanMaxFiles:500` / `scanMaxFileBytes:1048576` / `base64UploadMaxBytes:26214400` / `gitFetchTimeoutMs:30000`。
 - v0.17 自定义域名边缘激活自检：新增 `POST /v1/sites/<siteId>/domains/<domainId>/check`（需 `sites:write`，未通过 TXT 归属验证返回 `409 domain_not_verified` 且不探测），对 `dnsA`/`dnsCname`/`httpsCertificate`/`httpsHost` 四项做公网探测并返回 `{ok,tlsStatus,activated,checkedAt,blockers,checks,domain}`；`dnsA` 校验主机名 A 记录全部命中平台入口（`PAGES_CUSTOM_DOMAIN_EDGE_IPS` 未配置时解析 `PAGES_CUSTOM_DOMAIN_CNAME_TARGET` 的 A 记录），`dnsCname` 校验 CNAME 指向平台目标（apex 直连 A 记录视为 `a_record_direct`），`httpsCertificate` 校验 `hostname:443` 证书链/主机名覆盖/有效期，`httpsHost` 请求 `https://<hostname>/` 并校验平台路由响应头 `X-FD-Pages-Edge: custom-domain`（自定义域名路由所有响应均带该头）；四项全部通过才持久化 `tlsStatus=active`（含 `tls.checkedAt`、`tls.summary`、`tls.blockers` 空），任一失败保持 `edge_activation_required` 并带 `blockers`；仅在非 `active`→`active` 翻转时返回 `activated=true` 并写一次 Webhook `site.domain.activated`（共 16 项），重复自检幂等不重复发事件，已激活域名探测失败会如实降级并在修复后再次激活；审计 `site.domain.check`，不修改站点内容/版本/发布状态；CLI `fd-pages domain check <siteId> <domainId> [--json]`（未通过退出码 2）、SDK `checkDomain`、管理台站点详情「激活自检」按钮与阻塞项/最近自检摘要展示；`/v1/meta` capabilities 增补 `sites.domain_activation_check` 共 65 项，limits 增补 `domainCheckTimeoutMs`；新增环境变量 `PAGES_CUSTOM_DOMAIN_EDGE_IPS`、`PAGES_DOMAIN_CHECK_TIMEOUT_MS`；详见 `docs/CUSTOM_DOMAINS.md`。
+- v0.17 站点全量备份与可移植恢复：新增 `GET /v1/sites/<siteId>/backup`（需 `sites:read`，跨 owner 404）导出 `application/zip` 全量备份包，含 `manifest.json`（`kind=fd-pages-site-backup`、`manifestVersion=1`、站点配置与 metadata、按版本升序的 `versions[]` 元数据、`currentVersion`、每文件 `path/size/sha256`、版本 digest、`fileCount`、`totalBytes` 与包级 `digest`）及 `versions/v<N>/<path>` 全部保留版本文件（旧版平铺站点归一化为 v1，`source.legacy=true`），响应头 `X-FD-Pages-Backup-Digest` 与包级 digest 一致，记审计 `site.backup`；新增 `POST /v1/sites/restore`（需 `sites:write`，支持 raw ZIP 与 `X-FD-Pages-Encoding: base64`；query `name`/`rename=1`/`owner`）恢复为**新站点 id**（不改写原站点），完整保留站点配置、全部保留版本内容/备注/版本级 SPA/当前版本与 owner 归属，恢复时逐版本重做内容安全扫描（block 命中 `422 content_blocked` 并记 `site.scan_blocked`；warn 标记 `flagged`）并执行全局/owner 配额（`429 quota_exceeded`）与 owner 作用域校验（跨 owner `403 forbidden_owner`）；同名冲突返回 `409 site_name_conflict`，`rename=1` 显式改名为 `<name> (restored)`/`<name> (restored 2)`…；篡改或 manifest 校验失败返回 `422 backup_integrity_failed`，非法/缺失 manifest 或路径穿越返回 `400 invalid_backup`/`invalid_zip`；审计 `site.restore` 并触发 `site.created` Webhook；SDK 新增 `exportSiteBackup`/`restoreSiteBackup`，CLI 新增 `backup export <siteId> <out.zip>`、`backup verify <file.zip>`（离线校验摘要，篡改退出码非 0）、`backup restore <file.zip> [--name N] [--rename] [--owner O]`；`/v1/meta` capabilities 增补 `sites.backup`/`sites.restore` 共 67 项，limits 增补 `maxBackupBytes`（`PAGES_MAX_BACKUP_BYTES`，默认 512MiB）。详见下文「站点全量备份与可移植恢复」。
 
 ## 环境变量
 
@@ -142,6 +143,7 @@
 | `PAGES_SCAN_MAX_FILES` | 否 | `500` | 内容安全扫描最多检查文件数 |
 | `PAGES_SCAN_MAX_FILE_BYTES` | 否 | `1048576` | 内容安全扫描单文件上限（1MB） |
 | `PAGES_BASE64_UPLOAD_MAX_BYTES` | 否 | `26214400` | base64 上传解码后大小上限（25MB） |
+| `PAGES_MAX_BACKUP_BYTES` | 否 | `536870912` | 站点全量备份导出/恢复包大小上限（512MiB，全部保留版本合计） |
 | `PAGES_GIT_FETCH_TIMEOUT_MS` | 否 | `30000` | Git archive 拉取超时（毫秒） |
 
 ## API
@@ -228,6 +230,15 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/cl
 
 - 历史扁平目录旧站点在首次上传新版本时会把旧文件迁移到 `versions/v1` 并写入 legacy 版本记录，再写入新版本；迁移完成前旧链接保持可用。
 - 超过 `PAGES_MAX_SITE_VERSIONS` 时保留最新版本与当前版本，清理最旧的其余版本（DB 行 + 磁盘目录），记审计 `site.version.prune`；版本创建/激活/删除分别记 `site.version.create` / `site.version.activate` / `site.version.delete`，元数据编辑记 `site.update`。
+
+### 站点全量备份与可移植恢复
+
+- 导出全量备份：`GET /v1/sites/<siteId>/backup` 返回 `application/zip`（`X-FD-Pages-Backup-Digest` 为包级摘要），包含 `manifest.json`（站点配置、全量版本元数据与逐文件 `sha256`/大小）和 `versions/v<N>/<path>` 全部保留版本文件（含草稿/历史版本，旧版平铺站点归一化为 v1 并标记 `legacy`）；记审计 `site.backup`；跨 owner 返回 404，缺 `sites:read` 返回 403。
+- 校验备份：`node bin/fd-pages.js backup verify <file.zip>` 离线校验 manifest 结构、路径安全、每个文件 sha256/大小、版本级与包级摘要；发现篡改或损坏返回 `422 backup_integrity_failed`。
+- 恢复：`POST /v1/sites/restore`（`Content-Type: application/zip` 直接传 ZIP，或 `X-FD-Pages-Encoding: base64`；query 可带 `name=<新名称>`、`rename=1`、`owner=<归属>`）创建**新站点 id** 与版本记录，不改写原站点，可恢复到当前或另一 fd-pages 实例；完整保留站点配置（name/spa/owner/projectId/taskId/source/tags/allowIndex/maxVersions/expiresAt/redirects/headers）、各版本备注与 `spa`、当前版本；恢复时重新执行内容安全扫描（block 命中 422 `content_blocked` 并记 `site.scan_blocked`）与配额校验（429 `quota_exceeded`）；记审计 `site.restore` 并触发 `site.created` Webhook。
+- 重名与归属：目标实例已存在同名站点且未传 `name`/`rename` 返回 `409 site_name_conflict`；`rename=1` 自动生成 `<name> (restored)`、`<name> (restored 2)`…；owner 作用域令牌跨 owner 恢复返回 `403 forbidden_owner`。
+- 备份包不含回收站站点/分享/自定义域名/分析数据/审计/接口令牌/部署令牌/Webhook；恢复不保留 `suspended`、`scheduledVersion` 与 `createdAt`。
+- CLI：`fd-pages backup export <siteId> <out.zip>`、`backup verify <file.zip>`、`backup restore <file.zip> [--name <名称>] [--rename] [--owner <owner>]`。
 
 ### 站点规则（重定向与自定义安全响应头）
 

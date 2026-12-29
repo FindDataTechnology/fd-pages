@@ -1,0 +1,245 @@
+{
+  "schema": "object-instance/1",
+  "envelope": "spec-envelope/1",
+  "id": "pkt-002-feature-spec",
+  "title": "行为规格文档",
+  "version": "0.4.0",
+  "status": "approved",
+  "owner": "tide",
+  "objectType": "document",
+  "kind": "bdd-scenarios",
+  "template": {
+    "id": "doc-bdd-scenarios",
+    "version": "1.0.0",
+    "digest": "sha256:fe11e1a37db1738946655e4bb529c62d55440ccee1bee48cfab2758c95a1bec6"
+  },
+  "blocks": {
+    "summary": "作为站点所有者（r-owner），能导出一个包含站点配置、全部保留版本与逐文件校验清单的可移植备份包（manifest.json + 所有版本文件），并在当前或另一 fd-pages 实例恢复为拥有新站点 id 的可用站点，从而让站点迁移、灾备演练与跨环境恢复不依赖手工拷贝目录与拼接数据库。",
+    "scenarios": [
+      {
+        "id": "SCN-BACKUP-EXPORT-FULL",
+        "title": "导出包含 manifest 与全部保留版本的完整备份包",
+        "given": [
+          "一个 owner=alice 的站点（名称 backup-demo），保留 v1（备注为空字符串、版本级 SPA 关闭）与 v2（当前版本、备注 second、版本级 SPA 开启，站点 SPA 开启）两个版本，且站点配置了 tags、allow_index、max_versions=5、expires_at、redirects 与 headers（如 source=`/*` 的 X-Frame-Options）",
+          "每个版本目录包含嵌套子目录与多个静态文件（HTML、JS、CSS 等）"
+        ],
+        "when": [
+          "以站点所有者或 root 身份请求 GET /v1/sites/{siteId}/backup"
+        ],
+        "then": [
+          "返回 200 与 application/zip 附件（文件名 `<站点名>-backup.zip`，如 backup-demo-backup.zip），并带包级 digest 响应头 X-FD-Pages-Backup-Digest",
+          "ZIP 内含 manifest.json、全部保留版本的 versions/v1/** 与 versions/v2/** 文件，文件内容与站点存储逐文件一致",
+          "manifest.kind 为 fd-pages-site-backup、manifestVersion 为 1；site 含 name/spa/owner/projectId/taskId/source/tags/allowIndex/maxVersions/expiresAt/redirects/headers/sha256 等元数据；currentVersion 等于 2；source 含 siteId、instance 与 legacy=false",
+          "versions 按版本升序列出各版本的 version/note/spa/sha256/digest/fileCount/totalBytes/isCurrent 与逐文件 files[].path/size/sha256；版本 digest 等于该版本文件清单按路径排序的 `<sha256>  <path>\\n` 行 SHA-256",
+          "manifest.totalBytes 与 fileCount 等于所有版本文件大小与数量之和；manifest.digest 等于全部 `versions/v<版本>/<路径>` 条目按路径排序的 `<sha256>  <archivePath>\\n` 行 SHA-256，并与响应头 X-FD-Pages-Backup-Digest 一致",
+          "审计记录 site.backup（subjectId=siteId，detail 含 format=fd-pages-site-backup@1、digest、currentVersion、versionCount、fileCount、totalBytes、legacy）",
+          "/v1/meta 的 capabilities 含 sites.backup 与 sites.restore，limits 含 maxBackupBytes"
+        ],
+        "status": "passing"
+      },
+      {
+        "id": "SCN-BACKUP-EXPORT-FULL-LEGACY",
+        "title": "旧版平铺站点导出时归一化为 version 1",
+        "given": [
+          "一个 legacy 平铺站点：currentVersion=0 且没有版本记录，站点目录 sites/<siteId> 直接存放 index.html 等文件"
+        ],
+        "when": [
+          "请求 GET /v1/sites/{siteId}/backup"
+        ],
+        "then": [
+          "返回 200，ZIP 内文件位于 versions/v1/<path>（如 versions/v1/index.html），内容与平铺目录一致",
+          "manifest.source.legacy=true，currentVersion=1；versions 仅 1 项：version=1、note=legacy、spa=false，sha256/fileCount/totalBytes 沿用站点记录，manifest.totalBytes 与站点一致",
+          "审计 detail.legacy=true"
+        ],
+        "status": "passing"
+      },
+      {
+        "id": "SCN-BACKUP-EXPORT-AUTH",
+        "title": "owner 令牌只能导出自己的站点，跨 owner 返回 404/403",
+        "given": [
+          "站点 A 归属 owner=alpha，站点 B 归属 owner=beta",
+          "一个 owner=alpha 且具备 sites:read 的 API 令牌、一个仅具备 shares:read 的 alpha 令牌、一个无认证请求"
+        ],
+        "when": [
+          "alpha owner 令牌分别请求站点 A 与站点 B 的备份",
+          "仅 shares:read 的令牌、无认证请求与不存在的 siteId 分别请求备份"
+        ],
+        "then": [
+          "alpha 令牌导出站点 A 返回 200，manifest.site.owner 为 alpha、manifest.site.id 为站点 A",
+          "alpha 令牌导出站点 B 返回 404 site_not_found，不返回任何备份内容且不泄露 B 是否存在",
+          "缺少 sites:read 作用域返回 403 forbidden；未认证返回 401 unauthorized；不存在的 siteId 返回 404 site_not_found"
+        ],
+        "status": "passing"
+      },
+      {
+        "id": "SCN-BACKUP-CLI-VERIFY",
+        "title": "CLI 下载备份并校验摘要，可离线发现篡改",
+        "given": [
+          "一个带多版本与文件的站点，且 CLI 已配置 FD_PAGES_URL 与 PAGES_API_TOKEN"
+        ],
+        "when": [
+          "执行 fd-pages backup export <siteId> <out.zip> --json 下载备份包",
+          "执行 fd-pages backup verify <out.zip> --json 与无 --json 的文本模式离线校验",
+          "修改 zip 中某个版本文件的一个字节（保留原 manifest）后再次执行 fd-pages backup verify；以及执行 fd-pages backup restore <out.zip> --name cli-restored --json"
+        ],
+        "then": [
+          "backup export 退出码 0，写出 PK 开头的 zip 文件，输出 JSON 含 file、bytes、siteId、digest、verified=true、currentVersion、versionCount、fileCount、totalBytes 与完整 manifest",
+          "backup verify 退出码 0，输出 verified=true、digest 与 summary/完整 manifest（site、versions、currentVersion、totalBytes、digest）；文本模式输出含 verified=true 与 digest",
+          "被篡改的 zip 使 backup verify 退出码非 0 并在 stderr 报告 backup_integrity_failed，绝不静默通过",
+          "backup restore 退出码 0，输出新站点（name=cli-restored、新 site id、currentVersion=2）与 restored.digest 等于导出摘要"
+        ],
+        "status": "passing"
+      },
+      {
+        "id": "SCN-BACKUP-RESTORE-PRESERVE",
+        "title": "恢复合法备份创建新站点并保留版本内容、当前版本、SPA、备注与 owner 归属",
+        "given": [
+          "一份合法站点备份包：含 v1（备注为空、版本级 SPA 关闭）/v2（当前版本、备注 second、版本级 SPA 开启）两个版本、站点 SPA 开启、owner=alice、tags、redirects、headers、maxVersions=5、expiresAt 等元数据",
+          "同实例原站点（名称 restore-demo）及其版本与文件仍存在"
+        ],
+        "when": [
+          "以 root 令牌向 POST /v1/sites/restore?name=restore-copy 上传该备份 zip（显式指定新名称 restore-copy 以避开与仍在的原站点重名冲突；不传 name 的默认原名保留由 SCN-BACKUP-RESTORE-PORTABLE 验证）"
+        ],
+        "then": [
+          "返回 201；响应 site 为新站点 id（与原站点 id 不同），name=restore-copy，currentVersion=2，spa=true，owner=alice，projectId/taskId/source/tags/allowIndex/maxVersions/expiresAt/redirects/headers 全部保留；restored 含 sourceSiteId=原站点 id、digest=备份 manifest.digest、versionCount=2、renamed=false",
+          "新站点版本列表保留 v1 空备注与版本级 SPA=false、v2 备注 second 与版本级 SPA=true 及 isCurrent=true；各版本 sha256、fileCount、totalBytes 与备份 manifest 一致",
+          "原站点的站点记录与 manifest 接口返回在恢复前后完全不变",
+          "通过新站点 manifest 接口核对：当前版本 digest 与每个文件的 path/size/sha256 与备份 manifest 完全一致",
+          "为新站点创建分享后，公网 /p/<token>/ 页面返回 200 且包含恢复的 v2 内容，非 HTML 静态资源响应字节 sha256 与备份文件一致",
+          "审计记录 site.restore（subjectId=新 siteId，detail 含 sourceSiteId、digest、versionCount、currentVersion=2），并触发 site.created 事件（data.site.id 为新 siteId）"
+        ],
+        "status": "passing"
+      },
+      {
+        "id": "SCN-BACKUP-RESTORE-PORTABLE",
+        "title": "同一备份包可在另一独立实例恢复成可用站点",
+        "given": [
+          "实例 A 与实例 B 使用各自独立的存储与数据目录，实例 A 上存在多版本站点（名称 portable-site、owner=ops，v2 为当前版本），实例 B 上不存在同名站点"
+        ],
+        "when": [
+          "从实例 A 导出备份包（SDK exportSiteBackup），并把同一 zip 不传 name 直接上传到实例 B 的 POST /v1/sites/restore（SDK restoreSiteBackup）"
+        ],
+        "then": [
+          "实例 B 返回 201 并创建新站点，保留 manifest 中的站点名称 portable-site、owner=ops、currentVersion=2；restored.sourceSiteId 指向实例 A 的原站点、restored.digest 等于 manifest.digest",
+          "实例 B 的版本列表（version/note/fileCount/totalBytes/sha256）与 manifest.versions 一致，当前版本 manifest 的 digest 与逐文件 path/size/sha256 与备份一致",
+          "实例 B 为新站点创建分享后，公网页面返回 200 且包含原站点 v2 内容，静态资源的 sha256 与备份文件一致",
+          "实例 A 与实例 B 各自只保留自己的站点记录（各 1 个），备份不携带原实例的站点行"
+        ],
+        "status": "passing"
+      },
+      {
+        "id": "SCN-BACKUP-RESTORE-SCAN",
+        "title": "恢复时执行内容安全扫描，恶意备份返回 422 content_blocked",
+        "given": [
+          "一份结构合法且 sha256/digest 全部匹配的备份包，其 v1 页面包含外部密码表单与混淆脚本、v2 含可执行文件（例如在 scanMode=warn 实例上传后导出的备份，导出前站点与版本 scanStatus=flagged）",
+          "目标实例处于默认 block 扫描模式；另有一个 scanMode=warn 的实例"
+        ],
+        "when": [
+          "向 block 实例的 POST /v1/sites/restore 上传该恶意备份；再向 warn 实例的 POST /v1/sites/restore?name=scan-warn-restored 上传同一备份"
+        ],
+        "then": [
+          "block 实例返回 422，错误码为 content_blocked，错误消息列出主要 findings 规则（如 credential_form_external/obfuscated_script/executable_file）",
+          "不创建站点、sites 目录为空、不残留 restore-* 临时文件；既有站点列表与数据目录保持不变",
+          "审计记录 site.scan_blocked，detail.action='site.restore' 且 detail.findings 非空",
+          "warn 实例返回 201 成功恢复，但新站点与 v1/v2 两个版本的 scanStatus 均标记为 flagged"
+        ],
+        "status": "passing"
+      },
+      {
+        "id": "SCN-BACKUP-RESTORE-INTEGRITY",
+        "title": "篡改、损坏或非法备份被拒绝且不产生站点或残留文件",
+        "given": [
+          "一份合法备份包，以及若干非法变体：篡改某版本文件内容但保留原 manifest；篡改 manifest 的包级 digest；篡改 manifest 中某版本文件的 sha256；缺少 manifest.json 的 zip；含 ../ 路径穿越条目的 zip；含意外多余条目 notes.txt 的 zip；manifest 为非法 JSON 的 zip；非 zip 字节"
+        ],
+        "when": [
+          "分别向 POST /v1/sites/restore 上传这些变体"
+        ],
+        "then": [
+          "文件内容或 manifest 校验值（包级 digest、版本 digest、文件清单与实际文件 sha256/大小、site.sha256 与当前版本 sha256）不一致时返回 422 backup_integrity_failed",
+          "缺少 manifest、manifest 非法 JSON、意外条目或路径穿越返回 400 invalid_backup，非 zip 字节返回 400 invalid_zip；错误消息不包含服务端目录路径",
+          "每次失败后站点总数与既有站点保持不变，sites 目录仅包含既有站点目录（不产生新站点目录），tmp 目录不残留 restore-* 临时文件",
+          "备份超过大小/文件数/版本数限制时返回 413 too_large 或 400 too_many_files，同样不产生站点或落盘文件"
+        ],
+        "status": "passing"
+      },
+      {
+        "id": "SCN-BACKUP-RESTORE-CONFLICT",
+        "title": "重复站点名称显式冲突或按显式参数改名，不静默覆盖既有站点",
+        "given": [
+          "当前实例已存在一个名称与备份 manifest.site.name 相同的站点（如 conflict-demo），且已存在显式名称 conflict-fresh 的站点"
+        ],
+        "when": [
+          "不传 name/rename 直接恢复该备份；随后分别以显式不同 name=conflict-fresh、rename=1（连续两次）、name=conflict-fresh&rename=1 恢复同一备份"
+        ],
+        "then": [
+          "直接恢复返回 409 site_name_conflict，既有站点记录、版本与文件未被修改，也未创建新站点",
+          "显式传入未占用的不同 name 时返回 201，新站点使用该名称，restored.renamed=false；名称已被占用时同样返回 409 site_name_conflict",
+          "传 rename=1 时返回 201，新站点获得唯一改名 conflict-demo (restored)，再次恢复得到 conflict-demo (restored 2)；响应 restored.renamed=true、restored.requestedName 为 requested 原名；显式 name 已占用时 name=conflict-fresh&rename=1 生成 conflict-fresh (restored)",
+          "说明：fd-pages 站点没有独立 slug 字段，站点名称是站点的可读标识；分享 slug 不属于站点备份范围，不会因恢复被覆盖"
+        ],
+        "status": "passing"
+      },
+      {
+        "id": "SCN-BACKUP-RESTORE-AUTH",
+        "title": "恢复的 owner 归属、跨 owner 越权与配额边界",
+        "given": [
+          "备份 A 的 manifest.site.owner=alpha，备份 B 的 manifest.site.owner=beta；alpha owner 令牌具备 sites:write+sites:read，另有 root 令牌",
+          "全局 maxSites=3 且已存在 3 个站点（含 alpha-src、beta-src 与通过 alpha 令牌恢复的 alpha-restored）；owner=delta 的配额设为 max_sites=0"
+        ],
+        "when": [
+          "alpha 令牌恢复备份 A（?name=alpha-restored）；alpha 令牌恢复备份 B（?name=beta-attempt）；alpha 令牌恢复备份 A 同时传 owner=beta",
+          "在达到全局站点数上限时以 root 恢复备份 B；在 owner=delta 站点配额为 0 时以 root 恢复备份 A 并指定 owner=delta"
+        ],
+        "then": [
+          "alpha 令牌恢复备份 A 返回 201，新站点 owner 保持 alpha，名称 alpha-restored",
+          "alpha 令牌恢复备份 B 返回 403 forbidden_owner，且不创建站点",
+          "alpha 令牌传 owner=beta 返回 403 forbidden_owner，且不创建站点",
+          "超出全局或 owner 配额返回 429 quota_exceeded，且不创建站点、站点数不变、tmp 目录不残留 restore-* 临时文件"
+        ],
+        "status": "passing"
+      }
+    ],
+    "edgeCases": [
+      "旧版平铺站点（currentVersion=0 且无版本行）：导出时把平铺目录归一化为 version=1（note=legacy、source.legacy=true、currentVersion=1），恢复后成为标准 v1 站点",
+      "版本号不必连续（如仅保留 v2、v5）：导出与恢复保持原版本号与当前版本，不重排版本号",
+      "恢复不保留 suspended 与定时发布计划：恢复后的站点为 active 且无 scheduledVersion；扫描状态按恢复时重新扫描计算",
+      "恢复后的站点 createdAt 与版本 createdAt 为恢复时刻（store 创建接口不接收原时间戳），备份 manifest 保留导出时的 site.createdAt 与各版本 createdAt 供审计追溯",
+      "maxVersions=null 表示继承全局版本保留策略，恢复原样保留 null",
+      "分享（含 slug、访问口令、下载配置）、域名绑定、分析、审计、Webhook、API/部署令牌不属于站点备份包范围，备份包内不得出现任何令牌明文或口令哈希",
+      "备份包内某保留版本的目录缺失时导出返回 404 site_files_missing，不静默导出不完整备份",
+      "scanMode=warn 时恶意内容备份可恢复，但版本与站点的 scanStatus 标记为 flagged 并记录 findings；scanMode=off 时等价 clean",
+      "备份大小/文件数超限返回 413 too_large / 400 too_many_files；恢复与上传共用内容扫描、owner 归属与配额语义；恢复的 owner 取 owner 作用域令牌自身 owner 优先，其次显式 ?owner，再次 manifest.site.owner",
+      "恢复请求支持 raw application/zip 请求体，也支持 X-FD-Pages-Encoding: base64；非 POST 方法访问 /v1/sites/restore 返回 405 method_not_allowed"
+    ],
+    "openQuestions": []
+  },
+  "refs": [
+    { "id": "product-blueprint", "path": "../../../../../product-blueprints/fd-pages.yaml" },
+    { "id": "stability-doc", "path": "../../../../../docs/STABILITY.md" },
+    { "id": "app-source", "path": "../../../../../src/app.js" },
+    { "id": "site-backup-source", "path": "../../../../../src/site-backup.js" },
+    { "id": "zip-export-source", "path": "../../../../../src/zip-export.js" },
+    { "id": "sdk-source", "path": "../../../../../sdk/fd-pages-client.js" },
+    { "id": "cli-source", "path": "../../../../../bin/fd-pages.js" },
+    { "id": "iteration17-test", "path": "../../../../../test/iteration17.test.js" },
+    { "id": "readme", "path": "../../../../../README.md" }
+  ],
+  "changelog": [
+    {
+      "version": "0.1.0",
+      "change": "由模板 doc-bdd-scenarios@1.0.0 初始化"
+    },
+    {
+      "version": "0.2.0",
+      "change": "按 us-fp-site-backup-restore 的 A1/A2 验收补全 9 个 Given/When/Then 行为场景，覆盖导出完整性、owner 隔离、CLI 校验、恢复保真、跨实例恢复、恶意内容扫描、完整性拒绝、重名冲突与配额/归属边界"
+    },
+    {
+      "version": "0.3.0",
+      "change": "实现与 test/iteration17.test.js（10 项 BDD 测试）对齐：场景状态全部更新为 passing；补充 legacy 归一化独立场景 SCN-BACKUP-EXPORT-FULL-LEGACY；修正 v1 备注实际为空字符串、恢复保真场景显式传 ?name=restore-copy 避开同名冲突（原名保留在可移植场景覆盖）、headers 示例 source 为 `/*`、完整性错误码统一为 invalid_backup/invalid_zip、warn 模式恢复为 flagged；补充 CLI restore、createdAt 不保留、owner 归属优先级与 base64/405 边界"
+    },
+    {
+      "version": "0.4.0",
+      "change": "对象 refs 改为 instance 相对路径对象并将状态置为 approved，修复 Tide 对象校验"
+    }
+  ]
+}

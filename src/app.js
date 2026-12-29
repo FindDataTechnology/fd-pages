@@ -68,6 +68,13 @@ import { createScheduleRunner } from './schedule-runner.js';
 import { extractZip, ZipError } from './zip.js';
 import { buildStoredZip } from './zip-export.js';
 import {
+  BackupError,
+  buildBackupManifest,
+  nextRestoredName,
+  readAndVerifyBackupZip,
+  writeBackupZip,
+} from './site-backup.js';
+import {
   MAX_HEADER_RULES,
   MAX_REDIRECTS,
   SiteRuleError,
@@ -2549,7 +2556,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
         return false;
       }
     }
-    if (['/v1/sites', '/v1/sites/export.csv', '/v1/shares', '/v1/shares/export.csv', '/v1/publish'].includes(pathname)) {
+    if (['/v1/sites', '/v1/sites/export.csv', '/v1/sites/restore', '/v1/shares', '/v1/shares/export.csv', '/v1/publish'].includes(pathname)) {
       const requested = url.searchParams.get('owner');
       if (requested !== null && requested !== '' && requested !== owner) {
         sendError(res, 403, 'forbidden_owner', 'owner-scoped API token cannot act on another owner');
@@ -2561,7 +2568,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
       if (forceOwner) url.searchParams.set('owner', owner);
     }
     const siteMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)(?:\/|$)/.exec(pathname);
-    if (siteMatch && !['preflight', 'batch', 'export.csv'].includes(siteMatch[1])) {
+    if (siteMatch && !['preflight', 'batch', 'export.csv', 'restore'].includes(siteMatch[1])) {
       const site = await store.getSite(siteMatch[1]);
       if (!site || String(site.owner || '') !== owner) {
         sendError(res, 404, 'site_not_found', 'site not found');
@@ -2569,6 +2576,293 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
       }
     }
     return true;
+  }
+
+  // v0.17: full-site backup package export (manifest.json + all retained versions).
+  async function handleBackupExport(res, site) {
+    const versionRows = (await store.listSiteVersions(site.id))
+      .slice()
+      .sort((a, b) => Number(a.version) - Number(b.version));
+    const versionInputs = [];
+    let currentVersion = Number(site.currentVersion || 0);
+    if (versionRows.length === 0) {
+      // Legacy flat site (currentVersion=0): normalize to version 1 in the backup.
+      const dir = path.join(sitesDir, site.id);
+      let stat = null;
+      try { stat = await fsp.stat(dir); } catch { stat = null; }
+      if (!stat || !stat.isDirectory()) {
+        return sendError(res, 404, 'site_files_missing', 'site files are missing');
+      }
+      versionInputs.push({
+        version: 1,
+        note: 'legacy',
+        spa: Boolean(site.spa),
+        sha256: site.sha256 || null,
+        createdAt: site.createdAt,
+        dir,
+        legacy: true,
+      });
+      currentVersion = 1;
+    } else {
+      if (!versionRows.some((row) => Number(row.version) === currentVersion)) {
+        currentVersion = Number(versionRows[versionRows.length - 1].version);
+      }
+      for (const row of versionRows) {
+        const dir = siteVersionDir(sitesDir, site.id, Number(row.version));
+        let stat = null;
+        try { stat = await fsp.stat(dir); } catch { stat = null; }
+        if (!stat || !stat.isDirectory()) {
+          return sendError(res, 404, 'site_files_missing', `site version v${row.version} files are missing`);
+        }
+        versionInputs.push({
+          version: Number(row.version),
+          note: row.note || '',
+          spa: row.spa === null || row.spa === undefined ? null : Boolean(row.spa),
+          sha256: row.sha256 || null,
+          createdAt: row.createdAt,
+          dir,
+        });
+      }
+    }
+    const built = [];
+    for (const input of versionInputs) {
+      const manifest = await buildSiteManifest(input.dir);
+      built.push({ ...input, manifest });
+    }
+    const backupManifest = buildBackupManifest({
+      site,
+      versions: built,
+      currentVersion,
+      instance: config.publicBaseUrl,
+    });
+    await fsp.mkdir(tmpDir, { recursive: true });
+    const zipPath = path.join(tmpDir, `backup-${site.id}-${crypto.randomBytes(6).toString('hex')}.zip`);
+    try {
+      await writeBackupZip({
+        manifest: backupManifest,
+        versionDirs: new Map(built.map((v) => [Number(v.version), v.dir])),
+        zipPath,
+      });
+      const stat = await fsp.stat(zipPath);
+      const filename = `${sanitizeFilename(site.name || site.id)}-backup.zip`;
+      await audit('site.backup', 'site', site.id, {
+        format: `fd-pages-site-backup@${backupManifest.manifestVersion}`,
+        digest: backupManifest.digest,
+        currentVersion: backupManifest.currentVersion,
+        versionCount: backupManifest.versions.length,
+        fileCount: backupManifest.fileCount,
+        totalBytes: backupManifest.totalBytes,
+        legacy: backupManifest.source.legacy,
+      });
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Content-Length': stat.size,
+        'Cache-Control': 'no-store',
+        'X-FD-Pages-Backup-Digest': backupManifest.digest,
+      });
+      try {
+        await pipeline(fs.createReadStream(zipPath), res);
+      } finally {
+        await fsp.rm(zipPath, { force: true }).catch(() => {});
+      }
+    } catch (err) {
+      await fsp.rm(zipPath, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  // v0.17: portable restore from a backup package into a brand new site id.
+  async function handleSiteRestore(req, res, url, auth) {
+    const hasName = url.searchParams.has('name');
+    const rawName = hasName ? String(url.searchParams.get('name') || '').trim() : '';
+    if (hasName && (!rawName || rawName.length > 120)) {
+      throw new HttpError(400, 'invalid_name', 'name must be 1-120 characters');
+    }
+    const rawRename = url.searchParams.get('rename');
+    let rename = false;
+    if (rawRename !== null && rawRename !== '') {
+      const flag = rawRename.toLowerCase();
+      if (['1', 'true', 'yes'].includes(flag)) rename = true;
+      else if (['0', 'false', 'no'].includes(flag)) rename = false;
+      else throw new HttpError(400, 'invalid_rename', 'rename must be 1 or 0');
+    }
+    const rawOwner = url.searchParams.has('owner') ? String(url.searchParams.get('owner') || '').trim() : '';
+    if (rawOwner.length > 120) throw new HttpError(400, 'invalid_owner', 'owner must be at most 120 characters');
+    const scopedOwner = auth && !auth.root && auth.owner ? String(auth.owner) : '';
+    if (scopedOwner && rawOwner && rawOwner !== scopedOwner) {
+      return sendError(res, 403, 'forbidden_owner', 'owner-scoped API token cannot restore a site for another owner');
+    }
+
+    await fsp.mkdir(tmpDir, { recursive: true });
+    const rand = crypto.randomBytes(6).toString('hex');
+    const zipPath = path.join(tmpDir, `restore-${rand}.zip`);
+    const workRoot = path.join(tmpDir, `restore-${rand}`);
+    try {
+      const encoded = String(req.headers['x-fd-pages-encoding'] || '').toLowerCase() === 'base64';
+      await saveStreamToFile(req, zipPath, config.maxBackupBytes, { base64: encoded });
+
+      let backup;
+      try {
+        backup = await readAndVerifyBackupZip(zipPath, {
+          workRoot,
+          limits: {
+            maxManifestBytes: 4 * 1024 * 1024,
+            maxFiles: MAX_SITE_VERSION_LIMIT * Math.max(1, Number(config.maxFiles) || 2000),
+            maxFileBytes: config.maxFileBytes,
+            maxTotalBytes: config.maxBackupBytes,
+            maxVersions: MAX_SITE_VERSION_LIMIT,
+          },
+        });
+      } catch (err) {
+        if (err instanceof BackupError) throw new HttpError(err.status, err.code, err.message);
+        throw err;
+      }
+      const { manifest } = backup;
+
+      const manifestOwner = String(manifest.site.owner || '');
+      if (scopedOwner && manifestOwner && manifestOwner !== scopedOwner) {
+        return sendError(res, 403, 'forbidden_owner', 'owner-scoped API token cannot restore a site owned by another owner');
+      }
+      const effectiveOwner = scopedOwner || rawOwner || manifestOwner;
+
+      const requestedName = rawName || manifest.site.name;
+      const existingSites = await store.listSites();
+      const existingNames = new Set(existingSites.map((s) => String(s.name || '').trim()));
+      let targetName = requestedName;
+      let renamed = false;
+      if (existingNames.has(targetName)) {
+        if (!rename) {
+          return sendError(
+            res,
+            409,
+            'site_name_conflict',
+            `a site named "${targetName}" already exists; pass name=<new name> or rename=1 to restore under a different name`,
+          );
+        }
+        targetName = nextRestoredName(targetName, existingNames);
+        renamed = true;
+      }
+
+      const usage = await store.getUsage();
+      if (usage.sites + 1 > config.maxSites) {
+        throw new HttpError(429, 'quota_exceeded', `site quota exceeded (${config.maxSites})`);
+      }
+      if (usage.bytes + manifest.totalBytes > config.maxTotalBytes) {
+        throw new HttpError(429, 'quota_exceeded', 'storage quota exceeded');
+      }
+      await assertOwnerQuota(effectiveOwner, { additionalSites: 1, additionalBytes: manifest.totalBytes });
+
+      const scanResults = new Map();
+      for (const version of backup.versions) {
+        const scan = config.scanMode === 'off'
+          ? { status: 'clean', findings: [] }
+          : await scanSiteDir(version.dir, config);
+        scanResults.set(version.version, scan);
+        if (config.scanMode === 'block' && scan.status === 'flagged') {
+          await audit('site.scan_blocked', 'system', 'site.restore', {
+            action: 'site.restore',
+            sourceSiteId: manifest.source.siteId,
+            name: targetName,
+            owner: effectiveOwner,
+            version: version.version,
+            findings: scan.findings.slice(0, 20),
+          });
+          throw new HttpError(422, 'content_blocked', `content blocked by safety scan: ${summarizeScanFindings(scan.findings)}`);
+        }
+      }
+
+      const currentVersion = manifest.versions.find((v) => v.version === manifest.currentVersion);
+      const currentScan = scanResults.get(currentVersion.version) || { status: 'clean', findings: [] };
+      const newId = newSiteId();
+      const siteDir = path.join(sitesDir, newId);
+      const scannedAt = config.scanMode === 'off' ? null : new Date();
+      const row = await store.createSite({
+        id: newId,
+        name: targetName,
+        sha256: currentVersion.sha256,
+        fileCount: currentVersion.fileCount,
+        totalBytes: currentVersion.totalBytes,
+        spa: Boolean(manifest.site.spa),
+        currentVersion: currentVersion.version,
+        maxVersions: manifest.site.maxVersions,
+        owner: effectiveOwner,
+        projectId: manifest.site.projectId,
+        taskId: manifest.site.taskId,
+        source: manifest.site.source,
+        tags: manifest.site.tags,
+        allowIndex: manifest.site.allowIndex,
+        scanStatus: currentScan.status,
+        scanFindings: currentScan.findings,
+        scannedAt,
+        expiresAt: manifest.site.expiresAt ? new Date(manifest.site.expiresAt) : null,
+        redirects: manifest.site.redirects,
+        headers: manifest.site.headers,
+      });
+      try {
+        for (const version of backup.versions) {
+          const destDir = siteVersionDir(sitesDir, newId, version.version);
+          await fsp.mkdir(path.dirname(destDir), { recursive: true });
+          await fsp.rename(version.dir, destDir);
+          const scan = scanResults.get(version.version) || { status: 'clean', findings: [] };
+          await store.createSiteVersion({
+            id: newVersionId(),
+            siteId: newId,
+            version: version.version,
+            sha256: version.sha256,
+            fileCount: version.fileCount,
+            totalBytes: version.totalBytes,
+            note: version.note,
+            spa: version.spa,
+            scanStatus: scan.status,
+            scanFindings: scan.findings,
+            scannedAt,
+          });
+        }
+      } catch (err) {
+        await store.deleteSite(newId).catch(() => {});
+        await fsp.rm(siteDir, { recursive: true, force: true }).catch(() => {});
+        throw err;
+      }
+
+      const finalRow = (await store.getSite(newId)) || row;
+      const restoredVersions = (await store.listSiteVersions(newId))
+        .map((v) => serializeSiteVersion(v, manifest.currentVersion));
+      await audit('site.restore', 'site', newId, {
+        sourceSiteId: manifest.source.siteId,
+        sourceInstance: manifest.source.instance,
+        digest: manifest.digest,
+        name: targetName,
+        requestedName,
+        renamed,
+        owner: effectiveOwner,
+        versionCount: manifest.versions.length,
+        currentVersion: manifest.currentVersion,
+        fileCount: manifest.fileCount,
+        totalBytes: manifest.totalBytes,
+        scanStatus: currentScan.status,
+      });
+      await emitEvent('site.created', { site: serializeSite(finalRow) });
+      return sendJson(res, 201, {
+        site: serializeSite(finalRow),
+        restored: {
+          sourceSiteId: manifest.source.siteId,
+          sourceInstance: manifest.source.instance,
+          digest: manifest.digest,
+          currentVersion: manifest.currentVersion,
+          versionCount: manifest.versions.length,
+          fileCount: manifest.fileCount,
+          totalBytes: manifest.totalBytes,
+          renamed,
+          requestedName,
+          versions: restoredVersions,
+        },
+      });
+    } finally {
+      await fsp.rm(zipPath, { force: true }).catch(() => {});
+      await fsp.rm(workRoot, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   async function handleAdmin(req, res, method, pathname, url) {
@@ -2603,6 +2897,8 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
         capabilities: [
           'sites.versions',
           'sites.export',
+          'sites.backup',
+          'sites.restore',
           'shares.slug',
           'shares.qr',
           'shares.rotate_token',
@@ -2701,6 +2997,7 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
           scanMaxFiles: config.scanMaxFiles,
           scanMaxFileBytes: config.scanMaxFileBytes,
           base64UploadMaxBytes: config.base64UploadMaxBytes,
+          maxBackupBytes: config.maxBackupBytes,
           gitFetchTimeoutMs: config.gitFetchTimeoutMs,
         },
       });
@@ -2843,6 +3140,10 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
       }
     }
     if (pathname === '/v1/publish' && method === 'POST') return handlePublish(req, res, url);
+    if (pathname === '/v1/sites/restore') {
+      if (method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'method not allowed');
+      return handleSiteRestore(req, res, url, auth);
+    }
     if (pathname === '/v1/sites' && method === 'POST') return handleUpload(req, res, url);
     if (pathname === '/v1/sites' && method === 'GET') {
       const rawSort = (url.searchParams.get('sort') || 'created').toLowerCase();
@@ -3955,6 +4256,13 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
         suspended: isSiteSuspended(site),
         ...manifest,
       });
+    }
+
+    const backupMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/backup$/.exec(pathname);
+    if (backupMatch && method === 'GET') {
+      const site = await store.getSite(backupMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      return handleBackupExport(res, site);
     }
 
     const exportMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/export$/.exec(pathname);

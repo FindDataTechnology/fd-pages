@@ -63,7 +63,7 @@ test('share package download: allow_download, gates, pinned version, HEAD, count
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
   assert.equal(meta.version, '0.16.0');
-  assert.equal(meta.capabilities.length, 65);
+  assert.equal(meta.capabilities.length, 67);
   assert.ok(meta.capabilities.includes('shares.download'));
   assert.ok(meta.capabilities.includes('shares.clone'));
 

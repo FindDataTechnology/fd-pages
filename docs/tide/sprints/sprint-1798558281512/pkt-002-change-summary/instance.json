@@ -1,0 +1,135 @@
+{
+  "schema": "object-instance/1",
+  "envelope": "spec-envelope/1",
+  "id": "pkt-002-change-summary",
+  "title": "变更摘要：站点全量备份与可移植恢复",
+  "version": "1.0.0",
+  "status": "approved",
+  "owner": "tide",
+  "objectType": "document",
+  "kind": "change-summary",
+  "template": {
+    "id": "doc-change-summary",
+    "version": "1.0.0",
+    "digest": "sha256:95e0fec7433b391bb86f76ae330ecdbb23b91725dfa56634fc3db7f5049bb5e7"
+  },
+  "blocks": {
+    "summary": "完成 us-fp-site-backup-restore「站点全量备份与可移植恢复」：在包含 v0.17 域名激活自检的集成基线上新增 GET /v1/sites/<siteId>/backup（manifest.json + 全部保留版本文件 + 逐文件 sha256/大小与包级 digest）与 POST /v1/sites/restore（校验后恢复为全新站点 id，保留站点配置、全部版本内容/备注/SPA/当前版本/owner，重做内容安全扫描并处理重名冲突、配额与归属边界），配套 SDK、CLI backup export/verify/restore 与 10 项 BDD 测试。",
+    "changes": [
+      {
+        "area": "src/site-backup.js（新增）",
+        "description": "定义 fd-pages-site-backup@1 备份包格式：buildBackupManifest 生成站点元数据、版本列表、每文件 sha256/大小、总字节与包级 digest；writeBackupZip 写出 manifest.json + versions/v<N>/<path>；readAndVerifyBackupZip/validateBackupManifest 严格校验 zip 结构、路径穿越、manifest 字段、逐文件 sha256/大小、版本 digest 与包级 digest（不一致返回 422 backup_integrity_failed，非法返回 400 invalid_backup/invalid_zip）；verifyBackupZip 供 CLI 离线校验；nextRestoredName 生成显式改名名称。"
+      },
+      {
+        "area": "src/zip-export.js",
+        "description": "抽出 buildStoredZipEntries(entries, zipPath) 支持按显式条目（内存 Buffer 或磁盘文件）构建 stored ZIP 并修复重复关闭句柄；buildStoredZip 保持原有按目录导出行为并复用新实现。"
+      },
+      {
+        "area": "src/app.js",
+        "description": "新增 handleBackupExport（GET /v1/sites/:siteId/backup：合并全部保留版本、旧版平铺站点归一化为 v1、响应头 X-FD-Pages-Backup-Digest、审计 site.backup）与 handleSiteRestore（POST /v1/sites/restore：校验备份包、重名冲突 409 site_name_conflict 或 rename=1 改名、owner 归属与跨 owner 403 forbidden_owner、全局与 owner 配额 429 quota_exceeded、逐版本内容安全扫描 block 返回 422 content_blocked 并记 site.scan_blocked、创建新站点 id 与全部版本记录、写审计 site.restore 并触发 site.created 事件）；enforceOwnerBoundary 放行并校验 /v1/sites/restore 与 restore 路径段；/v1/meta capabilities 增补 sites.backup/sites.restore（共 67 项），limits 增补 maxBackupBytes。"
+      },
+      {
+        "area": "src/config.js、src/api-tokens.js",
+        "description": "config 新增 maxBackupBytes（PAGES_MAX_BACKUP_BYTES，默认 512MiB，用于恢复上传与解压总量上限）；作用域映射新增 /v1/sites/restore 需 sites:write、/v1/sites/:id/backup 需 sites:read。"
+      },
+      {
+        "area": "sdk/fd-pages-client.js、bin/fd-pages.js",
+        "description": "SDK 新增 exportSiteBackup(siteId) 与 restoreSiteBackup(zip, {name, rename, owner, base64})；CLI 新增 backup export <siteId> <out.zip>（下载后立即离线校验摘要）、backup verify <file.zip>（离线校验并报告 digest，篡改时以 backup_integrity_failed 非 0 退出）、backup restore <file.zip> [--name N] [--rename] [--owner O]，支持 --json 与文本输出。"
+      },
+      {
+        "area": "test/iteration17.test.js（新增）及既有回归测试",
+        "description": "新增 10 项 BDD 场景测试覆盖导出 manifest 与版本文件完整性、legacy 平铺站点归一化、owner 作用域导出隔离、CLI 导出/校验/篡改检测/恢复、恢复保真与原站点不变、跨实例 A→B 恢复、恶意备份扫描 422 与 warn flagged、篡改/损坏/路径穿越拒绝且无残留、重名冲突与 rename、恢复 owner 边界与配额；同步将 iteration9/12/13/14/15 的 capabilities 数量断言由 65 更新为 67。"
+      },
+      {
+        "area": "README.md",
+        "description": "补充 v0.17 站点全量备份与可移植恢复能力条目、「站点全量备份与可移植恢复」章节（备份包结构、恢复冲突/安全/归属语义、备份范围边界、CLI 命令）及 PAGES_MAX_BACKUP_BYTES 环境变量说明。"
+      },
+      {
+        "area": "docs/tide/sprints/sprint-1798558281512/pkt-002-feature-spec 与 pkt-002-change-summary",
+        "description": "补全并批准 BDD 行为规格对象（10 个 Given/When/Then 场景、边界与 refs）与变更摘要对象，记录实现范围、真实测试回执与剩余风险。"
+      }
+    ],
+    "verification": [
+      {
+        "command": "node --test test/iteration17.test.js（pkt-002-c1 工作树）",
+        "result": "exit 0；tests 10 / pass 10 / fail 0 / skipped 0（SCN-BACKUP-EXPORT-FULL、SCN-BACKUP-EXPORT-FULL-LEGACY、SCN-BACKUP-EXPORT-AUTH、SCN-BACKUP-CLI-VERIFY、SCN-BACKUP-RESTORE-PRESERVE、SCN-BACKUP-RESTORE-PORTABLE、SCN-BACKUP-RESTORE-SCAN、SCN-BACKUP-RESTORE-INTEGRITY、SCN-BACKUP-RESTORE-CONFLICT、SCN-BACKUP-RESTORE-AUTH 全部通过）",
+        "status": "passed"
+      },
+      {
+        "command": "node --test test/domain-activation.test.js test/iteration17.test.js（与 pkt-001 集成基线联合回归）",
+        "result": "exit 0；tests 22 / pass 22 / fail 0 / skipped 0（pkt-001 域名激活自检 12 项 + pkt-002 备份恢复 10 项同时通过）",
+        "status": "passed"
+      },
+      {
+        "command": "npm test（pkt-002-c1 工作树全量回归，基线 80f829a = 56ef796 + pkt-001）",
+        "result": "exit 0；tests 120 / pass 117 / fail 0 / skipped 3（3 项 PgStore PostgreSQL 专测因未设置 TEST_DATABASE_URL 跳过，其余含 iteration17 10 项与全部历史回归均通过）",
+        "status": "passed"
+      },
+      {
+        "command": "文档对象校验（blocks.schema.json 必填项/枚举、模板 pin、no-placeholder-markers、refs 相对路径存在性）",
+        "result": "pkt-002-feature-spec 与 pkt-002-change-summary 均校验通过：10 个场景全部 passing，refs 全部解析到存在文件，无占位符标记，status=approved",
+        "status": "passed"
+      }
+    ],
+    "risks": [
+      "真实 PostgreSQL 路径未在本机实测：TEST_DATABASE_URL 未设置，3 项 PgStore 专测跳过；恢复仅调用既有 store 方法（createSite、createSiteVersion、deleteSite、listSites、listSiteVersions、getUsage），未新增表/列或 DDL，但需在集成环境用 PG 临时库补跑全量测试并做一次导出→恢复实测。",
+      "备份范围有意不含分享（含 slug、访问口令、下载策略、固定版本、横幅）、自定义域名、访问分析、审计、Webhook、API/部署令牌与回收站站点；恢复后需重新创建分享与域名绑定。",
+      "恢复不保留站点 suspended、scheduledVersion/scheduledActivateAt 与站点/版本 createdAt（store 创建接口不接收 createdAt）：恢复后站点为 active、无定时发布、createdAt 为恢复时刻；manifest 保留导出时 createdAt 供追溯，expiresAt 原样保留。",
+      "备份包为 stored ZIP 不压缩，逐条读取单个文件计算 CRC32（单文件内存峰值≈最大文件大小而非整包）；导出/恢复受 PAGES_MAX_BACKUP_BYTES（默认 512MiB）、PAGES_MAX_FILE_BYTES 与最大版本数 100 限制。",
+      "版本号仍为 0.16.0（package.json/config.version/CLI_VERSION 未在 packet 内变更），/v1/meta capabilities 在 pkt-001 的 65 项基础上增补为 67 项；版本号更新与生产发布验收由后续 release 流程处理。"
+    ],
+    "followUps": [
+      "集成后在带 PostgreSQL 的环境设置 TEST_DATABASE_URL 运行 npm test（含 3 项 PgStore 专测），并执行一次 PgStore 下的导出→恢复端到端验证（新站点行、版本行、scan 字段与文件目录一致）。",
+      "按发布流程更新版本号后构建部署，并在生产或预发实例完成导出、离线 verify、恢复、重名冲突与公网访问验收。",
+      "可选增强：将 suspended、scheduledVersion/scheduledActivateAt、createdAt 纳入备份 manifest 并在 store 创建接口支持后恢复；为超大备份增加压缩与流式 CRC 写出。"
+    ]
+  },
+  "refs": [
+    {
+      "id": "product-blueprint",
+      "path": "../../../../../product-blueprints/fd-pages.yaml"
+    },
+    {
+      "id": "feature-spec",
+      "path": "../pkt-002-feature-spec/instance.json"
+    },
+    {
+      "id": "site-backup-source",
+      "path": "../../../../../src/site-backup.js"
+    },
+    {
+      "id": "zip-export-source",
+      "path": "../../../../../src/zip-export.js"
+    },
+    {
+      "id": "app-source",
+      "path": "../../../../../src/app.js"
+    },
+    {
+      "id": "sdk-source",
+      "path": "../../../../../sdk/fd-pages-client.js"
+    },
+    {
+      "id": "cli-source",
+      "path": "../../../../../bin/fd-pages.js"
+    },
+    {
+      "id": "backup-test",
+      "path": "../../../../../test/iteration17.test.js"
+    },
+    {
+      "id": "readme",
+      "path": "../../../../../README.md"
+    }
+  ],
+  "changelog": [
+    {
+      "version": "0.1.0",
+      "change": "由模板 doc-change-summary@1.0.0 初始化"
+    },
+    {
+      "version": "1.0.0",
+      "change": "补全 pkt-002 变更摘要并记录实现范围、真实测试回执（iteration17 10/10、联合回归 22/22、npm test 117 pass/0 fail/3 skip）、对象校验与剩余风险"
+    }
+  ]
+}

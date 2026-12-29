@@ -6,9 +6,10 @@ import path from 'node:path';
 
 import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
+import { verifyBackupZip } from '../src/site-backup.js';
 
 const CLI_VERSION = '0.16.0';
-const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled', 'no-activate', 'suspended', 'active', 'allow-index', 'no-allow-index', 'base64']);
+const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled', 'no-activate', 'suspended', 'active', 'allow-index', 'no-allow-index', 'base64', 'rename']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 
 Environment:
@@ -66,6 +67,9 @@ Usage:
   fd-pages version unschedule <siteId> [--json]
   fd-pages manifest <siteId> [--version N] [--json]
   fd-pages export <siteId> <out.zip> [--version N]
+  fd-pages backup export <siteId> <out.zip> [--json]
+  fd-pages backup verify <file.zip> [--json]
+  fd-pages backup restore <file.zip> [--name N] [--rename] [--owner O] [--json]
   fd-pages qr <token|slug> [--size 240] [--format svg|png] [--out qr.svg] [--json]
   fd-pages deploy-token create <siteId> [--label L] [--ttl-hours H] [--json]
   fd-pages deploy-token list <siteId> [--json]
@@ -1235,6 +1239,66 @@ async function main() {
     throw usageError('tokens requires list|create|get|rotate|revoke');
   }
 
+  if (cmd === 'backup') {
+    const sub = positionals[1];
+    if (sub === 'export') {
+      const siteId = positionals[2];
+      const outFile = positionals[3];
+      if (!siteId || !outFile) throw usageError('backup export requires <siteId> <out.zip>');
+      const buf = await pages.exportSiteBackup(siteId);
+      await fsp.writeFile(outFile, buf);
+      const verified = await verifyBackupZip(outFile);
+      const summary = {
+        file: outFile,
+        bytes: buf.length,
+        siteId: verified.summary.siteId,
+        name: verified.summary.siteName,
+        currentVersion: verified.summary.currentVersion,
+        versionCount: verified.summary.versionCount,
+        fileCount: verified.summary.fileCount,
+        totalBytes: verified.summary.totalBytes,
+        digest: verified.summary.digest,
+        verified: true,
+        manifest: verified.manifest,
+      };
+      if (wantsJson) console.log(JSON.stringify(summary, null, 2));
+      else {
+        console.log(`wrote ${outFile} (${buf.length} bytes) verified=true`);
+        console.log(`site=${summary.siteId} name=${summary.name} current=v${summary.currentVersion} versions=${summary.versionCount} files=${summary.fileCount} bytes=${summary.totalBytes}`);
+        console.log(`digest=${summary.digest}`);
+      }
+      return;
+    }
+    if (sub === 'verify') {
+      const file = positionals[2];
+      if (!file) throw usageError('backup verify requires <file.zip>');
+      const verified = await verifyBackupZip(file);
+      const out = { file, verified: true, ...verified.summary, manifest: verified.manifest };
+      if (wantsJson) console.log(JSON.stringify(out, null, 2));
+      else {
+        console.log(`verified=true file=${file} digest=${verified.summary.digest}`);
+        console.log(`site=${verified.summary.siteId} name=${verified.summary.siteName} current=v${verified.summary.currentVersion} versions=${verified.summary.versionCount} files=${verified.summary.fileCount} bytes=${verified.summary.totalBytes}`);
+      }
+      return;
+    }
+    if (sub === 'restore') {
+      const file = positionals[2];
+      if (!file) throw usageError('backup restore requires <file.zip>');
+      const zip = await fsp.readFile(file);
+      const data = await pages.restoreSiteBackup(zip, {
+        name: typeof opts.name === 'string' ? opts.name : undefined,
+        rename: opts.rename === true,
+        owner: typeof opts.owner === 'string' ? opts.owner : undefined,
+      });
+      if (wantsJson) console.log(JSON.stringify(data, null, 2));
+      else {
+        console.log(`restored ${data.site.id} (${data.site.name}, v${data.site.currentVersion}${data.restored?.renamed ? ', renamed' : ''}) from ${data.restored?.sourceSiteId || 'backup'} digest=${data.restored?.digest || ''}`);
+      }
+      return;
+    }
+    throw usageError('backup requires export|verify|restore');
+  }
+
   if (cmd === 'quotas') {
     const sub = positionals[1];
     if (sub === 'list' || !sub) {
@@ -1293,6 +1357,8 @@ try {
 } catch (err) {
   if (err instanceof PagesApiError) {
     console.error(`error: ${err.code} (HTTP ${err.status}) ${err.message}`);
+  } else if (err && typeof err.code === 'string' && err.code) {
+    console.error(`error: ${err.code} ${err.message || ''}`.trim());
   } else {
     console.error(`error: ${err?.message || String(err)}`);
   }

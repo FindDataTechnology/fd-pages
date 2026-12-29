@@ -1,6 +1,6 @@
-// Minimal stored (uncompressed) ZIP writer used by the site export endpoint.
-// Builds a standard ZIP archive on disk one entry at a time so exports of
-// large sites do not hold the whole archive in memory.
+// Minimal stored (uncompressed) ZIP writer used by the site export endpoint
+// and full-site backup export. Builds a standard ZIP archive on disk one entry
+// at a time so exports of large sites do not hold the whole archive in memory.
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
@@ -57,21 +57,28 @@ async function collectFiles(rootDir) {
 }
 
 /**
- * Build a stored ZIP archive from all regular files under sourceDir.
- * Returns { fileCount, totalBytes }.
+ * Build a stored ZIP archive from explicit entries in the given order.
+ * Each entry is `{ name, data }` (Buffer) or `{ name, fullPath }` (file on
+ * disk). Returns { fileCount, totalBytes }.
  */
-export async function buildStoredZip(sourceDir, zipPath) {
-  const files = await collectFiles(sourceDir);
+export async function buildStoredZipEntries(entries, zipPath) {
   const { time, day } = dosDateTime();
   const fh = await fsp.open(zipPath, 'wx', 0o600);
   const central = [];
   let offset = 0;
   let totalBytes = 0;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await fh.close().catch(() => {});
+  };
   try {
-    for (const file of files) {
-      const data = await fsp.readFile(file.full);
-      const nameBuf = Buffer.from(file.rel, 'utf8');
-      const crc = crc32(data);
+    for (const entry of entries) {
+      const data = entry.data !== undefined ? entry.data : await fsp.readFile(entry.fullPath);
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      const nameBuf = Buffer.from(entry.name, 'utf8');
+      const crc = crc32(buf);
       const local = Buffer.alloc(30);
       local.writeUInt32LE(0x04034b50, 0);
       local.writeUInt16LE(20, 4);
@@ -80,15 +87,15 @@ export async function buildStoredZip(sourceDir, zipPath) {
       local.writeUInt16LE(time, 10);
       local.writeUInt16LE(day, 12);
       local.writeUInt32LE(crc, 14);
-      local.writeUInt32LE(data.length, 18);
-      local.writeUInt32LE(data.length, 22);
+      local.writeUInt32LE(buf.length, 18);
+      local.writeUInt32LE(buf.length, 22);
       local.writeUInt16LE(nameBuf.length, 26);
       local.writeUInt16LE(0, 28);
       const localOffset = offset;
       await writeAll(fh, local);
       await writeAll(fh, nameBuf);
-      await writeAll(fh, data);
-      offset += local.length + nameBuf.length + data.length;
+      await writeAll(fh, buf);
+      offset += local.length + nameBuf.length + buf.length;
 
       const cd = Buffer.alloc(46);
       cd.writeUInt32LE(0x02014b50, 0);
@@ -99,8 +106,8 @@ export async function buildStoredZip(sourceDir, zipPath) {
       cd.writeUInt16LE(time, 12);
       cd.writeUInt16LE(day, 14);
       cd.writeUInt32LE(crc, 16);
-      cd.writeUInt32LE(data.length, 20);
-      cd.writeUInt32LE(data.length, 24);
+      cd.writeUInt32LE(buf.length, 20);
+      cd.writeUInt32LE(buf.length, 24);
       cd.writeUInt16LE(nameBuf.length, 28);
       cd.writeUInt16LE(0, 30);
       cd.writeUInt16LE(0, 32);
@@ -109,7 +116,7 @@ export async function buildStoredZip(sourceDir, zipPath) {
       cd.writeUInt32LE((0o100644 << 16) >>> 0, 38);
       cd.writeUInt32LE(localOffset, 42);
       central.push(cd, nameBuf);
-      totalBytes += data.length;
+      totalBytes += buf.length;
     }
     const centralBuf = Buffer.concat(central);
     const centralOffset = offset;
@@ -118,18 +125,30 @@ export async function buildStoredZip(sourceDir, zipPath) {
     eocd.writeUInt32LE(0x06054b50, 0);
     eocd.writeUInt16LE(0, 4);
     eocd.writeUInt16LE(0, 6);
-    eocd.writeUInt16LE(files.length, 8);
-    eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
     eocd.writeUInt32LE(centralBuf.length, 12);
     eocd.writeUInt32LE(centralOffset, 16);
     eocd.writeUInt16LE(0, 20);
     await writeAll(fh, eocd);
-    return { fileCount: files.length, totalBytes };
+    return { fileCount: entries.length, totalBytes };
   } catch (err) {
-    await fh.close().catch(() => {});
+    await close();
     await fsp.rm(zipPath, { force: true }).catch(() => {});
     throw err;
   } finally {
-    await fh.close().catch(() => {});
+    await close();
   }
+}
+
+/**
+ * Build a stored ZIP archive from all regular files under sourceDir.
+ * Returns { fileCount, totalBytes }.
+ */
+export async function buildStoredZip(sourceDir, zipPath) {
+  const files = await collectFiles(sourceDir);
+  return buildStoredZipEntries(
+    files.map((file) => ({ name: file.rel, fullPath: file.full })),
+    zipPath,
+  );
 }
