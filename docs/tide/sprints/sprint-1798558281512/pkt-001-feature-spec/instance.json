@@ -3,8 +3,8 @@
   "envelope": "spec-envelope/1",
   "id": "pkt-001-feature-spec",
   "title": "行为规格文档",
-  "version": "0.1.0",
-  "status": "review",
+  "version": "1.0.0",
+  "status": "approved",
   "owner": "tide",
   "objectType": "document",
   "kind": "bdd-scenarios",
@@ -33,7 +33,7 @@
           "域名视图的 tls.status 仍为 edge_activation_required，携带 checkedAt 与阻塞项说明，绝不出现 active",
           "不写 site.domain.activated 事件或 Webhook，不修改站点当前版本、版本列表、文件内容或发布状态"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A1-HTTPS-NOT-READY",
@@ -51,7 +51,7 @@
           "顶层 ok=false，blockers 只包含失败的 HTTPS 检查项，tlsStatus 仍为 edge_activation_required",
           "不写 site.domain.activated，域名不会被标记为 active，站点内容与发布状态保持不变"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A2-ACTIVATE-AND-EVENT",
@@ -71,7 +71,7 @@
           "CLI fd-pages domain check <siteId> <domainId> --json 输出 ok=true 与 tlsStatus=active，管理台站点详情同步显示 active",
           "站点当前版本、版本列表与文件内容保持不变"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-A2-IDEMPOTENT-RECHECK",
@@ -87,7 +87,7 @@
           "tls.checkedAt 刷新为本次检查时间，探测摘要更新为最新结果",
           "不新增 site.domain.activated 事件或 Webhook 投递（计数保持为 1），域名与站点其他状态不变"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-UNVERIFIED-DOMAIN-REJECTED",
@@ -102,7 +102,7 @@
           "返回 409 domain_not_verified，不发起公网探测且不采纳任何激活结果",
           "域名保持 pending 与 tls.status=pending_domain_verification，不写 site.domain.activated 事件"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-DIRECT-A-APEX",
@@ -119,7 +119,7 @@
           "checks.dnsCname ok=true 且 reason=a_record_direct，说明通过 A 记录直连平台入口",
           "HTTPS 检查通过后顶层 ok=true、tlsStatus=active 并写 site.domain.activated"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-REGRESSION-DEMOTE",
@@ -135,7 +135,7 @@
           "本次不写 site.domain.activated；域名详情与管理台如实显示 edge_activation_required",
           "修复探测条件后再次自检通过会重新置为 active，并只追加一次 site.domain.activated"
         ],
-        "status": "planned"
+        "status": "passing"
       },
       {
         "id": "SCN-AUTH-SCOPE",
@@ -151,7 +151,7 @@
           "alpha 令牌访问站点 B 返回 404 site_not_found；只读令牌返回 403 forbidden；无令牌返回 401 unauthorized",
           "权限失败不改变任何域名状态，也不触发探测或事件"
         ],
-        "status": "planned"
+        "status": "passing"
       }
     ],
     "edgeCases": [
