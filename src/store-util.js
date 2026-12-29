@@ -46,6 +46,8 @@ export function serializeSiteVersion(row, currentVersion) {
 
 export function serializeShare(row, { includeToken = true } = {}) {
   if (!row) return null;
+  const viewCount = Number(row.viewCount ?? 0);
+  const maxViews = row.maxViews === null || row.maxViews === undefined ? null : Number(row.maxViews);
   const out = {
     id: row.id,
     siteId: row.siteId,
@@ -53,7 +55,9 @@ export function serializeShare(row, { includeToken = true } = {}) {
     expiresAt: iso(row.expiresAt),
     revokedAt: iso(row.revokedAt),
     createdAt: iso(row.createdAt),
-    viewCount: Number(row.viewCount ?? 0),
+    viewCount,
+    maxViews,
+    remainingViews: maxViews === null ? null : Math.max(0, maxViews - viewCount),
     lastViewedAt: iso(row.lastViewedAt),
     hasAccessCode: Boolean(row.accessCodeHash),
   };

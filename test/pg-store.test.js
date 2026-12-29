@@ -239,9 +239,136 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     const leftover = await store.pool.query('SELECT count(*)::int AS n FROM pages_share_daily_views');
     assert.equal(leftover.rows[0].n, 0);
 
-    // v0.2 -> v0.3 schema migration: an existing v0.2 database (no
-    // current_version / access_code_hash / versions / daily views) migrates in
-    // place and keeps legacy rows readable with currentVersion=0.
+    // v0.4: max_views quota, per-site/share analytics, filtered global share
+    // listings and site-filtered daily views.
+    await store.createSite({
+      id: 'sit_v4a',
+      name: 'v4-a',
+      sha256: '1'.repeat(64),
+      fileCount: 1,
+      totalBytes: 10,
+      owner: 'v4-owner',
+      projectId: 'v4-proj',
+      taskId: 'v4-task',
+      source: 'v4-source',
+    });
+    await store.createSite({
+      id: 'sit_v4b',
+      name: 'v4-b',
+      sha256: '2'.repeat(64),
+      fileCount: 1,
+      totalBytes: 10,
+      owner: 'v4-other',
+      source: 'v4-other-source',
+    });
+    const shareA1 = await store.createShare({
+      id: 'sh_v4a1',
+      siteId: 'sit_v4a',
+      token: 'tok_v4a1_abcdefghijklmnop',
+      label: 'v4 active',
+      maxViews: 2,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    assert.equal(shareA1.maxViews, 2);
+    const shareA2 = await store.createShare({
+      id: 'sh_v4a2',
+      siteId: 'sit_v4a',
+      token: 'tok_v4a2_abcdefghijklmnop',
+      label: 'v4 revoked',
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    assert.equal(shareA2.maxViews, null);
+    await store.revokeShare('sit_v4a', 'sh_v4a2');
+    const shareB = await store.createShare({
+      id: 'sh_v4b',
+      siteId: 'sit_v4b',
+      token: 'tok_v4b_abcdefghijklmnop',
+      label: 'v4 expired',
+      expiresAt: new Date(Date.now() - 60_000),
+    });
+    assert.equal(shareB.maxViews, null);
+
+    assert.equal(await store.recordView('sh_v4a1'), true);
+    assert.equal(await store.recordView('sh_v4a1'), true);
+    assert.equal(await store.recordView('sh_v4a1'), false);
+    assert.equal(await store.recordView('sh_v4b'), true);
+    const v4share = await store.getShare('sit_v4a', 'sh_v4a1');
+    assert.equal(Number(v4share.viewCount), 2);
+    assert.equal(Number(v4share.maxViews), 2);
+    const today = new Date().toISOString().slice(0, 10);
+    assert.equal((await store.getDailyViews(today)).find((d) => d.day === today).views, 3);
+    assert.equal((await store.getDailyViews(today, 'sit_v4a')).find((d) => d.day === today).views, 2);
+    const siteViews = await store.getSiteDailyViews(today, 10);
+    assert.equal(siteViews.length, 2);
+    assert.equal(siteViews[0].siteId, 'sit_v4a');
+    assert.equal(siteViews[0].name, 'v4-a');
+    assert.equal(siteViews[0].owner, 'v4-owner');
+    assert.equal(siteViews[0].projectId, 'v4-proj');
+    assert.equal(siteViews[0].taskId, 'v4-task');
+    assert.equal(siteViews[0].source, 'v4-source');
+    assert.equal(siteViews[0].views, 2);
+    assert.equal(siteViews[0].shares, 1);
+    assert.equal(siteViews[1].siteId, 'sit_v4b');
+    assert.equal(siteViews[1].views, 1);
+    assert.equal((await store.getSiteDailyViews(today, 1)).length, 1);
+    const shareViews = await store.getShareDailyViews(today, { siteId: 'sit_v4a', limit: 10 });
+    assert.equal(shareViews.length, 1);
+    assert.equal(shareViews[0].shareId, 'sh_v4a1');
+    assert.equal(shareViews[0].siteId, 'sit_v4a');
+    assert.equal(shareViews[0].label, 'v4 active');
+    assert.equal(shareViews[0].siteName, 'v4-a');
+    assert.equal(shareViews[0].views, 2);
+    assert.equal(Number(shareViews[0].viewCount), 2);
+    const allShareViews = await store.getShareDailyViews(today, { limit: 10 });
+    assert.deepEqual(allShareViews.map((s) => s.shareId), ['sh_v4a1', 'sh_v4b']);
+
+    const clearedLimit = await store.updateShare('sit_v4a', 'sh_v4a1', { maxViews: null });
+    assert.equal(clearedLimit.maxViews, null);
+    assert.equal(await store.recordView('sh_v4a1'), true);
+    assert.equal(Number((await store.getShare('sit_v4a', 'sh_v4a1')).viewCount), 3);
+    const loweredLimit = await store.updateShare('sit_v4a', 'sh_v4a1', { maxViews: 1 });
+    assert.equal(Number(loweredLimit.maxViews), 1);
+    assert.equal(await store.recordView('sh_v4a1'), false);
+
+    const allShares = await store.listAllShares({});
+    assert.equal(allShares.total, 3);
+    assert.equal(allShares.rows.length, 3);
+    const rowA1 = allShares.rows.find((r) => r.id === 'sh_v4a1');
+    assert.equal(rowA1.siteName, 'v4-a');
+    assert.equal(rowA1.siteOwner, 'v4-owner');
+    assert.equal(rowA1.siteProjectId, 'v4-proj');
+    assert.equal(rowA1.siteTaskId, 'v4-task');
+    assert.equal(rowA1.siteSource, 'v4-source');
+    assert.equal(Number(rowA1.maxViews), 1);
+    assert.equal(rowA1.token, 'tok_v4a1_abcdefghijklmnop');
+    assert.deepEqual(
+      (await store.listAllShares({ status: 'active' })).rows.map((r) => r.id),
+      ['sh_v4a1'],
+    );
+    assert.deepEqual(
+      (await store.listAllShares({ status: 'revoked' })).rows.map((r) => r.id),
+      ['sh_v4a2'],
+    );
+    assert.deepEqual(
+      (await store.listAllShares({ status: 'expired' })).rows.map((r) => r.id),
+      ['sh_v4b'],
+    );
+    assert.equal((await store.listAllShares({ owner: 'v4-owner' })).total, 2);
+    assert.equal((await store.listAllShares({ source: 'v4-other-source' })).total, 1);
+    assert.equal((await store.listAllShares({ siteId: 'sit_v4b' })).total, 1);
+    const page = await store.listAllShares({ limit: 1, offset: 1 });
+    assert.equal(page.total, 3);
+    assert.equal(page.rows.length, 1);
+
+    await store.deleteSite('sit_v4a');
+    await store.deleteSite('sit_v4b');
+    assert.equal((await store.listAllShares({})).total, 0);
+    const noViews = await store.pool.query('SELECT count(*)::int AS n FROM pages_share_daily_views');
+    assert.equal(noViews.rows[0].n, 0);
+
+    // v0.2 -> v0.4 schema migration: an existing v0.2 database (no
+    // current_version / access_code_hash / max_views / versions / daily views)
+    // migrates in place and keeps legacy rows readable with currentVersion=0.
     await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites CASCADE');
     await store.pool.query(`
       CREATE TABLE pages_sites (
@@ -288,6 +415,7 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       const legacyShare = await migrated.getShareByToken('tok_legacy_v2_abcdefghijkl');
       assert.equal(legacyShare.label, 'old');
       assert.equal(legacyShare.accessCodeHash, '');
+      assert.equal(legacyShare.maxViews, null);
 
       await migrated.createSiteVersion({
         id: 'ver_legacy_1',
@@ -305,8 +433,12 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
         totalBytes: 42,
       });
       assert.equal(Number(current.currentVersion), 1);
-      await migrated.updateShare('sit_legacy_v2', 'sh_legacy_v2', { accessCodeHash: 'scrypt$migrated$hash' });
-      await migrated.recordView('sh_legacy_v2');
+      await migrated.updateShare('sit_legacy_v2', 'sh_legacy_v2', {
+        accessCodeHash: 'scrypt$migrated$hash',
+        maxViews: 1,
+      });
+      assert.equal(await migrated.recordView('sh_legacy_v2'), true);
+      assert.equal(await migrated.recordView('sh_legacy_v2'), false);
       assert.equal((await migrated.getDailyViews(new Date().toISOString().slice(0, 10)))[0].views, 1);
     } finally {
       await migrated.close();

@@ -6,7 +6,7 @@
 链接默认不可被搜索引擎收录（`X-Robots-Tag: noindex` + `robots.txt`），可设有效期、可随时撤销、可删除站点；
 页面底部带「AI 辅助创建 · 举报」标识，举报入口 `/report` 写入站内工单，管理 API 可查看、通知与一键下架。
 
-## 能力边界（v0.3）
+## 能力边界（v0.4）
 
 - 只托管**静态文件**（HTML / CSS / JS / 图片 / 字体等），不执行服务端代码、不做反向代理；动态 ERP 店铺属于应用运行时产品线，不在 fd-pages 范围内。
 - 只支持**平台自有域名下的路径型链接**，不提供用户自绑域名。
@@ -14,12 +14,14 @@
 - 管理 API 只走 `Authorization: Bearer $PAGES_API_TOKEN`；受访问口令保护的分享在解锁后下发限定到 `/p/<token>` 路径的 `HttpOnly` + `SameSite=Lax` Cookie（不用于任何管理操作）。
 - 配额与上传限流：站点数、存储总量、每 IP 上传频率均可在环境变量中配置；超限返回 `429 {"error":{"code":"quota_exceeded"|"rate_limited"}}`。
 - 站点版本化：每次上传新版本存到 `sites/<id>/versions/v<N>/` 并保留历史记录，可激活回滚、删除非当前版本、按 `PAGES_MAX_SITE_VERSIONS` 自动清理旧版本；v0.2 的扁平目录旧站点会在首次上传新版本时自动迁移为 v1。
-- 分享管理：创建后可续期（`ttl_hours`）、改标签（`label`）、设置/更换/清除访问口令（`access_code`，scrypt 哈希存储），撤销后的分享不能再修改。
-- 访问口令门禁：带口令的分享直接访问返回 `401` 解锁页，`POST /p/<token>/unlock` 校验通过后写入作用域 Cookie；解锁按 IP 限流防爆破。
-- 可观测性：记录分享日访问量（`pages_share_daily_views`），提供按日访问统计、可按动作/对象过滤的审计查询、以及公开只读 Prometheus `/metrics`。
+- 分享管理：创建后可续期（`ttl_hours`）、改标签（`label`）、设置/更换/清除访问口令（`access_code`，scrypt 哈希存储）、设置/清除文档访问次数上限（`max_views`），撤销后的分享不能再修改；另有全局 `GET /v1/shares` 按状态/归属元数据过滤与分页查询。
+- 访问口令门禁：带口令的分享直接访问返回 `401` 解锁页，`POST /p/<token>/unlock` 支持 HTML 表单（303 跳转）和 JSON（200 + 返回分享摘要），校验通过后写入作用域 Cookie；`POST /p/<token>/lock` 清除解锁 Cookie；解锁按 IP 限流防爆破。
+- 访问次数限制：设置 `max_views` 后只有实际 HTML 文档 GET 消耗次数（HEAD 与静态资源请求不消耗，已渲染页面的资源在最后一次访问后仍可加载），用尽后返回 `410` 页面；支持随时调高、调低或清除（`null`）。
+- 静态资源支持 HTTP `Range` 请求（单段 `bytes=start-end`、`bytes=start-`、后缀 `bytes=-N`，返回 `206`/`Content-Range`，越界返回 `416`），适合站点内音视频与大文件；HTML/CSS 因需注入标识与路径改写仍返回完整响应。
+- 可观测性：记录分享日访问量（`pages_share_daily_views`），提供按日访问统计（可按 `site_id` 过滤）、站点/分享访问排行、可按动作/对象过滤的审计查询、以及公开只读 Prometheus `/metrics`。
 - 过期自动 GC：后台每小时清理超过保留期的过期/已撤销分享记录，再清理没有任何分享的孤儿站点（DB + 磁盘文件），同时清理陈旧临时上传文件；启动 3 秒后先跑一次。
 - 举报闭环：举报创建与下架都会写结构化日志；配置 `PAGES_ALERT_WEBHOOK_URL` 后推送带 `text` 字段的 JSON（兼容 Mattermost / Slack incoming webhook）；管理 API 可一键撤销分享或删除站点并将工单置为 `actioned`。
-- 平台集成：提供一次性发布接口 `POST /v1/publish`、站点归属元数据（`owner` / `project_id` / `task_id` / `source`）和零依赖 Node 客户端 `sdk/fd-pages-client.js`（覆盖版本、分享编辑、访问口令、访问统计与审计）。
+- 平台集成：提供一次性发布接口 `POST /v1/publish`、站点归属元数据（`owner` / `project_id` / `task_id` / `source`）和零依赖 Node 客户端 `sdk/fd-pages-client.js`（覆盖版本、分享编辑、访问口令/次数上限、访问统计、全局分享列表与审计）。
 
 ## 环境变量
 
@@ -102,7 +104,7 @@ curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>" 
 
 ### 一次性发布（平台/内部调用推荐）
 
-上传 zip 并同时创建分享，返回 `{site, share}`；支持与上传相同的 zip 参数，另可带 `ttl_hours` / `label` / `access_code`。
+上传 zip 并同时创建分享，返回 `{site, share}`；支持与上传相同的 zip 参数，另可带 `ttl_hours` / `label` / `access_code` / `max_views`。
 
 ```bash
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/publish?name=erp-demo&spa=1&ttl_hours=72&label=客户预览&owner=tenant-1&project_id=prj-1&task_id=task-1&source=facet" \
@@ -117,21 +119,23 @@ curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/publish?name=erp-
 ```bash
 curl -sS -X POST "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"ttl_hours":72,"label":"客户预览","access_code":"1234"}'
-# 201 {"share":{"id":"sh_...","token":"...","url":"https://pages.finddatatech.cloud/p/<token>/","expiresAt":"...","hasAccessCode":true}}
+  -d '{"ttl_hours":72,"label":"客户预览","access_code":"1234","max_views":100}'
+# 201 {"share":{"id":"sh_...","token":"...","url":"https://pages.finddatatech.cloud/p/<token>/","expiresAt":"...","hasAccessCode":true,"viewCount":0,"maxViews":100,"remainingViews":100}}
 
-# 续期（从现在重算 ttl_hours）、改标签、更换/清除访问口令（null 或 "" 表示清除）
+# 续期（从现在重算 ttl_hours）、改标签、更换/清除访问口令（null 或 "" 表示清除）、调整/清除访问次数上限（null 清除）
 curl -sS -X PATCH "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"ttl_hours":168,"label":"客户预览-续期","access_code":"new-code"}'
+  -d '{"ttl_hours":168,"label":"客户预览-续期","access_code":"new-code","max_views":50}'
 
 curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>/shares/<shareId>" \
   -H "Authorization: Bearer $PAGES_API_TOKEN"
 ```
 
 - `access_code` 长度 4–64 字符；服务端只保存 scrypt 哈希，接口返回只暴露 `hasAccessCode` 布尔值，不返回明文或哈希。
+- `max_views` 为 1–1,000,000 的整数或 `null`（不限制）；只有实际 HTML 文档 GET 计入 `viewCount`（HEAD/资源不计数），用尽后返回 `410` 访问次数已达上限页；已渲染页面的 CSS/JS/图片等资源仍可加载。调低 `max_views` 到当前 `viewCount` 以下会立即生效。
 - 已撤销的分享 `PATCH` 返回 `409 share_revoked`。
-- 受保护分享的公开访问：`GET/HEAD /p/<token>/...` 未解锁返回 `401` 解锁页；`POST /p/<token>/unlock` 提交 `code` 表单字段，校验通过返回 `303` 跳回 `/p/<token>/` 并下发 `fd_pages_unlock` Cookie（`HttpOnly`、`SameSite=Lax`、`Path=/p/<token>`，HTTPS 时带 `Secure`，Cookie 绑定当前 token 与口令哈希，更换口令后旧 Cookie 立即失效）；解锁尝试按 IP 限流返回 `429`。
+- 受保护分享的公开访问：`GET/HEAD /p/<token>/...` 未解锁返回 `401` 解锁页；`POST /p/<token>/unlock` 提交 `code` 表单字段（或 `Content-Type: application/json` 提交 `{"code":"..."}`，成功返回 `200 {"ok":true,"unlocked":true,"share":{...}}`），校验通过后下发 `fd_pages_unlock` Cookie（`HttpOnly`、`SameSite=Lax`、`Path=/p/<token>`，HTTPS 时带 `Secure`，Cookie 绑定当前 token 与口令哈希，更换口令后旧 Cookie 立即失效）；解锁尝试按 IP 限流返回 `429`。`POST /p/<token>/lock` 清除该 Cookie（JSON 返回 `{"ok":true,"locked":true}`，表单返回 303）。
+- 全局分享列表：`GET /v1/shares?status=active|expired|revoked|all&site_id=&owner=&project_id=&task_id=&source=&limit=50&offset=0`，返回 `{shares,total,limit,offset}`，每条含站点摘要 `site`。
 
 ### 查看、配额与 GC
 
@@ -144,8 +148,16 @@ curl -sS -X DELETE "http://fd-pages.fd-prod.svc.cluster.local/v1/sites/<siteId>"
 # 站点数/字节/版本数/今日访问、配额、活跃分享数、待处理举报数与 GC 配置
 curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/stats" -H "Authorization: Bearer $PAGES_API_TOKEN"
 
-# 按日访问统计（days 1-90，默认 7；按 UTC 日期补零）
-curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/analytics/views?days=7" -H "Authorization: Bearer $PAGES_API_TOKEN"
+# 按日访问统计（days 1-90，默认 7；按 UTC 日期补零；可选 site_id 过滤）
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/analytics/views?days=7&site_id=<siteId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 站点/分享访问排行（days 1-90，limit 1-100 默认 20）
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/analytics/sites?days=7&limit=20" -H "Authorization: Bearer $PAGES_API_TOKEN"
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/analytics/shares?days=7&limit=20&site_id=<siteId>" -H "Authorization: Bearer $PAGES_API_TOKEN"
+
+# 全局分享查询（status=active|expired|revoked|all；可按 site_id/owner/project_id/task_id/source 过滤；limit 1-200 默认 50，offset>=0）
+curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/shares?status=active&owner=tenant-1&limit=50&offset=0" \
+  -H "Authorization: Bearer $PAGES_API_TOKEN"
 
 # 审计查询（limit 1-500 默认 100；可按 action 与 subject_id 过滤）
 curl -sS "http://fd-pages.fd-prod.svc.cluster.local/v1/audit?limit=50&action=site.version.activate&subject_id=<siteId>" \
@@ -205,6 +217,7 @@ const { site, share } = await pages.publish(zipBuffer, {
   ttlHours: 72,
   label: '客户预览',
   accessCode: '1234', // 可选：设置访问口令
+  maxViews: 100, // 可选：HTML 文档最大访问次数
   owner: 'tenant-1',
   projectId: 'prj-1',
   taskId: 'task-1',
@@ -215,6 +228,7 @@ console.log(share.url); // https://pages.finddatatech.cloud/p/<token>/
 // 其他方法：uploadSite / updateSite / uploadVersion / listVersions
 // / activateVersion / deleteVersion / createShare / updateShare / revokeShare
 // / deleteSite / listSites / getSite / getDailyViews / listAudit
+// / getSiteAnalytics / getShareAnalytics / listShares
 // / listReports / getReport / updateReport / takedownReport / stats / runGc
 ```
 
@@ -224,19 +238,20 @@ console.log(share.url); // https://pages.finddatatech.cloud/p/<token>/
 - `GET /`：服务说明页（noindex）
 - `GET /robots.txt`：`Disallow: /`
 - `GET /metrics`：公开只读 Prometheus 文本指标（不暴露 token 或站点内容）
-- `GET /p/<token>/...`：分享页面（HTML 会注入「AI 辅助创建 · 举报」标识；支持 `/about` → `about.html` / `about/index.html`；站点含 `404.html` 时作为自定义 404；受口令保护时未解锁返回 401 解锁页）
-- `POST /p/<token>/unlock`：提交 `application/x-www-form-urlencoded` 的 `code` 解锁受保护分享
+- `GET /p/<token>/...`：分享页面（HTML 会注入「AI 辅助创建 · 举报」标识；支持 `/about` → `about.html` / `about/index.html`；站点含 `404.html` 时作为自定义 404；受口令保护时未解锁返回 401 解锁页；超过 `max_views` 返回 410 上限页；非 HTML/CSS 静态文件支持单段 `Range` 请求）
+- `POST /p/<token>/unlock`：提交 `application/x-www-form-urlencoded` 的 `code` 解锁受保护分享；`Content-Type: application/json` 时返回 JSON
+- `POST /p/<token>/lock`：清除当前分享的解锁 Cookie
 
 ## 本地开发
 
 ```bash
 npm ci
-npm test                      # 25 pass + 1 skip（MemoryStore + HTTP 全链路；PG 集成测试需 TEST_DATABASE_URL）
-# 可选：真实 PG 的 PgStore 集成测试 + v0.2→v0.3 迁移测试（会 DROP 目标库里的 pages_* 表）
+npm test                      # 30 pass + 1 skip（MemoryStore + HTTP 全链路；PG 集成测试需 TEST_DATABASE_URL）
+# 可选：真实 PG 的 PgStore 集成测试 + v0.2→v0.4 迁移测试（会 DROP 目标库里的 pages_* 表）
 TEST_DATABASE_URL=postgresql://fd_pages:<pwd>@127.0.0.1:15432/fd_pages_test node --test test/pg-store.test.js
 ```
 
-v0.3.0 本地验证：`npm test` 25 pass + 1 skip；真实 PG 的 `PgStore` CRUD、版本/日访问/审计方法及 v0.2 旧表结构 → v0.3 DDL 原地迁移均通过（临时库 `fd_pages_test` 用完已删除）。
+v0.4.0 本地验证：`npm test` 30 pass + 1 skip（含新增 `test/iteration4.test.js` 5 项：access limit、Range、JSON unlock/lock、analytics 排行、全局 shares）；真实 PG 的 `PgStore` CRUD、max_views 原子限额、站点/分享排行、全局 shares 过滤分页、站点级联删除及 v0.2 旧表结构 → v0.4 DDL 原地迁移均通过（临时库 `fd_pages_test` 用完已删除）。
 
 ## 部署
 

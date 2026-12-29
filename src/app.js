@@ -37,6 +37,8 @@ class HttpError extends Error {
 }
 
 const REPORT_STATUSES = new Set(['open', 'reviewed', 'actioned', 'dismissed']);
+const SHARE_STATUSES = new Set(['active', 'expired', 'revoked']);
+const MAX_SHARE_MAX_VIEWS = 1_000_000;
 const ZIP_ERROR_MAP = {
   invalid_zip: [400, 'invalid_zip'],
   bad_entry: [400, 'bad_entry'],
@@ -100,6 +102,30 @@ function sendText(res, status, text, contentType, extraHeaders = {}) {
 
 function sendError(res, status, code, message, extraHeaders = {}) {
   return sendJson(res, status, { error: { code, message } }, extraHeaders);
+}
+
+function parseRangeHeader(header, size) {
+  if (!header || typeof header !== 'string') return null;
+  const trimmed = header.trim();
+  if (!trimmed.toLowerCase().startsWith('bytes=')) return null;
+  const spec = trimmed.slice(6);
+  if (spec.includes(',')) return null; // multi-range unsupported: serve full content
+  const m = /^(\d*)-(\d*)$/.exec(spec);
+  if (!m || (!m[1] && !m[2])) return { invalid: true };
+  const [, startStr, endStr] = m;
+  if (!startStr) {
+    const suffix = Number(endStr);
+    if (!Number.isInteger(suffix) || suffix <= 0) return { invalid: true };
+    if (size <= 0) return { invalid: true };
+    if (suffix >= size) return { start: 0, end: size - 1 };
+    return { start: size - suffix, end: size - 1 };
+  }
+  const start = Number(startStr);
+  if (!Number.isInteger(start) || start < 0 || start >= size) return { invalid: true };
+  let end = endStr ? Number(endStr) : size - 1;
+  if (!Number.isInteger(end) || end < start) return { invalid: true };
+  if (end >= size) end = size - 1;
+  return { start, end };
 }
 
 function metricsText(stats, gcStatus, uptimeSeconds) {
@@ -254,6 +280,32 @@ function parseAccessCode(value) {
   return code;
 }
 
+function parseMaxViews(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const n = typeof value === 'string' ? Number(value.trim()) : value;
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > MAX_SHARE_MAX_VIEWS) {
+    throw new HttpError(400, 'invalid_max_views', `max_views must be an integer between 1 and ${MAX_SHARE_MAX_VIEWS}, or null to clear`);
+  }
+  return n;
+}
+
+function analyticsRange(rawDays, defaultDays = 7) {
+  const raw = Number(rawDays || defaultDays);
+  const days = Number.isFinite(raw) ? Math.min(Math.max(Math.floor(raw), 1), 90) : defaultDays;
+  const today = new Date();
+  const to = today.toISOString().slice(0, 10);
+  const sinceDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - (days - 1)));
+  return { days, since: sinceDate.toISOString().slice(0, 10), to, sinceDate };
+}
+
+function parsePagination(url, { defaultLimit = 50, maxLimit = 200 } = {}) {
+  const rawLimit = Number(url.searchParams.get('limit') || defaultLimit);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), maxLimit) : defaultLimit;
+  const rawOffset = Number(url.searchParams.get('offset') || 0);
+  const offset = Number.isFinite(rawOffset) ? Math.max(Math.floor(rawOffset), 0) : 0;
+  return { limit, offset };
+}
+
 function siteVersionDir(sitesDir, siteId, version) {
   return path.join(sitesDir, siteId, 'versions', `v${Number(version)}`);
 }
@@ -310,6 +362,15 @@ function notFoundHtml() {
     '<h1 style="font-size:22px;margin:0 0 12px">页面不存在</h1>' +
       '<p style="color:#4b5563">该分享链接无效、已过期或已被撤销。</p>' +
       '<p style="color:#6b7280;font-size:13px">This shared page is unavailable — the link may be invalid, expired, or revoked.</p>',
+  );
+}
+
+function limitReachedHtml() {
+  return pageShell(
+    '访问次数已达上限 · 410',
+    '<h1 style="font-size:22px;margin:0 0 12px">访问次数已达上限</h1>' +
+      '<p style="color:#4b5563">该分享链接已达到设定的最大访问次数。</p>' +
+      '<p style="color:#6b7280;font-size:13px">This share has reached its maximum number of views.</p>',
   );
 }
 
@@ -743,6 +804,7 @@ export function createApp({ store, config, logger = console }) {
     const label = String(url.searchParams.get('label') || '').trim().slice(0, 120);
     const accessCode = parseAccessCode(url.searchParams.get('access_code'));
     const accessCodeHash = accessCode ? hashAccessCode(accessCode) : '';
+    const maxViews = parseMaxViews(url.searchParams.get('max_views'));
     const row = await ingestSite(req, url);
     let shareRow;
     try {
@@ -752,6 +814,7 @@ export function createApp({ store, config, logger = console }) {
         token: newShareToken(),
         label,
         accessCodeHash,
+        maxViews,
         expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000),
       });
     } catch (err) {
@@ -764,6 +827,7 @@ export function createApp({ store, config, logger = console }) {
       ttlHours,
       label,
       hasAccessCode: Boolean(accessCodeHash),
+      maxViews,
     });
     return sendJson(res, 201, {
       site: serializeSite(row),
@@ -772,31 +836,50 @@ export function createApp({ store, config, logger = console }) {
   }
 
   async function handleUnlock(req, res, token) {
+    const wantsJson = String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json');
     const share = await store.getShareByToken(token);
     const now = Date.now();
     if (!share || share.revokedAt || (share.expiresAt && new Date(share.expiresAt).getTime() <= now)) {
+      if (wantsJson) return sendError(res, 404, 'share_not_found', 'share not found');
       return sendHtml(res, 404, notFoundHtml());
     }
     if (!share.accessCodeHash) {
+      if (wantsJson) return sendJson(res, 200, { ok: true, unlocked: true, share: serializeShare(share, { includeToken: false }) });
       res.writeHead(303, { Location: `/p/${share.token}/`, 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
       return res.end();
     }
     const ip = clientIp(req, config);
     if (!unlockLimiter(ip)) {
+      if (wantsJson) {
+        return sendError(res, 429, 'rate_limited', 'too many unlock attempts from this address, try again later');
+      }
       return sendHtml(res, 429, unlockHtml(token, '尝试过于频繁，请稍后再试。'), {
         'Cache-Control': 'no-store',
         Vary: 'Cookie',
       });
     }
-    let body = '';
-    try {
-      body = await readTextBody(req, 4096);
-    } catch (err) {
-      if (err instanceof HttpError) return sendError(res, err.status, err.code, err.message);
-      throw err;
+    let code = '';
+    if (wantsJson) {
+      let body = {};
+      try {
+        body = await readJsonBody(req, 4096);
+      } catch (err) {
+        if (err instanceof HttpError) return sendError(res, err.status, err.code, err.message);
+        throw err;
+      }
+      code = typeof body.code === 'string' ? body.code.trim() : '';
+    } else {
+      let body = '';
+      try {
+        body = await readTextBody(req, 4096);
+      } catch (err) {
+        if (err instanceof HttpError) return sendError(res, err.status, err.code, err.message);
+        throw err;
+      }
+      code = new URLSearchParams(body).get('code') || '';
     }
-    const code = new URLSearchParams(body).get('code') || '';
     if (!verifyAccessCode(code.trim(), share.accessCodeHash)) {
+      if (wantsJson) return sendError(res, 401, 'invalid_access_code', 'invalid access code');
       return sendHtml(res, 401, unlockHtml(token, '访问口令不正确。'), {
         'Cache-Control': 'no-store',
         Vary: 'Cookie',
@@ -805,8 +888,32 @@ export function createApp({ store, config, logger = console }) {
     const cookie = unlockCookie(config.apiToken, share);
     const secure = String(config.publicBaseUrl).startsWith('https://') ? '; Secure' : '';
     const setCookie = `${cookie.name}=${encodeURIComponent(cookie.value)}; Path=/p/${share.token}; HttpOnly; SameSite=Lax; Max-Age=43200${secure}`;
+    if (wantsJson) {
+      return sendJson(
+        res,
+        200,
+        { ok: true, unlocked: true, share: serializeShare(share, { includeToken: false }) },
+        { 'Set-Cookie': setCookie },
+      );
+    }
     res.writeHead(303, {
       Location: `/p/${share.token}/`,
+      'Set-Cookie': setCookie,
+      'Cache-Control': 'no-store',
+      ...SECURITY_HEADERS,
+    });
+    return res.end();
+  }
+
+  async function handleLock(req, res, token) {
+    const wantsJson = String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json');
+    const secure = String(config.publicBaseUrl).startsWith('https://') ? '; Secure' : '';
+    const setCookie = `fd_pages_unlock=; Path=/p/${token}; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+    if (wantsJson) {
+      return sendJson(res, 200, { ok: true, locked: true }, { 'Set-Cookie': setCookie });
+    }
+    res.writeHead(303, {
+      Location: `/p/${token}/`,
       'Set-Cookie': setCookie,
       'Cache-Control': 'no-store',
       ...SECURITY_HEADERS,
@@ -821,6 +928,7 @@ export function createApp({ store, config, logger = console }) {
     const tail = slash === -1 ? '' : rawRest.slice(slash + 1);
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(token)) return sendHtml(res, 404, notFoundHtml());
     if (tail === 'unlock' && method === 'POST') return handleUnlock(req, res, token);
+    if (tail === 'lock' && method === 'POST') return handleLock(req, res, token);
     if (method !== 'GET' && method !== 'HEAD') {
       return sendError(res, 405, 'method_not_allowed', 'only GET and HEAD are supported', { Allow: 'GET, HEAD' });
     }
@@ -879,10 +987,24 @@ export function createApp({ store, config, logger = console }) {
     }
 
     if (isHtmlType(contentType)) {
+      const maxViews = share.maxViews === null || share.maxViews === undefined ? null : Number(share.maxViews);
+      if (maxViews !== null && Number(share.viewCount || 0) >= maxViews) {
+        return sendHtml(res, 410, limitReachedHtml(), gateHeaders);
+      }
       const raw = await fsp.readFile(resolved.filePath);
       const html = injectBadge(rewriteHtmlUrls(raw.toString('utf8'), token), token);
       const body = Buffer.from(html);
-      await store.recordView(share.id).catch(() => {});
+      if (method !== 'HEAD') {
+        const recorded = await store.recordView(share.id).catch(() => false);
+        if (!recorded) {
+          const latest = await store.getShareByToken(token);
+          const latestNow = Date.now();
+          if (!latest || latest.revokedAt || (latest.expiresAt && new Date(latest.expiresAt).getTime() <= latestNow)) {
+            return sendHtml(res, 404, notFoundHtml(), gateHeaders);
+          }
+          return sendHtml(res, 410, limitReachedHtml(), gateHeaders);
+        }
+      }
       res.writeHead(200, { ...baseHeaders, 'Content-Length': body.length });
       return res.end(method === 'HEAD' ? undefined : body);
     }
@@ -892,7 +1014,29 @@ export function createApp({ store, config, logger = console }) {
       res.writeHead(200, { ...baseHeaders, 'Content-Length': body.length });
       return res.end(method === 'HEAD' ? undefined : body);
     }
-    res.writeHead(200, { ...baseHeaders, 'Content-Length': stat.size });
+    const range = parseRangeHeader(req.headers.range, stat.size);
+    if (range?.invalid) {
+      res.writeHead(416, {
+        ...baseHeaders,
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes */${stat.size}`,
+        'Content-Length': 0,
+      });
+      return res.end();
+    }
+    if (range) {
+      const length = range.end - range.start + 1;
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${range.start}-${range.end}/${stat.size}`,
+        'Content-Length': length,
+      });
+      if (method === 'HEAD') return res.end();
+      await pipeline(fs.createReadStream(resolved.filePath, { start: range.start, end: range.end }), res);
+      return;
+    }
+    res.writeHead(200, { ...baseHeaders, 'Accept-Ranges': 'bytes', 'Content-Length': stat.size });
     if (method === 'HEAD') return res.end();
     await pipeline(fs.createReadStream(resolved.filePath), res);
   }
@@ -976,6 +1120,36 @@ export function createApp({ store, config, logger = console }) {
       }
       return sendJson(res, 200, { sites: out });
     }
+    if (pathname === '/v1/shares' && method === 'GET') {
+      const rawStatus = url.searchParams.get('status');
+      if (rawStatus && rawStatus !== 'all' && !SHARE_STATUSES.has(rawStatus)) {
+        throw new HttpError(400, 'invalid_status', 'status must be one of active, expired, revoked, all');
+      }
+      const status = rawStatus && rawStatus !== 'all' ? rawStatus : null;
+      const { limit, offset } = parsePagination(url);
+      const { rows, total } = await store.listAllShares({
+        status,
+        siteId: url.searchParams.get('site_id') || null,
+        owner: url.searchParams.get('owner') || null,
+        projectId: url.searchParams.get('project_id') || null,
+        taskId: url.searchParams.get('task_id') || null,
+        source: url.searchParams.get('source') || null,
+        limit,
+        offset,
+      });
+      const shares = rows.map((row) => ({
+        ...shareView(config, row),
+        site: {
+          id: row.siteId,
+          name: row.siteName,
+          owner: row.siteOwner || '',
+          projectId: row.siteProjectId || '',
+          taskId: row.siteTaskId || '',
+          source: row.siteSource || '',
+        },
+      }));
+      return sendJson(res, 200, { shares, total, limit, offset });
+    }
     if (pathname === '/v1/stats' && method === 'GET') {
       const stats = await store.getStats();
       return sendJson(res, 200, {
@@ -1001,13 +1175,9 @@ export function createApp({ store, config, logger = console }) {
       });
     }
     if (pathname === '/v1/analytics/views' && method === 'GET') {
-      const rawDays = Number(url.searchParams.get('days') || 7);
-      const days = Number.isFinite(rawDays) ? Math.min(Math.max(Math.floor(rawDays), 1), 90) : 7;
-      const today = new Date();
-      const todayUtcStr = today.toISOString().slice(0, 10);
-      const sinceDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - (days - 1)));
-      const since = sinceDate.toISOString().slice(0, 10);
-      const rows = await store.getDailyViews(since);
+      const { days, since, to, sinceDate } = analyticsRange(url.searchParams.get('days'));
+      const siteId = url.searchParams.get('site_id') || null;
+      const rows = await store.getDailyViews(since, siteId);
       const byDay = new Map(rows.map((r) => [r.day, Number(r.views || 0)]));
       const series = [];
       for (let i = 0; i < days; i += 1) {
@@ -1015,9 +1185,32 @@ export function createApp({ store, config, logger = console }) {
         series.push({ day: d, views: byDay.get(d) || 0 });
       }
       return sendJson(res, 200, {
-        range: { from: since, to: todayUtcStr, days },
+        range: { from: since, to, days },
+        siteId,
         days: series,
         totalViews: series.reduce((sum, item) => sum + item.views, 0),
+      });
+    }
+    if (pathname === '/v1/analytics/sites' && method === 'GET') {
+      const { days, since, to } = analyticsRange(url.searchParams.get('days'));
+      const rawLimit = Number(url.searchParams.get('limit') || 20);
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 100) : 20;
+      const sites = await store.getSiteDailyViews(since, limit);
+      return sendJson(res, 200, {
+        range: { from: since, to, days },
+        sites,
+      });
+    }
+    if (pathname === '/v1/analytics/shares' && method === 'GET') {
+      const { days, since, to } = analyticsRange(url.searchParams.get('days'));
+      const rawLimit = Number(url.searchParams.get('limit') || 20);
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 100) : 20;
+      const siteId = url.searchParams.get('site_id') || null;
+      const shares = await store.getShareDailyViews(since, { siteId, limit });
+      return sendJson(res, 200, {
+        range: { from: since, to, days },
+        siteId,
+        shares,
       });
     }
     if (pathname === '/v1/audit' && method === 'GET') {
@@ -1134,6 +1327,7 @@ export function createApp({ store, config, logger = console }) {
       const label = typeof body.label === 'string' ? body.label.trim().slice(0, 120) : '';
       const accessCode = body.access_code === undefined ? '' : parseAccessCode(body.access_code);
       const accessCodeHash = accessCode ? hashAccessCode(accessCode) : '';
+      const maxViews = parseMaxViews(body.max_views);
       const expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000);
       const row = await store.createShare({
         id: newShareId(),
@@ -1141,6 +1335,7 @@ export function createApp({ store, config, logger = console }) {
         token: newShareToken(),
         label,
         accessCodeHash,
+        maxViews,
         expiresAt,
       });
       await audit('share.create', 'share', row.id, {
@@ -1148,6 +1343,7 @@ export function createApp({ store, config, logger = console }) {
         ttlHours,
         label,
         hasAccessCode: Boolean(accessCodeHash),
+        maxViews,
       });
       return sendJson(res, 201, { share: shareView(config, row) });
     }
@@ -1171,8 +1367,11 @@ export function createApp({ store, config, logger = console }) {
         const accessCode = parseAccessCode(body.access_code);
         patch.accessCodeHash = accessCode ? hashAccessCode(accessCode) : '';
       }
+      if (Object.prototype.hasOwnProperty.call(body, 'max_views')) {
+        patch.maxViews = parseMaxViews(body.max_views);
+      }
       if (Object.keys(patch).length === 0) {
-        throw new HttpError(400, 'empty_update', 'provide at least one of ttl_hours, label, access_code');
+        throw new HttpError(400, 'empty_update', 'provide at least one of ttl_hours, label, access_code, max_views');
       }
       const row = await store.updateShare(shareMatch[1], shareMatch[2], patch);
       if (!row) return sendError(res, 409, 'share_not_found', 'share was revoked or removed');
@@ -1180,6 +1379,7 @@ export function createApp({ store, config, logger = console }) {
         siteId: row.siteId,
         fields: Object.keys(patch).filter((k) => k !== 'accessCodeHash'),
         hasAccessCode: Boolean(row.accessCodeHash),
+        maxViews: row.maxViews === null || row.maxViews === undefined ? null : Number(row.maxViews),
       });
       return sendJson(res, 200, { share: shareView(config, row) });
     }

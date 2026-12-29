@@ -193,6 +193,7 @@ export class MemoryStore {
       token: share.token,
       label: share.label || '',
       accessCodeHash: share.accessCodeHash || '',
+      maxViews: share.maxViews === undefined || share.maxViews === null ? null : Number(share.maxViews),
       expiresAt: share.expiresAt || null,
       revokedAt: null,
       createdAt: new Date(),
@@ -224,10 +225,50 @@ export class MemoryStore {
   async updateShare(siteId, shareId, patch = {}) {
     const row = this.shares.get(shareId);
     if (!row || row.siteId !== siteId || row.revokedAt) return null;
-    for (const key of ['label', 'expiresAt', 'accessCodeHash']) {
+    for (const key of ['label', 'expiresAt', 'accessCodeHash', 'maxViews']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = patch[key];
     }
     return { ...row };
+  }
+
+  async listAllShares({
+    status = null,
+    siteId = null,
+    owner = null,
+    projectId = null,
+    taskId = null,
+    source = null,
+    limit = 50,
+    offset = 0,
+  } = {}) {
+    const now = Date.now();
+    const matchesStatus = (share) => {
+      if (status === 'active') return !share.revokedAt && (!share.expiresAt || new Date(share.expiresAt).getTime() > now);
+      if (status === 'expired') return !share.revokedAt && Boolean(share.expiresAt) && new Date(share.expiresAt).getTime() <= now;
+      if (status === 'revoked') return Boolean(share.revokedAt);
+      return true;
+    };
+    const rows = [];
+    for (const share of this.shares.values()) {
+      if (!matchesStatus(share)) continue;
+      const site = this.sites.get(share.siteId);
+      if (!site || site.status !== 'active') continue;
+      if (siteId && share.siteId !== siteId) continue;
+      if (owner && site.owner !== owner) continue;
+      if (projectId && site.projectId !== projectId) continue;
+      if (taskId && site.taskId !== taskId) continue;
+      if (source && site.source !== source) continue;
+      rows.push({
+        ...share,
+        siteName: site.name,
+        siteOwner: site.owner,
+        siteProjectId: site.projectId,
+        siteTaskId: site.taskId,
+        siteSource: site.source,
+      });
+    }
+    rows.sort((a, b) => (b.createdAt - a.createdAt) || b.id.localeCompare(a.id));
+    return { rows: rows.slice(offset, offset + limit).map((r) => ({ ...r })), total: rows.length };
   }
 
   async revokeShare(siteId, shareId) {
@@ -252,18 +293,26 @@ export class MemoryStore {
 
   async recordView(shareId) {
     const row = this.shares.get(shareId);
-    if (!row) return;
+    if (!row) return false;
+    if (row.maxViews !== null && row.maxViews !== undefined && Number(row.viewCount || 0) >= Number(row.maxViews)) {
+      return false;
+    }
     row.viewCount += 1;
     row.lastViewedAt = new Date();
     if (!this.dailyViews.has(shareId)) this.dailyViews.set(shareId, new Map());
     const map = this.dailyViews.get(shareId);
     const day = todayUtc();
     map.set(day, (map.get(day) || 0) + 1);
+    return true;
   }
 
-  async getDailyViews(sinceDay) {
+  async getDailyViews(sinceDay, siteId = null) {
     const totals = new Map();
-    for (const map of this.dailyViews.values()) {
+    for (const [shareId, map] of this.dailyViews.entries()) {
+      if (siteId) {
+        const share = this.shares.get(shareId);
+        if (!share || share.siteId !== siteId) continue;
+      }
       for (const [day, count] of map.entries()) {
         if (day < sinceDay) continue;
         totals.set(day, (totals.get(day) || 0) + count);
@@ -272,6 +321,65 @@ export class MemoryStore {
     return [...totals.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([day, views]) => ({ day, views }));
+  }
+
+  async getSiteDailyViews(sinceDay, limit = 20) {
+    const totals = new Map();
+    for (const [shareId, map] of this.dailyViews.entries()) {
+      const share = this.shares.get(shareId);
+      if (!share) continue;
+      const site = this.sites.get(share.siteId);
+      if (!site || site.status !== 'active') continue;
+      let views = 0;
+      for (const [day, count] of map.entries()) {
+        if (day >= sinceDay) views += count;
+      }
+      if (views <= 0) continue;
+      const existing = totals.get(site.id) || {
+        siteId: site.id,
+        name: site.name,
+        owner: site.owner,
+        projectId: site.projectId,
+        taskId: site.taskId,
+        source: site.source,
+        views: 0,
+        shares: new Set(),
+      };
+      existing.views += views;
+      existing.shares.add(shareId);
+      totals.set(site.id, existing);
+    }
+    return [...totals.values()]
+      .map((row) => ({ ...row, shares: row.shares.size }))
+      .sort((a, b) => (b.views - a.views) || a.siteId.localeCompare(b.siteId))
+      .slice(0, limit);
+  }
+
+  async getShareDailyViews(sinceDay, { siteId = null, limit = 20 } = {}) {
+    const rows = [];
+    for (const [shareId, map] of this.dailyViews.entries()) {
+      const share = this.shares.get(shareId);
+      if (!share) continue;
+      if (siteId && share.siteId !== siteId) continue;
+      const site = this.sites.get(share.siteId);
+      if (!site || site.status !== 'active') continue;
+      let views = 0;
+      for (const [day, count] of map.entries()) {
+        if (day >= sinceDay) views += count;
+      }
+      if (views <= 0) continue;
+      rows.push({
+        shareId: share.id,
+        siteId: share.siteId,
+        label: share.label || '',
+        viewCount: Number(share.viewCount || 0),
+        siteName: site.name,
+        views,
+      });
+    }
+    return rows
+      .sort((a, b) => (b.views - a.views) || a.shareId.localeCompare(b.shareId))
+      .slice(0, limit);
   }
 
   async createReport(report) {

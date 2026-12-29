@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS pages_shares (
   token TEXT NOT NULL UNIQUE,
   label TEXT NOT NULL DEFAULT '',
   access_code_hash TEXT NOT NULL DEFAULT '',
+  max_views INTEGER,
   expires_at TIMESTAMPTZ,
   revoked_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS pages_shares (
   last_viewed_at TIMESTAMPTZ
 );
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS access_code_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS max_views INTEGER;
 CREATE INDEX IF NOT EXISTS pages_shares_site_idx ON pages_shares (site_id);
 CREATE INDEX IF NOT EXISTS pages_shares_expires_idx ON pages_shares (expires_at);
 CREATE INDEX IF NOT EXISTS pages_shares_revoked_idx ON pages_shares (revoked_at);
@@ -94,7 +96,7 @@ const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "
   current_version AS "currentVersion", owner, project_id AS "projectId", task_id AS "taskId", source,
   created_at AS "createdAt"`;
 const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, created_at AS "createdAt"`;
-const SHARE_COLS = `id, site_id AS "siteId", token, label, access_code_hash AS "accessCodeHash", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
+const SHARE_COLS = `id, site_id AS "siteId", token, label, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
 const AUDIT_COLS = `id, at, action, subject_type AS "subjectType", subject_id AS "subjectId", detail`;
 
@@ -306,9 +308,17 @@ export class PgStore {
   // --- shares ------------------------------------------------------------
   async createShare(share) {
     const { rows } = await this.pool.query(
-      `INSERT INTO pages_shares (id, site_id, token, label, access_code_hash, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${SHARE_COLS}`,
-      [share.id, share.siteId, share.token, share.label || '', share.accessCodeHash || '', share.expiresAt || null],
+      `INSERT INTO pages_shares (id, site_id, token, label, access_code_hash, max_views, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${SHARE_COLS}`,
+      [
+        share.id,
+        share.siteId,
+        share.token,
+        share.label || '',
+        share.accessCodeHash || '',
+        share.maxViews === undefined || share.maxViews === null ? null : Number(share.maxViews),
+        share.expiresAt || null,
+      ],
     );
     return rows[0];
   }
@@ -342,6 +352,7 @@ export class PgStore {
       label: 'label',
       expiresAt: 'expires_at',
       accessCodeHash: 'access_code_hash',
+      maxViews: 'max_views',
     };
     const sets = [];
     const params = [];
@@ -384,10 +395,13 @@ export class PgStore {
   }
 
   async recordView(shareId) {
-    await this.pool.query(
-      `UPDATE pages_shares SET view_count = view_count + 1, last_viewed_at = now() WHERE id = $1`,
+    const updated = await this.pool.query(
+      `UPDATE pages_shares
+       SET view_count = view_count + 1, last_viewed_at = now()
+       WHERE id = $1 AND (max_views IS NULL OR view_count < max_views)`,
       [shareId],
     );
+    if (!updated.rowCount) return false;
     await this.pool.query(
       `INSERT INTO pages_share_daily_views (share_id, day, views)
        VALUES ($1, CURRENT_DATE, 1)
@@ -395,17 +409,104 @@ export class PgStore {
        SET views = pages_share_daily_views.views + 1`,
       [shareId],
     );
+    return true;
   }
 
-  async getDailyViews(sinceDay) {
+  async getDailyViews(sinceDay, siteId = null) {
     const { rows } = await this.pool.query(
-      `SELECT to_char(day, 'YYYY-MM-DD') AS day, SUM(views)::text AS views
-       FROM pages_share_daily_views
-       WHERE day >= $1::date
-       GROUP BY day ORDER BY day ASC`,
-      [sinceDay],
+      `SELECT to_char(d.day, 'YYYY-MM-DD') AS day, SUM(d.views)::text AS views
+       FROM pages_share_daily_views d
+       JOIN pages_shares sh ON sh.id = d.share_id
+       WHERE d.day >= $1::date
+         AND ($2::text IS NULL OR sh.site_id = $2)
+       GROUP BY d.day ORDER BY d.day ASC`,
+      [sinceDay, siteId || null],
     );
     return rows.map((r) => ({ day: r.day, views: Number(r.views || 0) }));
+  }
+
+  async getSiteDailyViews(sinceDay, limit = 20) {
+    const { rows } = await this.pool.query(
+      `SELECT s.id AS "siteId", s.name, s.owner,
+              s.project_id AS "projectId", s.task_id AS "taskId", s.source,
+              SUM(d.views)::int AS views,
+              COUNT(DISTINCT d.share_id)::int AS shares
+       FROM pages_share_daily_views d
+       JOIN pages_shares sh ON sh.id = d.share_id
+       JOIN pages_sites s ON s.id = sh.site_id
+       WHERE d.day >= $1::date
+       GROUP BY s.id, s.name, s.owner, s.project_id, s.task_id, s.source
+       ORDER BY views DESC, s.id ASC
+       LIMIT $2`,
+      [sinceDay, limit],
+    );
+    return rows.map((r) => ({ ...r, views: Number(r.views || 0), shares: Number(r.shares || 0) }));
+  }
+
+  async getShareDailyViews(sinceDay, { siteId = null, limit = 20 } = {}) {
+    const { rows } = await this.pool.query(
+      `SELECT sh.id AS "shareId", sh.site_id AS "siteId", sh.label,
+              sh.view_count AS "viewCount", s.name AS "siteName",
+              SUM(d.views)::int AS views
+       FROM pages_share_daily_views d
+       JOIN pages_shares sh ON sh.id = d.share_id
+       JOIN pages_sites s ON s.id = sh.site_id
+       WHERE d.day >= $1::date
+         AND ($2::text IS NULL OR sh.site_id = $2)
+       GROUP BY sh.id, sh.site_id, sh.label, sh.view_count, s.name
+       ORDER BY views DESC, sh.id ASC
+       LIMIT $3`,
+      [sinceDay, siteId || null, limit],
+    );
+    return rows.map((r) => ({ ...r, viewCount: Number(r.viewCount || 0), views: Number(r.views || 0) }));
+  }
+
+  async listAllShares({
+    status = null,
+    siteId = null,
+    owner = null,
+    projectId = null,
+    taskId = null,
+    source = null,
+    limit = 50,
+    offset = 0,
+  } = {}) {
+    const where = [];
+    const params = [];
+    const add = (clause, value) => {
+      params.push(value);
+      where.push(clause.replace('?', `$${params.length}`));
+    };
+    if (status === 'active') where.push("sh.revoked_at IS NULL AND (sh.expires_at IS NULL OR sh.expires_at > now())");
+    if (status === 'expired') where.push('sh.revoked_at IS NULL AND sh.expires_at IS NOT NULL AND sh.expires_at <= now()');
+    if (status === 'revoked') where.push('sh.revoked_at IS NOT NULL');
+    if (siteId) add('sh.site_id = ?', siteId);
+    if (owner) add('s.owner = ?', owner);
+    if (projectId) add('s.project_id = ?', projectId);
+    if (taskId) add('s.task_id = ?', taskId);
+    if (source) add('s.source = ?', source);
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const countQ = await this.pool.query(
+      `SELECT COUNT(*)::int AS total FROM pages_shares sh JOIN pages_sites s ON s.id = sh.site_id ${whereSql}`,
+      params,
+    );
+    const limitPos = params.length + 1;
+    const offsetPos = params.length + 2;
+    const { rows } = await this.pool.query(
+      `SELECT sh.id, sh.site_id AS "siteId", sh.token, sh.label,
+              sh.access_code_hash AS "accessCodeHash", sh.max_views AS "maxViews",
+              sh.expires_at AS "expiresAt", sh.revoked_at AS "revokedAt",
+              sh.created_at AS "createdAt", sh.view_count AS "viewCount",
+              sh.last_viewed_at AS "lastViewedAt",
+              s.name AS "siteName", s.owner AS "siteOwner",
+              s.project_id AS "siteProjectId", s.task_id AS "siteTaskId", s.source AS "siteSource"
+       FROM pages_shares sh JOIN pages_sites s ON s.id = sh.site_id
+       ${whereSql}
+       ORDER BY sh.created_at DESC, sh.id DESC
+       LIMIT $${limitPos} OFFSET $${offsetPos}`,
+      [...params, limit, offset],
+    );
+    return { rows, total: Number(countQ.rows[0].total || 0) };
   }
 
   // --- reports -----------------------------------------------------------

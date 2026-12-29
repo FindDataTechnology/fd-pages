@@ -55,13 +55,14 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
     return data;
   }
 
-  function siteQuery({ name, spa, ttlHours, label, accessCode, owner, projectId, taskId, source } = {}) {
+  function siteQuery({ name, spa, ttlHours, label, accessCode, maxViews, owner, projectId, taskId, source } = {}) {
     return buildQuery({
       name,
       spa: spa ? '1' : undefined,
       ttl_hours: ttlHours,
       label,
       access_code: accessCode,
+      max_views: maxViews,
       owner,
       project_id: projectId,
       task_id: taskId,
@@ -139,11 +140,12 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    createShare(siteId, { ttlHours, label, accessCode } = {}) {
+    createShare(siteId, { ttlHours, label, accessCode, maxViews } = {}) {
       const body = {};
       if (ttlHours !== undefined) body.ttl_hours = ttlHours;
       if (label !== undefined) body.label = label;
       if (accessCode !== undefined) body.access_code = accessCode;
+      if (maxViews !== undefined) body.max_views = maxViews;
       return request(`/v1/sites/${encodeURIComponent(siteId)}/shares`, {
         method: 'POST',
         body: JSON.stringify(body),
@@ -156,6 +158,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       if (patch.ttlHours !== undefined) body.ttl_hours = patch.ttlHours;
       if (patch.label !== undefined) body.label = patch.label;
       if (patch.accessCode !== undefined) body.access_code = patch.accessCode;
+      if (patch.maxViews !== undefined) body.max_views = patch.maxViews;
       return request(
         `/v1/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(shareId)}`,
         {
@@ -166,14 +169,35 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       );
     },
 
+    listShares({ status, siteId, owner, projectId, taskId, source, limit, offset } = {}) {
+      return request(`/v1/shares${buildQuery({
+        status,
+        site_id: siteId,
+        owner,
+        project_id: projectId,
+        task_id: taskId,
+        source,
+        limit,
+        offset,
+      })}`);
+    },
+
     revokeShare(siteId, shareId) {
       return request(`/v1/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(shareId)}`, {
         method: 'DELETE',
       });
     },
 
-    getDailyViews({ days } = {}) {
-      return request(`/v1/analytics/views${buildQuery({ days })}`);
+    getDailyViews({ days, siteId } = {}) {
+      return request(`/v1/analytics/views${buildQuery({ days, site_id: siteId })}`);
+    },
+
+    getSiteAnalytics({ days, limit } = {}) {
+      return request(`/v1/analytics/sites${buildQuery({ days, limit })}`);
+    },
+
+    getShareAnalytics({ days, limit, siteId } = {}) {
+      return request(`/v1/analytics/shares${buildQuery({ days, limit, site_id: siteId })}`);
     },
 
     listAudit({ limit, action, subjectId } = {}) {
