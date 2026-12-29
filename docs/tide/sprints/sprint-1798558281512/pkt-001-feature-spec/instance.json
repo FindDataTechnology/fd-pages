@@ -1,0 +1,199 @@
+{
+  "schema": "object-instance/1",
+  "envelope": "spec-envelope/1",
+  "id": "pkt-001-feature-spec",
+  "title": "行为规格文档",
+  "version": "0.1.0",
+  "status": "review",
+  "owner": "tide",
+  "objectType": "document",
+  "kind": "bdd-scenarios",
+  "template": {
+    "id": "doc-bdd-scenarios",
+    "version": "1.0.0",
+    "digest": "sha256:fe11e1a37db1738946655e4bb529c62d55440ccee1bee48cfab2758c95a1bec6"
+  },
+  "blocks": {
+    "summary": "作为站点所有者（r-owner），在完成 DNS 与边缘转发配置后，通过 API/CLI/管理台一键执行自定义域名激活自检，对 DNS A、DNS CNAME、边缘 HTTPS 证书与 Host 路由做四重探测，并把结果如实持久化为域名的 TLS 激活状态（active 或 edge_activation_required），避免把“已创建/已通过 TXT 验证的域名”误当成“公网 HTTPS 已激活”，失败时明确阻塞项。",
+    "scenarios": [
+      {
+        "id": "SCN-A1-DNS-NOT-POINTED",
+        "title": "TXT 已验证但 DNS 未指向平台入口且边缘未就绪时自检如实报告阻塞",
+        "given": [
+          "站点已发布并绑定自定义域名，且 TXT 归属验证已通过（域名 status=active、tls.status=edge_activation_required）",
+          "该主机名的 DNS 没有指向平台入口（无 A 记录或 A 记录不属于平台入口地址，也没有指向 PAGES_CUSTOM_DOMAIN_CNAME_TARGET 的 CNAME）",
+          "公网 443 未为该 Host 提供有效证书，也未返回平台自定义域名路由响应"
+        ],
+        "when": [
+          "调用域名激活自检接口 POST /v1/sites/{siteId}/domains/{domainId}/check（或 CLI、管理台“激活自检”按钮）"
+        ],
+        "then": [
+          "返回 200 与结构化 checks.dnsA、checks.dnsCname、checks.httpsCertificate、checks.httpsHost，每项含 ok=false 与具体原因（如 dns_a_missing、dns_cname_missing、tls_connect_failed、https_host_unreachable）",
+          "顶层 ok=false，blockers 列出全部失败项，tlsStatus 保持 edge_activation_required",
+          "域名视图的 tls.status 仍为 edge_activation_required，携带 checkedAt 与阻塞项说明，绝不出现 active",
+          "不写 site.domain.activated 事件或 Webhook，不修改站点当前版本、版本列表、文件内容或发布状态"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A1-HTTPS-NOT-READY",
+        "title": "DNS 已指向平台入口但边缘证书或 Host 路由未生效时自检只阻塞 HTTPS 项",
+        "given": [
+          "TXT 已验证域名的 DNS A 记录或 CNAME 已正确指向平台入口",
+          "边缘尚未为该 Host 配置有效证书（握手失败、证书不受信任、已过期或 SAN 不覆盖主机名），或 https://hostname/ 返回的不是平台自定义域名路由响应"
+        ],
+        "when": [
+          "调用域名激活自检接口"
+        ],
+        "then": [
+          "checks.dnsA 与 checks.dnsCname 为 ok=true",
+          "checks.httpsCertificate 与/或 checks.httpsHost 为 ok=false 并给出原因（tls_connect_failed、certificate_invalid、certificate_expired、certificate_hostname_mismatch、https_host_route_mismatch 等）",
+          "顶层 ok=false，blockers 只包含失败的 HTTPS 检查项，tlsStatus 仍为 edge_activation_required",
+          "不写 site.domain.activated，域名不会被标记为 active，站点内容与发布状态保持不变"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A2-ACTIVATE-AND-EVENT",
+        "title": "DNS、证书与 Host 路由全部通过时激活域名并只写一次激活事件",
+        "given": [
+          "TXT 已验证域名的 DNS A 记录或 CNAME 指向平台入口",
+          "平台边缘为该 Host 提供有效且覆盖主机名的 HTTPS 证书，且 https://hostname/ 返回平台自定义域名路由响应",
+          "已配置订阅 site.domain.activated 的 Webhook"
+        ],
+        "when": [
+          "调用域名激活自检接口（或 CLI fd-pages domain check、管理台“激活自检”按钮）"
+        ],
+        "then": [
+          "返回 ok=true，四项检查均 ok=true，tlsStatus=active",
+          "域名持久化 tlsStatus=active，域名视图包含 tls.checkedAt 与探测摘要（四项检查结果、blockers 为空）",
+          "写入 Webhook 事件 site.domain.activated（含 siteId 与域名视图），并记录审计 site.domain.check",
+          "CLI fd-pages domain check <siteId> <domainId> --json 输出 ok=true 与 tlsStatus=active，管理台站点详情同步显示 active",
+          "站点当前版本、版本列表与文件内容保持不变"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-A2-IDEMPOTENT-RECHECK",
+        "title": "已激活域名重复自检幂等且不重复发激活事件",
+        "given": [
+          "域名已通过激活自检且 tlsStatus=active，已存在一条 site.domain.activated Webhook 投递记录"
+        ],
+        "when": [
+          "在探测条件保持通过的情况下再次执行域名激活自检"
+        ],
+        "then": [
+          "返回 ok=true、tlsStatus=active、activated=false（不发生状态翻转）",
+          "tls.checkedAt 刷新为本次检查时间，探测摘要更新为最新结果",
+          "不新增 site.domain.activated 事件或 Webhook 投递（计数保持为 1），域名与站点其他状态不变"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-UNVERIFIED-DOMAIN-REJECTED",
+        "title": "未通过 TXT 归属验证的域名拒绝激活自检",
+        "given": [
+          "站点已绑定自定义域名但尚未通过 TXT 归属验证（域名 status=pending、tls.status=pending_domain_verification）"
+        ],
+        "when": [
+          "调用域名激活自检接口"
+        ],
+        "then": [
+          "返回 409 domain_not_verified，不发起公网探测且不采纳任何激活结果",
+          "域名保持 pending 与 tls.status=pending_domain_verification，不写 site.domain.activated 事件"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-DIRECT-A-APEX",
+        "title": "apex 主机名用 A 记录直连平台入口时 dnsCname 视为通过",
+        "given": [
+          "TXT 已验证域名是没有 CNAME 记录的 apex 主机名，其 A 记录直接解析到平台入口 IP",
+          "边缘证书与 Host 路由已生效"
+        ],
+        "when": [
+          "调用域名激活自检接口"
+        ],
+        "then": [
+          "checks.dnsA ok=true 且 records 命中平台入口地址",
+          "checks.dnsCname ok=true 且 reason=a_record_direct，说明通过 A 记录直连平台入口",
+          "HTTPS 检查通过后顶层 ok=true、tlsStatus=active 并写 site.domain.activated"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-REGRESSION-DEMOTE",
+        "title": "已激活域名的证书或 Host 路由失效后自检如实回落状态",
+        "given": [
+          "域名已通过激活自检且 tlsStatus=active"
+        ],
+        "when": [
+          "边缘证书失效（过期、主机名不匹配或握手失败）或 Host 路由不再返回平台响应后再次执行自检"
+        ],
+        "then": [
+          "返回 ok=false，blockers 指出失败项（如 httpsCertificate），tlsStatus 回落并持久化为 edge_activation_required（含 checkedAt 与阻塞说明）",
+          "本次不写 site.domain.activated；域名详情与管理台如实显示 edge_activation_required",
+          "修复探测条件后再次自检通过会重新置为 active，并只追加一次 site.domain.activated"
+        ],
+        "status": "planned"
+      },
+      {
+        "id": "SCN-AUTH-SCOPE",
+        "title": "激活自检遵守认证、作用域与 owner 边界",
+        "given": [
+          "站点 A 属于 owner alpha、站点 B 属于 owner beta，存在 alpha 的 sites:write 令牌与 sites:read 只读令牌，以及无令牌请求"
+        ],
+        "when": [
+          "分别调用域名激活自检接口"
+        ],
+        "then": [
+          "alpha 的 sites:write 令牌对站点 A 返回 200 与检查结果",
+          "alpha 令牌访问站点 B 返回 404 site_not_found；只读令牌返回 403 forbidden；无令牌返回 401 unauthorized",
+          "权限失败不改变任何域名状态，也不触发探测或事件"
+        ],
+        "status": "planned"
+      }
+    ],
+    "edgeCases": [
+      "DNS 查询超时或 SERVFAIL 返回 dns_lookup_failed，不视为通过",
+      "平台入口 CNAME 目标本身无法解析出 A 记录时返回 platform_target_unresolved 并阻塞激活",
+      "证书链不受信任、已过期、尚未生效或 SAN/CN 不覆盖主机名分别返回 certificate_invalid、certificate_expired、certificate_not_yet_valid、certificate_hostname_mismatch",
+      "HTTPS Host 响应缺少平台自定义域名路由标识（被其他服务器或停放页接管）判为 https_host_route_mismatch，状态码为 5xx 判为 https_host_http_error",
+      "多 A 记录中混入非平台入口地址时 dnsA 不通过，避免部分流量未到平台却被标为 active",
+      "同一域名并发触发自检时只有一次非 active 到 active 的状态翻转会发 site.domain.activated",
+      "自检只读取探测结果并更新域名 TLS 激活字段与检查时间，不触碰站点版本、文件或发布流程",
+      "公网边缘多入口 VIP 场景可用 PAGES_CUSTOM_DOMAIN_EDGE_IPS 固定平台入口期望地址列表，未配置时解析 PAGES_CUSTOM_DOMAIN_CNAME_TARGET 的 A 记录"
+    ],
+    "openQuestions": [
+      "生产环境边缘反向代理（SafeLine → Caddy）是否会原样透传平台返回的 X-FD-Pages-Edge: custom-domain 响应头；若边缘改写该响应头，需要同步调整 httpsHost 的平台路由判定依据"
+    ]
+  },
+  "refs": [
+    {
+      "id": "product-blueprint",
+      "path": "../../../../../product-blueprints/fd-pages.yaml"
+    },
+    {
+      "id": "custom-domains-doc",
+      "path": "../../../../CUSTOM_DOMAINS.md"
+    },
+    {
+      "id": "app-source",
+      "path": "../../../../../src/app.js"
+    },
+    {
+      "id": "webhooks-source",
+      "path": "../../../../../src/webhooks.js"
+    },
+    {
+      "id": "cli-source",
+      "path": "../../../../../bin/fd-pages.js"
+    }
+  ],
+  "changelog": [
+    {
+      "version": "0.1.0",
+      "change": "由模板 doc-bdd-scenarios@1.0.0 初始化并补全行为场景（specify 阶段）"
+    }
+  ]
+}

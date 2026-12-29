@@ -140,8 +140,14 @@ CREATE TABLE IF NOT EXISTS pages_site_domains (
   status TEXT NOT NULL DEFAULT 'pending',
   verified_at TIMESTAMPTZ,
   last_checked_at TIMESTAMPTZ,
+  tls_status TEXT NOT NULL DEFAULT '',
+  tls_checked_at TIMESTAMPTZ,
+  tls_summary JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE pages_site_domains ADD COLUMN IF NOT EXISTS tls_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE pages_site_domains ADD COLUMN IF NOT EXISTS tls_checked_at TIMESTAMPTZ;
+ALTER TABLE pages_site_domains ADD COLUMN IF NOT EXISTS tls_summary JSONB;
 CREATE INDEX IF NOT EXISTS pages_site_domains_site_idx ON pages_site_domains (site_id);
 
 CREATE TABLE IF NOT EXISTS pages_share_daily_views (
@@ -277,7 +283,7 @@ const AUDIT_COLS = `id, at, action, subject_type AS "subjectType", subject_id AS
 const WEBHOOK_COLS = `id, url, description, events, secret, enabled, site_ids AS "siteIds", created_at AS "createdAt", updated_at AS "updatedAt"`;
 const WEBHOOK_DELIVERY_COLS = `id, webhook_id AS "webhookId", event, payload, status, attempts, last_status_code AS "lastStatusCode", last_error AS "lastError", next_attempt_at AS "nextAttemptAt", created_at AS "createdAt", updated_at AS "updatedAt", delivered_at AS "deliveredAt"`;
 const API_TOKEN_COLS = `id, name, owner, token_hint AS "tokenHint", scopes, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
-const DOMAIN_COLS = `id, site_id AS "siteId", hostname, verification_token AS "verificationToken", status, verified_at AS "verifiedAt", last_checked_at AS "lastCheckedAt", created_at AS "createdAt"`;
+const DOMAIN_COLS = `id, site_id AS "siteId", hostname, verification_token AS "verificationToken", status, verified_at AS "verifiedAt", last_checked_at AS "lastCheckedAt", tls_status AS "tlsStatus", tls_checked_at AS "tlsCheckedAt", tls_summary AS "tlsSummary", created_at AS "createdAt"`;
 const OWNER_QUOTA_COLS = `owner, max_sites AS "maxSites", max_total_bytes AS "maxTotalBytes", max_shares AS "maxShares", updated_at AS "updatedAt"`;
 
 const USAGE_BYTES_SQL = `(
@@ -686,6 +692,35 @@ export class PgStore {
       [siteId, domainId],
     );
     return rows[0] || null;
+  }
+
+  async recordSiteDomainCheck(siteId, domainId, { tlsStatus, checkedAt, summary } = {}) {
+    const when = checkedAt ? new Date(checkedAt) : new Date();
+    const { rows } = await this.pool.query(
+      `WITH prev AS (
+         SELECT id, tls_status AS "previousTlsStatus"
+         FROM pages_site_domains
+         WHERE site_id = $1 AND id = $2
+         FOR UPDATE
+       )
+       UPDATE pages_site_domains d
+       SET tls_status = $3,
+           tls_checked_at = $4,
+           tls_summary = $5::jsonb,
+           last_checked_at = $4
+       FROM prev
+       WHERE d.id = prev.id
+       RETURNING d.id, d.site_id AS "siteId", d.hostname, d.verification_token AS "verificationToken",
+         d.status, d.verified_at AS "verifiedAt", d.last_checked_at AS "lastCheckedAt",
+         d.tls_status AS "tlsStatus", d.tls_checked_at AS "tlsCheckedAt", d.tls_summary AS "tlsSummary",
+         d.created_at AS "createdAt", prev."previousTlsStatus" AS "previousTlsStatus"`,
+      [siteId, domainId, tlsStatus, when, JSON.stringify(summary ?? null)],
+    );
+    const row = rows[0];
+    if (!row) return null;
+    const previousTlsStatus = row.previousTlsStatus || '';
+    delete row.previousTlsStatus;
+    return { domain: row, previousTlsStatus };
   }
 
   async deleteSiteDomain(siteId, domainId) {

@@ -305,12 +305,12 @@ test('share batch set_access, share.updated webhooks, audits, share CSV export a
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
   assert.equal(meta.version, '0.16.0');
-  assert.equal(meta.capabilities.length, 64);
+  assert.equal(meta.capabilities.length, 65);
   for (const cap of ['shares.pinned_version', 'shares.ip_allowlist', 'shares.batch_access', 'shares.export_csv']) {
     assert.ok(meta.capabilities.includes(cap), `missing capability ${cap}`);
   }
   assert.equal(meta.limits.maxAllowedCidrs, 20);
-  assert.equal(meta.webhookEvents.length, 15);
+  assert.equal(meta.webhookEvents.length, 16);
   assert.ok(meta.webhookEvents.includes('share.updated'));
 
   await root.createWebhook({ url: webhookUrl, description: 'share-updated', events: ['share.updated'] });

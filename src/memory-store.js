@@ -404,6 +404,9 @@ export class MemoryStore {
       status: 'pending',
       verifiedAt: null,
       lastCheckedAt: null,
+      tlsStatus: '',
+      tlsCheckedAt: null,
+      tlsSummary: null,
       createdAt: new Date(),
     };
     this.siteDomains.set(record.id, record);
@@ -459,6 +462,18 @@ export class MemoryStore {
     if (!row || row.siteId !== siteId) return null;
     row.lastCheckedAt = new Date();
     return { ...row };
+  }
+
+  async recordSiteDomainCheck(siteId, domainId, { tlsStatus, checkedAt, summary } = {}) {
+    const row = this.siteDomains.get(domainId);
+    if (!row || row.siteId !== siteId) return null;
+    const previousTlsStatus = row.tlsStatus || '';
+    const when = checkedAt ? new Date(checkedAt) : new Date();
+    row.tlsStatus = tlsStatus;
+    row.tlsCheckedAt = when;
+    row.tlsSummary = summary ?? null;
+    row.lastCheckedAt = when;
+    return { domain: { ...row }, previousTlsStatus };
   }
 
   async deleteSiteDomain(siteId, domainId) {

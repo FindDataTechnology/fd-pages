@@ -1180,6 +1180,7 @@ test('PgStore v0.16: legacy schema migration, domains, scan fields and owner tok
       'pages_sites.allow_index', 'pages_sites.scan_status', 'pages_sites.scan_findings', 'pages_sites.scan_at',
       'pages_site_versions.scan_status', 'pages_site_versions.scan_findings', 'pages_site_versions.scan_at',
       'pages_api_tokens.owner', 'pages_site_domains.hostname', 'pages_site_domains.verification_token',
+      'pages_site_domains.tls_status', 'pages_site_domains.tls_checked_at', 'pages_site_domains.tls_summary',
     ]) {
       assert.ok(colNames.has(name), `missing migrated column ${name}`);
     }
@@ -1246,6 +1247,43 @@ test('PgStore v0.16: legacy schema migration, domains, scan fields and owner tok
     assert.equal(verified.status, 'active');
     assert.ok(verified.verifiedAt instanceof Date);
     assert.equal((await store.getActiveSiteDomainByHostname('shop.example.test')).id, 'dom_v16a1');
+
+    // v0.16 domain TLS activation self-check persistence.
+    const checkedAt = new Date();
+    const blockedSummary = {
+      ok: false,
+      checks: { dnsA: { ok: false, reason: 'dns_a_missing' }, httpsHost: { ok: false, reason: 'https_host_unreachable' } },
+      blockers: ['dnsA', 'httpsHost'],
+      checkedAt: checkedAt.toISOString(),
+    };
+    const firstCheck = await store.recordSiteDomainCheck(site.id, domain.id, {
+      tlsStatus: 'edge_activation_required',
+      checkedAt,
+      summary: blockedSummary,
+    });
+    assert.equal(firstCheck.previousTlsStatus, '');
+    assert.equal(firstCheck.domain.tlsStatus, 'edge_activation_required');
+    assert.ok(firstCheck.domain.tlsCheckedAt instanceof Date);
+    assert.deepEqual(firstCheck.domain.tlsSummary, blockedSummary);
+    assert.ok(firstCheck.domain.lastCheckedAt instanceof Date);
+    assert.equal(await store.recordSiteDomainCheck(site.id, 'dom_missing', { tlsStatus: 'active', checkedAt, summary: blockedSummary }), null);
+    const activeSummary = { ...blockedSummary, ok: true, blockers: [], checkedAt: checkedAt.toISOString() };
+    const secondCheck = await store.recordSiteDomainCheck(site.id, domain.id, {
+      tlsStatus: 'active',
+      checkedAt,
+      summary: activeSummary,
+    });
+    assert.equal(secondCheck.previousTlsStatus, 'edge_activation_required');
+    assert.equal(secondCheck.domain.tlsStatus, 'active');
+    const thirdCheck = await store.recordSiteDomainCheck(site.id, domain.id, {
+      tlsStatus: 'active',
+      checkedAt,
+      summary: activeSummary,
+    });
+    assert.equal(thirdCheck.previousTlsStatus, 'active');
+    const reloadedDomain = await store.getSiteDomain(site.id, domain.id);
+    assert.equal(reloadedDomain.tlsStatus, 'active');
+    assert.deepEqual(reloadedDomain.tlsSummary, activeSummary);
 
     const site2 = await store.createSite({
       id: 'sit_v16b',
