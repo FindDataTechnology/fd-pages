@@ -2674,7 +2674,10 @@ export function createApp({ store, config, logger = console, dnsResolver = dns, 
           maxDomainsPerSite: config.maxDomainsPerSite,
           customDomainCnameTarget: config.customDomainCnameTarget,
           scanMode: config.scanMode,
+          scanMaxFiles: config.scanMaxFiles,
+          scanMaxFileBytes: config.scanMaxFileBytes,
           base64UploadMaxBytes: config.base64UploadMaxBytes,
+          gitFetchTimeoutMs: config.gitFetchTimeoutMs,
         },
       });
     }

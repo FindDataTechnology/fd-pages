@@ -84,6 +84,10 @@ test('v0.16 custom domains: add, verify via DNS TXT, host routing, robots/noinde
   assert.equal(meta.json.webhookEvents.includes('site.domain.created'), true);
   assert.equal(meta.json.webhookEvents.includes('site.domain.verified'), true);
   assert.equal(meta.json.webhookEvents.includes('site.domain.deleted'), true);
+  assert.equal(meta.json.limits.maxDomainsPerSite, 1);
+  assert.equal(meta.json.limits.scanMaxFiles, 500);
+  assert.equal(meta.json.limits.scanMaxFileBytes, 1048576);
+  assert.equal(meta.json.limits.gitFetchTimeoutMs, 30000);
 
   const up = await api(baseUrl, '/v1/sites?name=shop&allow_index=1', {
     method: 'POST',
