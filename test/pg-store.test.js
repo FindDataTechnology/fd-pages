@@ -8,7 +8,7 @@ const url = process.env.TEST_DATABASE_URL;
 test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async () => {
   const store = new PgStore(url);
   await store.init();
-  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
+  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
   await store.init();
   try {
     assert.equal(await store.health(), true);
@@ -663,7 +663,7 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     // v0.2 -> v0.5 schema migration: an existing v0.2 database (no
     // current_version / access_code_hash / max_views / slug / versions / daily
     // views) migrates in place and keeps legacy rows readable with currentVersion=0.
-    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
+    await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
     await store.pool.query(`
       CREATE TABLE pages_sites (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -821,6 +821,44 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
       assert.equal(deletedAnalytics.paths, 2);
       assert.equal(deletedAnalytics.referrers, 2);
       assert.equal(deletedAnalytics.visitors, 2);
+      assert.equal(deletedAnalytics.downloads, 1);
+
+      // v0.15: max_downloads, daily downloads, scheduled activation columns and deploy token rotation.
+      const legacyCapped = await migrated.updateShare('sit_legacy_v2', 'sh_legacy_v2', { maxDownloads: 2 });
+      assert.equal(legacyCapped.maxDownloads, 2);
+      assert.equal(await migrated.recordDownload('sh_legacy_v2'), 2);
+      assert.equal(await migrated.recordDownload('sh_legacy_v2'), false);
+      assert.equal(await migrated.recordDownload('sh_missing'), null);
+      assert.deepEqual(await migrated.getDailyDownloads(today, 'sit_legacy_v2', 'sh_legacy_v2'), [{ day: today, downloads: 1 }]);
+      const legacyDeletedDl = await migrated.deleteAnalyticsBefore('2999-01-01');
+      assert.equal(legacyDeletedDl.downloads, 1);
+      assert.deepEqual(await migrated.getDailyDownloads(today, 'sit_legacy_v2', 'sh_legacy_v2'), []);
+      const legacyDueAt = new Date(Date.now() + 3600_000);
+      const legacyScheduledSite = await migrated.scheduleVersionActivation('sit_legacy_v2', { version: 1, activateAt: legacyDueAt });
+      assert.equal(legacyScheduledSite.scheduledVersion, 1);
+      assert.equal(legacyScheduledSite.scheduledActivateAt.getTime(), legacyDueAt.getTime());
+      const legacyDueList = await migrated.listDueScheduledActivations(new Date(Date.now() + 7200_000));
+      assert.ok(legacyDueList.some((row) => row.id === 'sit_legacy_v2' && row.scheduledVersion === 1));
+      assert.equal(await migrated.applyScheduledActivation('sit_legacy_v2', {
+        version: 2, activateAt: legacyDueAt, sha256: 'f'.repeat(64), fileCount: 1, totalBytes: 1, spa: null,
+      }), null);
+      const legacyActivated = await migrated.applyScheduledActivation('sit_legacy_v2', {
+        version: 1, activateAt: legacyDueAt, sha256: legacySite.sha256, fileCount: legacySite.fileCount, totalBytes: legacySite.totalBytes, spa: null,
+      });
+      assert.equal(legacyActivated.currentVersion, 1);
+      assert.equal(legacyActivated.scheduledVersion, null);
+      assert.equal(legacyActivated.scheduledActivateAt, null);
+      assert.equal(await migrated.applyScheduledActivation('sit_legacy_v2', {
+        version: 1, activateAt: legacyDueAt, sha256: legacySite.sha256, fileCount: legacySite.fileCount, totalBytes: legacySite.totalBytes, spa: null,
+      }), null);
+      const legacyTok2 = await migrated.createDeployToken({
+        id: 'dpt_test_v8', siteId: 'sit_legacy_v2', tokenHash: 'i'.repeat(64), tokenHint: 'oldhint', label: 'ci2', expiresAt: null,
+      });
+      assert.equal(legacyTok2.tokenHint, 'oldhint');
+      const legacyRotated = await migrated.rotateDeployToken('sit_legacy_v2', 'dpt_test_v8', { tokenHash: 'j'.repeat(64), tokenHint: 'newhint' });
+      assert.equal(legacyRotated.tokenHint, 'newhint');
+      assert.equal(await migrated.getDeployTokenByHash('i'.repeat(64)), null);
+      assert.equal((await migrated.getDeployTokenByHash('j'.repeat(64))).id, 'dpt_test_v8');
       assert.equal(await migrated.getUniqueVisitors(today, { shareId: 'sh_legacy_v2' }), 0);
       assert.deepEqual(await migrated.getAnalyticsPaths(today, { siteId: 'sit_legacy_v2' }), []);
 
@@ -1008,6 +1046,113 @@ test('PgStore CRUD against a real PostgreSQL database', { skip: !url }, async ()
     } finally {
       await migrated.close();
     }
+  } finally {
+    await store.close();
+  }
+});
+test('PgStore v0.15: max downloads, daily downloads, scheduled activation and token rotation', { skip: !url }, async () => {
+  const store = new PgStore(url);
+  await store.init();
+  await store.pool.query('DROP TABLE IF EXISTS pages_audit_log, pages_reports, pages_deploy_tokens, pages_share_daily_downloads, pages_share_daily_visitors, pages_share_referrer_daily_views, pages_share_path_daily_views, pages_share_daily_views, pages_shares, pages_site_versions, pages_sites, pages_webhook_deliveries, pages_webhooks, pages_api_tokens, pages_owner_quotas CASCADE');
+  await store.init();
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const site = await store.createSite({
+      id: 'sit_v15', name: 'pg-v15', sha256: 'a'.repeat(64), fileCount: 1, totalBytes: 100, spa: false,
+    });
+    assert.equal(site.scheduledVersion, null);
+    assert.equal(site.scheduledActivateAt, null);
+    await store.createSiteVersion({
+      id: 'ver_v15_1', siteId: 'sit_v15', version: 1, sha256: 'a'.repeat(64), fileCount: 1, totalBytes: 100, note: '', spa: false,
+    });
+    await store.createSiteVersion({
+      id: 'ver_v15_2', siteId: 'sit_v15', version: 2, sha256: 'b'.repeat(64), fileCount: 2, totalBytes: 200, note: 'next', spa: true,
+    });
+    const capped = await store.createShare({
+      id: 'sh_v15_cap', siteId: 'sit_v15', token: 'tok_v15_cap_abcdefghijkl', label: 'capped',
+      allowDownload: true, maxDownloads: 2,
+    });
+    assert.equal(capped.maxDownloads, 2);
+    assert.equal(capped.allowDownload, true);
+    assert.equal(await store.recordDownload('sh_v15_cap'), 1);
+    assert.equal(await store.recordDownload('sh_v15_cap'), 2);
+    assert.equal(await store.recordDownload('sh_v15_cap'), false);
+    assert.equal(await store.recordDownload('sh_missing'), null);
+    assert.equal(Number((await store.getShare('sit_v15', 'sh_v15_cap')).downloadCount), 2);
+    assert.deepEqual(await store.getDailyDownloads(today, 'sit_v15', 'sh_v15_cap'), [{ day: today, downloads: 2 }]);
+    assert.deepEqual(await store.getDailyDownloads(today), [{ day: today, downloads: 2 }]);
+    const uncapped = await store.createShare({
+      id: 'sh_v15_open', siteId: 'sit_v15', token: 'tok_v15_open_abcdefghijkl', label: 'open',
+    });
+    assert.equal(uncapped.maxDownloads, null);
+    assert.equal(await store.recordDownload('sh_v15_open', '2020-01-01'), 1);
+    assert.equal(await store.recordDownload('sh_v15_open', '2020-01-01'), 2);
+    assert.deepEqual(await store.getDailyDownloads('2020-01-01', 'sit_v15', 'sh_v15_open'), [{ day: '2020-01-01', downloads: 2 }]);
+    const cleared = await store.updateShare('sit_v15', 'sh_v15_cap', { maxDownloads: null });
+    assert.equal(cleared.maxDownloads, null);
+    assert.equal(await store.recordDownload('sh_v15_cap'), 3);
+    assert.equal(Number((await store.getStats()).downloads), 5);
+    const deleted = await store.deleteAnalyticsBefore('2020-01-02');
+    assert.equal(deleted.downloads, 1);
+    assert.deepEqual(await store.getDailyDownloads('2020-01-01'), [{ day: today, downloads: 3 }]);
+    assert.deepEqual(await store.getDailyDownloads(today), [{ day: today, downloads: 3 }]);
+
+    const dueAt = new Date(Date.now() + 3600_000);
+    const scheduled = await store.scheduleVersionActivation('sit_v15', { version: 2, activateAt: dueAt });
+    assert.equal(scheduled.scheduledVersion, 2);
+    assert.equal(scheduled.scheduledActivateAt.getTime(), dueAt.getTime());
+    assert.equal((await store.cancelScheduledActivation('sit_v15')).scheduledVersion, null);
+    await store.scheduleVersionActivation('sit_v15', { version: 2, activateAt: dueAt });
+    assert.deepEqual(await store.listDueScheduledActivations(new Date(Date.now() - 1000)), []);
+    const due = await store.listDueScheduledActivations(new Date(Date.now() + 7200_000));
+    assert.equal(due.length, 1);
+    assert.equal(due[0].id, 'sit_v15');
+    assert.equal(due[0].scheduledVersion, 2);
+    assert.equal(due[0].scheduledActivateAt.getTime(), dueAt.getTime());
+    assert.equal(await store.applyScheduledActivation('sit_v15', {
+      version: 1, activateAt: dueAt, sha256: 'b'.repeat(64), fileCount: 2, totalBytes: 200, spa: true,
+    }), null);
+    assert.equal(await store.applyScheduledActivation('sit_v15', {
+      version: 2, activateAt: new Date(dueAt.getTime() + 1000), sha256: 'b'.repeat(64), fileCount: 2, totalBytes: 200, spa: true,
+    }), null);
+    const applied = await store.applyScheduledActivation('sit_v15', {
+      version: 2, activateAt: dueAt, sha256: 'b'.repeat(64), fileCount: 2, totalBytes: 200, spa: true,
+    });
+    assert.equal(applied.currentVersion, 2);
+    assert.equal(applied.sha256, 'b'.repeat(64));
+    assert.equal(applied.fileCount, 2);
+    assert.equal(Number(applied.totalBytes), 200);
+    assert.equal(applied.spa, true);
+    assert.equal(applied.scheduledVersion, null);
+    assert.equal(applied.scheduledActivateAt, null);
+    assert.deepEqual(await store.listDueScheduledActivations(new Date(Date.now() + 7200_000)), []);
+    assert.equal(await store.applyScheduledActivation('sit_v15', {
+      version: 2, activateAt: dueAt, sha256: 'b'.repeat(64), fileCount: 2, totalBytes: 200, spa: true,
+    }), null);
+
+    const dpt = await store.createDeployToken({
+      id: 'dpt_v15_rot', siteId: 'sit_v15', tokenHash: '1'.repeat(64), tokenHint: '111111', label: 'ci', expiresAt: null,
+    });
+    assert.equal(dpt.tokenHint, '111111');
+    const dpt2 = await store.createDeployToken({
+      id: 'dpt_v15_other', siteId: 'sit_v15', tokenHash: '3'.repeat(64), tokenHint: '333333', label: 'other', expiresAt: null,
+    });
+    assert.equal(dpt2.tokenHint, '333333');
+    const rotated = await store.rotateDeployToken('sit_v15', 'dpt_v15_rot', { tokenHash: '2'.repeat(64), tokenHint: '222222' });
+    assert.equal(rotated.tokenHint, '222222');
+    assert.equal(await store.getDeployTokenByHash('1'.repeat(64)), null);
+    assert.equal((await store.getDeployTokenByHash('2'.repeat(64))).id, 'dpt_v15_rot');
+    await assert.rejects(
+      () => store.rotateDeployToken('sit_v15', 'dpt_v15_rot', { tokenHash: '3'.repeat(64), tokenHint: 'dup' }),
+      (err) => err.code === 'token_taken',
+    );
+    assert.equal((await store.getDeployToken('sit_v15', 'dpt_v15_rot')).tokenHint, '222222');
+    assert.equal(await store.rotateDeployToken('sit_v15', 'dpt_missing', { tokenHash: '4'.repeat(64), tokenHint: '444444' }), null);
+    await store.revokeDeployToken('sit_v15', 'dpt_v15_rot');
+    assert.equal(await store.rotateDeployToken('sit_v15', 'dpt_v15_rot', { tokenHash: '5'.repeat(64), tokenHint: '555555' }), null);
+
+    await store.deleteSite('sit_v15');
+    assert.deepEqual(await store.getDailyDownloads(today), []);
   } finally {
     await store.close();
   }

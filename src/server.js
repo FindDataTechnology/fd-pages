@@ -36,6 +36,7 @@ async function main() {
   const app = createApp({ store, config });
   app.gc.start();
   app.webhooks.start();
+  app.schedules.start();
   const server = http.createServer(app.handler);
   server.on('error', (err) => {
     log('error', 'http server error', { error: err.message });
@@ -52,6 +53,7 @@ async function main() {
     log('info', 'shutting down', { signal });
     app.gc.stop();
     app.webhooks.stop();
+    app.schedules.stop();
     server.close(async () => {
       await store.close().catch(() => {});
       process.exit(0);

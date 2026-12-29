@@ -31,6 +31,8 @@ export function serializeSite(row) {
     spa: Boolean(row.spa),
     currentVersion: Number(row.currentVersion ?? 0),
     maxVersions: row.maxVersions === null || row.maxVersions === undefined ? null : Number(row.maxVersions),
+    scheduledVersion: row.scheduledVersion === null || row.scheduledVersion === undefined ? null : Number(row.scheduledVersion),
+    scheduledActivateAt: iso(row.scheduledActivateAt),
     owner: row.owner || '',
     projectId: row.projectId || '',
     taskId: row.taskId || '',
@@ -92,6 +94,10 @@ export function serializeShare(row, { includeToken = true } = {}) {
     bannerText: row.bannerText || '',
     allowDownload: Boolean(row.allowDownload),
     downloadCount: Number(row.downloadCount ?? 0),
+    maxDownloads: row.maxDownloads === null || row.maxDownloads === undefined ? null : Number(row.maxDownloads),
+    remainingDownloads: row.maxDownloads === null || row.maxDownloads === undefined
+      ? null
+      : Math.max(0, Number(row.maxDownloads) - Number(row.downloadCount ?? 0)),
   };
   if (includeToken) out.token = row.token;
   return out;

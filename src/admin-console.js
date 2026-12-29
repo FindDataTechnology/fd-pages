@@ -1,4 +1,4 @@
-export function adminConsoleHtml({ version = '0.14.0', publicBaseUrl = '' } = {}) {
+export function adminConsoleHtml({ version = '0.15.0', publicBaseUrl = '' } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -375,7 +375,9 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         (s.projectId ? '<div class="small muted">project: ' + esc(s.projectId) + '</div>' : '') + '</td>' +
         '<td>' + tags + '</td>' +
         '<td>' + esc(fmtBytes(s.totalBytes)) + '<div class="small muted">' + esc(s.fileCount) + ' 文件</div></td>' +
-        '<td>v' + esc(s.currentVersion) + (s.spa ? ' · SPA' : '') + '<div class="small muted">分享 ' + esc(shares) + '</div></td>' +
+        '<td>v' + esc(s.currentVersion) + (s.spa ? ' · SPA' : '') +
+          (s.scheduledVersion ? '<div class="small" style="color:var(--warn,#b45309)">定时 v' + esc(s.scheduledVersion) + ' @ ' + esc(fmtTime(s.scheduledActivateAt)) + '</div>' : '') +
+          '<div class="small muted">分享 ' + esc(shares) + '</div></td>' +
         '<td class="small muted">' + esc(fmtTime(s.createdAt)) + '</td>' +
         '<td><div class="row">' +
         '<button class="small" data-action="site-share" data-id="' + esc(s.id) + '">创建分享</button>' +
@@ -402,13 +404,20 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       if ((sh.allowedCidrs || []).length) meta.push('IP 白名单 ' + sh.allowedCidrs.length + ' 条');
       if (sh.status === 'scheduled' && sh.startsAt) meta.push('待生效 ' + fmtTime(sh.startsAt));
       if (sh.bannerText) meta.push('横幅：' + String(sh.bannerText).slice(0, 30));
-      if (sh.allowDownload) meta.push('可下载' + (sh.downloadCount ? ' ' + sh.downloadCount + ' 次' : ''));
+      if (sh.allowDownload) meta.push('可下载' + (sh.downloadCount ? ' ' + sh.downloadCount + ' 次' : '') + (sh.maxDownloads ? ' / 上限 ' + sh.maxDownloads : ''));
+      else if (sh.maxDownloads) meta.push('下载上限 ' + sh.maxDownloads + ' 次');
       return '<li>' + esc(sh.url || sh.slug || sh.token) + ' · 访问 ' + esc(sh.viewCount) + (meta.length ? ' · ' + esc(meta.join(' · ')) : '') + (sh.revokedAt ? ' · 已撤销' : '') + '</li>';
     }).join('');
     var maxVersions = data.site.maxVersions;
     var retentionText = maxVersions === null || maxVersions === undefined ? '跟随全局' : (maxVersions + ' 个');
+    var maxVersionNum = (data.versions || []).reduce(function (m, v) { return Math.max(m, Number(v.version) || 0); }, 0);
+    var scheduled = data.site.scheduledVersion !== null && data.site.scheduledVersion !== undefined;
+    var scheduleText = scheduled
+      ? ('定时发布：v' + esc(data.site.scheduledVersion) + ' @ ' + esc(fmtTime(data.site.scheduledActivateAt)) + ' <button class="small" data-action="site-unschedule" data-id="' + esc(data.site.id) + '">取消定时</button>')
+      : '未设置定时发布';
     $('site-detail').innerHTML = '<div class="card" style="margin-top:12px"><h3>站点详情 ' + esc(data.site.name) + '</h3>' +
       '<div class="small muted">ID: <code>' + esc(data.site.id) + '</code> · 状态：' + (data.site.suspended ? ('已暂停（' + esc(data.site.suspendReason || '无原因') + '）') : '正常') + ' · 版本保留：' + esc(retentionText) + ' <button class="small" data-action="site-version-limit" data-id="' + esc(data.site.id) + '" data-max="' + esc(maxVersions === null || maxVersions === undefined ? '' : maxVersions) + '">设置版本保留</button> · 规则：重定向 ' + esc((data.site.redirects || []).length) + ' 条，自定义头 ' + esc((data.site.headers || []).length) + ' 组</div>' +
+      '<div class="small muted" style="margin-top:6px">' + scheduleText + ' <button class="small" data-action="site-schedule" data-id="' + esc(data.site.id) + '" data-max-version="' + esc(maxVersionNum) + '">设置定时发布</button></div>' +
       '<h3>版本</h3><ul class="small">' + (versions || '<li>无版本记录</li>') + '</ul>' +
       '<h3>分享</h3><ul class="small">' + (shares || '<li>暂无分享</li>') + '</ul>' +
       '<button class="small" data-action="site-detail-close">关闭详情</button></div>';
@@ -435,8 +444,9 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       if ((sh.allowedCidrs || []).length) policy.push('<div class="small muted" title="' + esc(sh.allowedCidrs.join(', ')) + '">IP 白名单 ' + esc(sh.allowedCidrs.length) + ' 条</div>');
       if (sh.startsAt) policy.push('<div class="small ' + (st.text === '待生效' ? '' : 'muted') + '">定时 ' + esc(fmtTime(sh.startsAt)) + '</div>');
       if (sh.bannerText) policy.push('<div class="small muted" title="' + esc(sh.bannerText) + '">横幅：' + esc(String(sh.bannerText).slice(0, 18)) + '</div>');
-      if (sh.allowDownload) policy.push('<div class="small">可下载' + (sh.downloadCount ? ' · 已下载 ' + esc(sh.downloadCount) + ' 次' : '') + '</div>');
+      if (sh.allowDownload) policy.push('<div class="small">可下载' + (sh.downloadCount ? ' · 已下载 ' + esc(sh.downloadCount) + ' 次' : '') + (sh.maxDownloads ? ' · 上限 ' + esc(sh.maxDownloads) + ' 次' : '') + '</div>');
       else if (sh.downloadCount) policy.push('<div class="small muted">已下载 ' + esc(sh.downloadCount) + ' 次</div>');
+      if (sh.maxDownloads) policy.push('<div class="small muted">剩余下载 ' + esc(sh.remainingDownloads === null || sh.remainingDownloads === undefined ? '-' : sh.remainingDownloads) + ' 次</div>');
       var cidrsAttr = (sh.allowedCidrs || []).join(',');
       var manageable = st.text === '有效' || st.text === '待生效';
       var cloneable = st.text !== '已撤销';
@@ -451,6 +461,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         (sh.allowDownload && sh.url ? '<button class="small" data-action="copy-text" data-text="' + esc(sh.url + 'download') + '">复制下载链接</button>' : '') +
         (manageable ? '<button class="small" data-action="share-edit" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-cidrs="' + esc(cidrsAttr) + '" data-pinned="' + esc(sh.pinnedVersion || '') + '" data-starts="' + esc(sh.startsAt || '') + '" data-banner="' + esc(sh.bannerText || '') + '">编辑策略</button>' : '') +
         (manageable ? '<button class="small" data-action="share-download" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-allow="' + (sh.allowDownload ? 'on' : 'off') + '">下载开关</button>' : '') +
+        (manageable ? '<button class="small" data-action="share-max-downloads" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-max="' + esc(sh.maxDownloads === null || sh.maxDownloads === undefined ? '' : sh.maxDownloads) + '">下载上限</button>' : '') +
         (cloneable ? '<button class="small" data-action="share-clone" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-label="' + esc(sh.label || sh.title || sh.slug || sh.id) + '">复制分享</button>' : '') +
         (manageable ? '<button class="small" data-action="share-rotate" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '">轮换 token</button>' : '') +
         (manageable ? '<button class="small danger" data-action="share-revoke" data-site-id="' + esc(sh.siteId) + '" data-id="' + esc(sh.id) + '" data-label="' + esc(sh.label || sh.slug || sh.id) + '">撤销</button>' : '') +
@@ -490,7 +501,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
     var days = $('analytics-days').value;
     var data = await api('/v1/analytics/overview?days=' + encodeURIComponent(days) + '&limit=10');
     var dailyRows = (data.daily || []).map(function (d) {
-      return '<tr><td>' + esc(d.day) + '</td><td>' + esc(d.views) + '</td><td>' + esc(d.visitors) + '</td></tr>';
+      return '<tr><td>' + esc(d.day) + '</td><td>' + esc(d.views) + '</td><td>' + esc(d.visitors) + '</td><td>' + esc(d.downloads || 0) + '</td></tr>';
     }).join('');
     var paths = (data.topPaths || []).map(function (p) { return '<tr><td><code>' + esc(p.path) + '</code></td><td>' + esc(p.views) + '</td></tr>'; }).join('');
     var refs = (data.topReferrers || []).map(function (r) { return '<tr><td>' + esc(r.referrer) + '</td><td>' + esc(r.views) + '</td></tr>'; }).join('');
@@ -498,10 +509,11 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
       '<div class="grid" style="margin-bottom:12px">' +
       '<div class="stat"><div class="label">总浏览量</div><div class="value">' + esc(data.totals.views) + '</div></div>' +
       '<div class="stat"><div class="label">独立访客（估算）</div><div class="value">' + esc(data.totals.uniqueVisitors) + '</div></div>' +
+      '<div class="stat"><div class="label">交付包下载</div><div class="value">' + esc(data.totals.downloads || 0) + '</div></div>' +
       '<div class="stat"><div class="label">统计区间</div><div class="value" style="font-size:16px">' + esc(data.range.from) + ' ~ ' + esc(data.range.to) + '</div></div>' +
       '</div>' +
       '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px">' +
-      '<div><h3>每日访问</h3><div class="table-wrap"><table><thead><tr><th>日期</th><th>浏览</th><th>访客</th></tr></thead><tbody>' + (dailyRows || '<tr><td colspan="3" class="muted">暂无数据</td></tr>') + '</tbody></table></div></div>' +
+      '<div><h3>每日访问</h3><div class="table-wrap"><table><thead><tr><th>日期</th><th>浏览</th><th>访客</th><th>下载</th></tr></thead><tbody>' + (dailyRows || '<tr><td colspan="4" class="muted">暂无数据</td></tr>') + '</tbody></table></div></div>' +
       '<div><h3>热门路径</h3><div class="table-wrap"><table><thead><tr><th>路径</th><th>浏览</th></tr></thead><tbody>' + (paths || '<tr><td colspan="2" class="muted">暂无数据</td></tr>') + '</tbody></table></div></div>' +
       '<div><h3>来源域名</h3><div class="table-wrap"><table><thead><tr><th>来源</th><th>浏览</th></tr></thead><tbody>' + (refs || '<tr><td colspan="2" class="muted">暂无数据</td></tr>') + '</tbody></table></div></div>' +
       '</div>';
@@ -878,6 +890,38 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         var allowRes = await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-site-id')) + '/shares/' + encodeURIComponent(btn.getAttribute('data-id')), { method: 'PATCH', body: { allow_download: allowVal } });
         notice('global-notice', allowRes.share.allowDownload ? ('下载已开启：' + (allowRes.share.downloadUrl || '')) : '下载已关闭', 'ok');
         await loadShares();
+      }
+      else if (action === 'share-max-downloads') {
+        var currentMax = btn.getAttribute('data-max') || '';
+        var nextMax = prompt('最大下载次数（正整数；留空或 none 表示不限制）', currentMax);
+        if (nextMax === null) return;
+        var maxText = nextMax.trim().toLowerCase();
+        var maxVal = (maxText === '' || maxText === 'none') ? null : Number(maxText);
+        if (maxVal !== null && (!Number.isInteger(maxVal) || maxVal < 1)) throw new Error('最大下载次数必须是正整数，或留空表示不限制');
+        var maxRes = await api('/v1/sites/' + encodeURIComponent(btn.getAttribute('data-site-id')) + '/shares/' + encodeURIComponent(btn.getAttribute('data-id')), { method: 'PATCH', body: { max_downloads: maxVal } });
+        notice('global-notice', '下载上限已更新：' + (maxRes.share.maxDownloads === null || maxRes.share.maxDownloads === undefined ? '不限制' : '最多 ' + maxRes.share.maxDownloads + ' 次（剩余 ' + maxRes.share.remainingDownloads + ' 次）'), 'ok');
+        await loadShares();
+      }
+      else if (action === 'site-schedule') {
+        var siteId = btn.getAttribute('data-id');
+        var answer = prompt('定时发布：输入“版本号,生效时间 ISO”（例如 2,2026-12-31T09:00:00+08:00）', '');
+        if (answer === null) return;
+        var parts = answer.split(',');
+        if (parts.length < 2) throw new Error('格式应为：版本号,ISO 时间');
+        var verText = parts[0].trim();
+        if (!/^\d+$/.test(verText) || Number(verText) < 1) throw new Error('版本号必须是正整数');
+        var whenText = parts.slice(1).join(',').trim();
+        var sched = await api('/v1/sites/' + encodeURIComponent(siteId) + '/versions/' + encodeURIComponent(Number(verText)) + '/schedule', { method: 'POST', body: { activate_at: whenText } });
+        notice('global-notice', '定时发布已设置：v' + sched.schedule.version + ' @ ' + sched.schedule.activateAt, 'ok');
+        await loadSites();
+        await siteDetail(siteId);
+      }
+      else if (action === 'site-unschedule') {
+        var cancelSiteId = btn.getAttribute('data-id');
+        var cancelRes = await api('/v1/sites/' + encodeURIComponent(cancelSiteId) + '/schedule', { method: 'DELETE' });
+        notice('global-notice', cancelRes.cancelled ? '已取消定时发布' : '当前没有定时发布', 'ok');
+        await loadSites();
+        await siteDetail(cancelSiteId);
       }
       else if (action === 'share-clone') {
         var sourceLabel = btn.getAttribute('data-label') || '';

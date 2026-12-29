@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createPagesClient, PagesApiError } from '../sdk/fd-pages-client.js';
 import { buildStoredZip } from '../src/zip-export.js';
 
-const CLI_VERSION = '0.14.0';
+const CLI_VERSION = '0.15.0';
 const BOOLEAN_FLAGS = new Set(['json', 'spa', 'no-spa', 'help', 'strict', 'csv', 'clear-tags', 'enable', 'disable', 'disabled', 'no-activate', 'suspended', 'active']);
 const USAGE = `fd-pages ${CLI_VERSION} - publish and share static pages
 
@@ -21,7 +21,8 @@ Usage:
   fd-pages preflight <dir|zip|html> [--strict] [--json]
   fd-pages publish <dir|zip|html> [--name N] [--slug S] [--ttl-hours H]
                    [--label L] [--title T] [--description D] [--expires-at ISO]
-                   [--access-code C] [--max-views N] [--spa]
+                   [--access-code C] [--max-views N] [--allow-download [on|off]]
+                   [--max-downloads N] [--spa]
                    [--owner O] [--project P] [--task T] [--source S] [--tags A,B] [--json]
   fd-pages sites [--q Q] [--tag T] [--owner O] [--project P] [--task T] [--source S]
                  [--sort created|name|bytes|files] [--limit N] [--offset N]
@@ -33,13 +34,13 @@ Usage:
                                [--access-code C] [--max-views N] [--slug S]
                                [--pinned-version N] [--allowed-cidrs CIDR1,CIDR2]
                                [--starts-at ISO] [--banner-text TEXT]
-                               [--allow-download [on|off]] [--json]
+                               [--allow-download [on|off]] [--max-downloads N] [--json]
   fd-pages share update <siteId> <shareId> [--ttl-hours H] [--label L] [--title T]
                                [--description D] [--access-code C] [--max-views N]
                                [--slug S] [--pinned-version N|none]
                                [--allowed-cidrs CIDR1,CIDR2|none]
                                [--starts-at ISO|none] [--banner-text TEXT|none]
-                               [--allow-download on|off] [--json]
+                               [--allow-download on|off] [--max-downloads N|none] [--json]
   fd-pages share clone <siteId> <shareId> [--label L] [--slug S] [--ttl-hours H] [--json]
   fd-pages rotate <siteId> <shareId>
   fd-pages revoke <siteId> <shareId>
@@ -53,13 +54,16 @@ Usage:
                   [--redirects-file FILE] [--headers-file FILE] [--json]
   fd-pages version upload <siteId> <dir|zip|html> [--note N] [--spa|--no-spa]
                            [--no-activate] [--json]
+  fd-pages version schedule <siteId> <version> <activate_at ISO> [--json]
+  fd-pages version unschedule <siteId> [--json]
   fd-pages manifest <siteId> [--version N] [--json]
   fd-pages export <siteId> <out.zip> [--version N]
   fd-pages qr <token|slug> [--size 240] [--format svg|png] [--out qr.svg] [--json]
   fd-pages deploy-token create <siteId> [--label L] [--ttl-hours H] [--json]
   fd-pages deploy-token list <siteId> [--json]
   fd-pages deploy-token revoke <siteId> <tokenId> [--json]
-  fd-pages deploy <token> <dir|zip|html> [--note N] [--spa] [--json]
+  fd-pages deploy-token rotate <siteId> <tokenId> [--json]
+  fd-pages deploy <token> <dir|zip|html> [--note N] [--spa] [--no-activate] [--json]
   fd-pages diff <siteId> <fromVersion> <toVersion> [--json]
   fd-pages analytics [--days N] [--site ID] [--share ID] [--limit N]
                      [--csv] [--out analytics.csv] [--json]
@@ -182,6 +186,18 @@ function allowDownloadOpt(opts) {
   throw new Error('--allow-download must be on/off or none');
 }
 
+function maxDownloadsOpt(opts) {
+  const value = opts['max-downloads'] !== undefined ? opts['max-downloads'] : opts.maxDownloads;
+  if (value === undefined) return undefined;
+  if (value === true) throw new Error('--max-downloads requires a positive integer or none');
+  const text = String(value).trim().toLowerCase();
+  if (text === '' || text === 'none') return null;
+  if (!/^\d+$/.test(text) || Number(text) < 1) {
+    throw new Error('--max-downloads must be a positive integer or none');
+  }
+  return Number(text);
+}
+
 function siteIdsOpt(opts) {
   const value = opts['site-ids'] !== undefined ? opts['site-ids'] : opts.siteIds;
   if (value === undefined) return undefined;
@@ -217,6 +233,10 @@ function siteOptionsFrom(opts, defaultName) {
   if (typeof opts['access-code'] === 'string') out.accessCode = opts['access-code'];
   const maxViews = numberOpt(opts, 'max-views', 'max-views');
   if (maxViews !== undefined) out.maxViews = maxViews;
+  const allowDownload = allowDownloadOpt(opts);
+  if (allowDownload !== undefined) out.allowDownload = allowDownload;
+  const maxDownloads = maxDownloadsOpt(opts);
+  if (maxDownloads !== undefined) out.maxDownloads = maxDownloads;
   if (opts.spa) out.spa = true;
   if (typeof opts.owner === 'string') out.owner = opts.owner;
   if (typeof opts.project === 'string') out.projectId = opts.project;
@@ -298,6 +318,7 @@ async function main() {
     const deployOpts = {
       note: typeof opts.note === 'string' ? opts.note : undefined,
       spa: opts.spa ? true : undefined,
+      activate: opts['no-activate'] ? false : undefined,
     };
     let result;
     if (stat.isDirectory()) {
@@ -317,7 +338,7 @@ async function main() {
       console.log(JSON.stringify(result, null, 2));
     } else {
       console.log(`deployed ${result.site.id} (${result.site.name}, v${result.site.currentVersion})`);
-      console.log(`site version: v${result.version.version}`);
+      console.log(`site version: v${result.version.version} activated=${result.activated !== false}`);
     }
     return;
   }
@@ -497,12 +518,13 @@ async function main() {
         startsAt: startsAtOpt(opts),
         bannerText: bannerTextOpt(opts),
         allowDownload: allowDownloadOpt(opts),
+        maxDownloads: maxDownloadsOpt(opts),
       };
       const data = await pages.createShare(siteId, createOpts);
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
       else {
         console.log(`share created: ${data.share.id}`);
-        console.log(`url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'} starts_at=${data.share.startsAt || '-'} banner=${data.share.bannerText ? 'set' : '-'} allow_download=${data.share.allowDownload ? 'on' : 'off'}${data.share.downloadUrl ? ` download_url=${data.share.downloadUrl}` : ''}`);
+        console.log(`url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'} starts_at=${data.share.startsAt || '-'} banner=${data.share.bannerText ? 'set' : '-'} allow_download=${data.share.allowDownload ? 'on' : 'off'} max_downloads=${data.share.maxDownloads ?? '-'}${data.share.downloadUrl ? ` download_url=${data.share.downloadUrl}` : ''}`);
       }
       return;
     }
@@ -536,6 +558,8 @@ async function main() {
       if (bannerText !== undefined) patch.bannerText = bannerText;
       const allowDownload = allowDownloadOpt(opts);
       if (allowDownload !== undefined) patch.allowDownload = allowDownload;
+      const maxDownloads = maxDownloadsOpt(opts);
+      if (maxDownloads !== undefined) patch.maxDownloads = maxDownloads;
       if (Object.keys(patch).length === 0) {
         throw usageError('share update requires at least one option to change');
       }
@@ -543,7 +567,7 @@ async function main() {
       if (wantsJson) console.log(JSON.stringify(data, null, 2));
       else {
         console.log(`share updated: ${data.share.id}`);
-        console.log(`url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'} starts_at=${data.share.startsAt || '-'} banner=${data.share.bannerText ? 'set' : '-'} allow_download=${data.share.allowDownload ? 'on' : 'off'} downloads=${data.share.downloadCount || 0}${data.share.downloadUrl ? ` download_url=${data.share.downloadUrl}` : ''}`);
+        console.log(`url=${data.share.url || '(inactive)'} status=${data.share.status || '-'} pinned=${data.share.pinnedVersion ? `v${data.share.pinnedVersion}` : '-'} allowed_cidrs=${(data.share.allowedCidrs || []).join(';') || '-'} starts_at=${data.share.startsAt || '-'} banner=${data.share.bannerText ? 'set' : '-'} allow_download=${data.share.allowDownload ? 'on' : 'off'} downloads=${data.share.downloadCount || 0} max_downloads=${data.share.maxDownloads ?? '-'} remaining_downloads=${data.share.remainingDownloads ?? '-'}${data.share.downloadUrl ? ` download_url=${data.share.downloadUrl}` : ''}`);
       }
       return;
     }
@@ -608,12 +632,55 @@ async function main() {
       else console.log(`revoked deploy token ${tokenId}`);
       return;
     }
-    throw usageError('deploy-token requires create|list|revoke');
+    if (sub === 'rotate') {
+      const [, , siteId, tokenId] = positionals;
+      if (!siteId || !tokenId) throw usageError('deploy-token rotate requires <siteId> <tokenId>');
+      const data = await pages.rotateDeployToken(siteId, tokenId);
+      if (wantsJson) {
+        console.log(JSON.stringify(data, null, 2));
+      } else {
+        console.log(`rotated deploy token: ${data.deployToken.id}`);
+        console.log(`token: ${data.deployToken.token}`);
+        console.log(`deploy url: ${data.deployToken.deployUrl}`);
+        console.log(`expires: ${data.deployToken.expiresAt || 'never'}`);
+      }
+      return;
+    }
+    throw usageError('deploy-token requires create|list|revoke|rotate');
   }
 
   if (cmd === 'version') {
     const sub = positionals[1];
-    if (sub !== 'upload') throw usageError('version requires: version upload <siteId> <dir|zip|html> [--note N] [--spa|--no-spa] [--no-activate] [--json]');
+    if (sub === 'schedule') {
+      const siteId = positionals[2];
+      const rawVersion = positionals[3];
+      const activateAt = positionals[4];
+      if (!siteId || !rawVersion || !activateAt) {
+        throw usageError('version schedule requires <siteId> <version> <activate_at ISO>');
+      }
+      if (!/^\d+$/.test(rawVersion) || Number(rawVersion) < 1) {
+        throw new Error('version must be a positive integer');
+      }
+      const data = await pages.scheduleVersion(siteId, Number(rawVersion), activateAt);
+      if (wantsJson) {
+        console.log(JSON.stringify(data, null, 2));
+      } else {
+        console.log(`scheduled v${data.schedule.version} at ${data.schedule.activateAt} for ${data.site.id} (current v${data.site.currentVersion})`);
+      }
+      return;
+    }
+    if (sub === 'unschedule') {
+      const siteId = positionals[2];
+      if (!siteId) throw usageError('version unschedule requires <siteId>');
+      const data = await pages.cancelScheduledVersion(siteId);
+      if (wantsJson) {
+        console.log(JSON.stringify(data, null, 2));
+      } else {
+        console.log(`schedule cancelled=${Boolean(data.cancelled)} for ${data.site.id} (current v${data.site.currentVersion})`);
+      }
+      return;
+    }
+    if (sub !== 'upload') throw usageError('version requires: version upload <siteId> <dir|zip|html> [--note N] [--spa|--no-spa] [--no-activate] [--json] | version schedule <siteId> <version> <activate_at ISO> [--json] | version unschedule <siteId> [--json]');
     const siteId = positionals[2];
     const target = positionals[3];
     if (!siteId || !target) throw usageError('version upload requires <siteId> <dir|zip|html>');
@@ -811,8 +878,8 @@ async function main() {
     if (wantsJson) {
       console.log(JSON.stringify(data, null, 2));
     } else {
-      console.log(`range=${data.range.from}..${data.range.to} views=${data.totals.views} uniqueVisitors=${data.totals.uniqueVisitors}`);
-      for (const day of data.daily) console.log(`daily ${day.day} views=${day.views} visitors=${day.visitors}`);
+      console.log(`range=${data.range.from}..${data.range.to} views=${data.totals.views} uniqueVisitors=${data.totals.uniqueVisitors} downloads=${data.totals.downloads || 0}`);
+      for (const day of data.daily) console.log(`daily ${day.day} views=${day.views} visitors=${day.visitors} downloads=${day.downloads || 0}`);
       for (const row of data.topPaths) console.log(`path ${row.path} views=${row.views}`);
       for (const row of data.topReferrers) console.log(`referrer ${row.referrer} views=${row.views}`);
     }

@@ -62,8 +62,8 @@ test('share package download: allow_download, gates, pinned version, HEAD, count
   const { baseUrl, store } = await startTestServer(t, { trustProxy: true });
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
-  assert.equal(meta.version, '0.14.0');
-  assert.equal(meta.capabilities.length, 50);
+  assert.equal(meta.version, '0.15.0');
+  assert.equal(meta.capabilities.length, 55);
   assert.ok(meta.capabilities.includes('shares.download'));
   assert.ok(meta.capabilities.includes('shares.clone'));
 
@@ -221,10 +221,10 @@ test('share package download: allow_download, gates, pinned version, HEAD, count
   const csvRes = await fetch(`${baseUrl}/v1/shares/export.csv?site_id=${siteId}`, { headers: authHeaders });
   assert.equal(csvRes.status, 200);
   const csvLines = (await csvRes.text()).trimEnd().split('\n');
-  assert.equal(csvLines[0], 'id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text,allow_download,download_count');
-  assert.equal(csvLines[0].split(',').length, 24);
+  assert.equal(csvLines[0], 'id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text,allow_download,download_count,max_downloads,remaining_downloads');
+  assert.equal(csvLines[0].split(',').length, 26);
   const dlRow = csvLines.find((line) => line.startsWith(`${share.share.id},`));
-  assert.ok(dlRow.endsWith(',true,2'), `unexpected csv row: ${dlRow}`);
+  assert.ok(dlRow.endsWith(',true,2,,'), `unexpected csv row: ${dlRow}`);
   const statsRes = await fetch(`${baseUrl}/v1/stats`, { headers: authHeaders });
   const stats = await statsRes.json();
   assert.equal(stats.shares.downloads, 6);
@@ -233,7 +233,7 @@ test('share package download: allow_download, gates, pinned version, HEAD, count
 
   // Admin console includes the new controls/labels.
   const adminHtml = await (await fetch(`${baseUrl}/admin`)).text();
-  for (const text of ['0.14.0', 'share-download', 'share-clone', '复制下载链接', '复制分享', '可下载']) {
+  for (const text of ['0.15.0', 'share-download', 'share-clone', '复制下载链接', '复制分享', '可下载']) {
     assert.ok(adminHtml.includes(text), `admin missing ${text}`);
   }
 });
@@ -488,7 +488,7 @@ test('CLI v0.14: allow-download flags, share clone, shares output and errors', a
 
   let r = await runCli(['--version'], env, tmp);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.14.0');
+  assert.equal(r.stdout.trim(), '0.15.0');
 
   r = await runCli(['share', 'create', siteId, '--label', 'CLI DL', '--ttl-hours', '12', '--allow-download', 'on', '--json'], env, tmp);
   assert.equal(r.status, 0, r.stderr);

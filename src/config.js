@@ -71,8 +71,10 @@ export function loadConfig(env = process.env) {
     webhookRetryBaseMs: intEnv(env.PAGES_WEBHOOK_RETRY_BASE_MS, 2000),
     webhookIntervalMs: nonNegativeIntEnv(env.PAGES_WEBHOOK_INTERVAL_MS, 15000),
     webhookDeliveryRetentionDays: nonNegativeIntEnv(env.PAGES_WEBHOOK_DELIVERY_RETENTION_DAYS, 30),
+    // Scheduled site version activation worker (0 disables the periodic worker).
+    scheduleIntervalMs: nonNegativeIntEnv(env.PAGES_SCHEDULE_INTERVAL_MS, 5000),
     trustProxy: env.PAGES_TRUST_PROXY !== '0',
     maxAllowedCidrs: intEnv(env.PAGES_MAX_ALLOWED_CIDRS, 20),
-    version: '0.14.0',
+    version: '0.15.0',
   };
 }

@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS pages_sites (
   spa BOOLEAN NOT NULL DEFAULT false,
   current_version INTEGER NOT NULL DEFAULT 0,
   max_versions INTEGER,
+  scheduled_version INTEGER,
+  scheduled_activate_at TIMESTAMPTZ,
   owner TEXT NOT NULL DEFAULT '',
   project_id TEXT NOT NULL DEFAULT '',
   task_id TEXT NOT NULL DEFAULT '',
@@ -31,6 +33,8 @@ ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS task_id TEXT NOT NULL DEFAULT '
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS current_version INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS max_versions INTEGER;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS scheduled_version INTEGER;
+ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS scheduled_activate_at TIMESTAMPTZ;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS redirects JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE pages_sites ADD COLUMN IF NOT EXISTS headers JSONB NOT NULL DEFAULT '[]'::jsonb;
@@ -80,7 +84,8 @@ CREATE TABLE IF NOT EXISTS pages_shares (
   starts_at TIMESTAMPTZ,
   banner_text TEXT NOT NULL DEFAULT '',
   allow_download BOOLEAN NOT NULL DEFAULT false,
-  download_count BIGINT NOT NULL DEFAULT 0
+  download_count BIGINT NOT NULL DEFAULT 0,
+  max_downloads INTEGER
 );
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS access_code_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS max_views INTEGER;
@@ -93,6 +98,7 @@ ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS starts_at TIMESTAMPTZ;
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS banner_text TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS allow_download BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS download_count BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE pages_shares ADD COLUMN IF NOT EXISTS max_downloads INTEGER;
 CREATE UNIQUE INDEX IF NOT EXISTS pages_shares_slug_key ON pages_shares (slug) WHERE slug IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pages_shares_site_idx ON pages_shares (site_id);
 CREATE INDEX IF NOT EXISTS pages_shares_expires_idx ON pages_shares (expires_at);
@@ -119,6 +125,14 @@ CREATE TABLE IF NOT EXISTS pages_share_daily_views (
   PRIMARY KEY (share_id, day)
 );
 CREATE INDEX IF NOT EXISTS pages_share_daily_views_day_idx ON pages_share_daily_views (day);
+
+CREATE TABLE IF NOT EXISTS pages_share_daily_downloads (
+  share_id TEXT NOT NULL REFERENCES pages_shares(id) ON DELETE CASCADE,
+  day DATE NOT NULL,
+  downloads BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (share_id, day)
+);
+CREATE INDEX IF NOT EXISTS pages_share_daily_downloads_day_idx ON pages_share_daily_downloads (day);
 
 CREATE TABLE IF NOT EXISTS pages_share_path_daily_views (
   share_id TEXT NOT NULL REFERENCES pages_shares(id) ON DELETE CASCADE,
@@ -225,10 +239,10 @@ CREATE TABLE IF NOT EXISTS pages_owner_quotas (
 `;
 
 const SITE_COLS = `id, name, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", status, spa,
-  current_version AS "currentVersion", max_versions AS "maxVersions", owner, project_id AS "projectId", task_id AS "taskId", source,
+  current_version AS "currentVersion", max_versions AS "maxVersions", scheduled_version AS "scheduledVersion", scheduled_activate_at AS "scheduledActivateAt", owner, project_id AS "projectId", task_id AS "taskId", source,
   expires_at AS "expiresAt", redirects, headers, tags, suspended_at AS "suspendedAt", suspend_reason AS "suspendReason", created_at AS "createdAt"`;
 const VERSION_COLS = `id, site_id AS "siteId", version, sha256, file_count AS "fileCount", total_bytes AS "totalBytes", note, spa, created_at AS "createdAt"`;
-const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, title, description, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt", allowed_cidrs AS "allowedCidrs", pinned_version AS "pinnedVersion", starts_at AS "startsAt", banner_text AS "bannerText", allow_download AS "allowDownload", download_count AS "downloadCount"`;
+const SHARE_COLS = `id, site_id AS "siteId", token, slug, label, title, description, access_code_hash AS "accessCodeHash", max_views AS "maxViews", expires_at AS "expiresAt", revoked_at AS "revokedAt", created_at AS "createdAt", view_count AS "viewCount", last_viewed_at AS "lastViewedAt", allowed_cidrs AS "allowedCidrs", pinned_version AS "pinnedVersion", starts_at AS "startsAt", banner_text AS "bannerText", allow_download AS "allowDownload", download_count AS "downloadCount", max_downloads AS "maxDownloads"`;
 const REPORT_COLS = `id, token, site_id AS "siteId", reason, detail, contact, status, created_at AS "createdAt", updated_at AS "updatedAt"`;
 const DEPLOY_TOKEN_COLS = `id, site_id AS "siteId", token_hint AS "tokenHint", label, created_at AS "createdAt", expires_at AS "expiresAt", last_used_at AS "lastUsedAt", revoked_at AS "revokedAt"`;
 const AUDIT_COLS = `id, at, action, subject_type AS "subjectType", subject_id AS "subjectId", detail`;
@@ -364,6 +378,8 @@ export class PgStore {
       taskId: 'task_id',
       source: 'source',
       maxVersions: 'max_versions',
+      scheduledVersion: 'scheduled_version',
+      scheduledActivateAt: 'scheduled_activate_at',
       expiresAt: 'expires_at',
       redirects: 'redirects',
       headers: 'headers',
@@ -398,6 +414,53 @@ export class PgStore {
        SET current_version = $2, sha256 = $3, file_count = $4, total_bytes = $5
        WHERE id = $1 AND status = 'active' RETURNING ${SITE_COLS}`,
       [id, Number(version), sha256, fileCount, totalBytes],
+    );
+    return rows[0] || null;
+  }
+
+  async scheduleVersionActivation(siteId, { version, activateAt }) {
+    const { rows } = await this.pool.query(
+      `UPDATE pages_sites
+       SET scheduled_version = $2, scheduled_activate_at = $3
+       WHERE id = $1 AND status = 'active' RETURNING ${SITE_COLS}`,
+      [siteId, Number(version), activateAt || null],
+    );
+    return rows[0] || null;
+  }
+
+  async cancelScheduledActivation(siteId) {
+    const { rows } = await this.pool.query(
+      `UPDATE pages_sites
+       SET scheduled_version = NULL, scheduled_activate_at = NULL
+       WHERE id = $1 AND status = 'active' RETURNING ${SITE_COLS}`,
+      [siteId],
+    );
+    return rows[0] || null;
+  }
+
+  async listDueScheduledActivations(now = new Date(), limit = 50) {
+    const { rows } = await this.pool.query(
+      `SELECT id, scheduled_version AS "scheduledVersion", scheduled_activate_at AS "scheduledActivateAt"
+       FROM pages_sites
+       WHERE status = 'active' AND scheduled_version IS NOT NULL
+         AND scheduled_activate_at IS NOT NULL AND scheduled_activate_at <= $1
+       ORDER BY scheduled_activate_at ASC, id ASC
+       LIMIT $2`,
+      [now, limit],
+    );
+    return rows;
+  }
+
+  async applyScheduledActivation(siteId, { version, activateAt, sha256, fileCount, totalBytes, spa }) {
+    const { rows } = await this.pool.query(
+      `UPDATE pages_sites
+       SET current_version = $2, sha256 = $3, file_count = $4, total_bytes = $5,
+           spa = COALESCE($6::boolean, spa),
+           scheduled_version = NULL, scheduled_activate_at = NULL
+       WHERE id = $1 AND status = 'active' AND scheduled_version = $2
+         AND scheduled_activate_at = $7::timestamptz
+       RETURNING ${SITE_COLS}`,
+      [siteId, Number(version), sha256, fileCount, totalBytes, spa === null || spa === undefined ? null : Boolean(spa), activateAt],
     );
     return rows[0] || null;
   }
@@ -507,8 +570,8 @@ export class PgStore {
   async createShare(share) {
     try {
       const { rows } = await this.pool.query(
-        `INSERT INTO pages_shares (id, site_id, token, slug, label, title, description, access_code_hash, max_views, expires_at, allowed_cidrs, pinned_version, starts_at, banner_text, allow_download)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING ${SHARE_COLS}`,
+        `INSERT INTO pages_shares (id, site_id, token, slug, label, title, description, access_code_hash, max_views, expires_at, allowed_cidrs, pinned_version, starts_at, banner_text, allow_download, max_downloads)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING ${SHARE_COLS}`,
         [
           share.id,
           share.siteId,
@@ -525,6 +588,7 @@ export class PgStore {
           share.startsAt || null,
           share.bannerText || '',
           Boolean(share.allowDownload),
+          share.maxDownloads === undefined || share.maxDownloads === null ? null : Number(share.maxDownloads),
         ],
       );
       return rows[0];
@@ -588,6 +652,7 @@ export class PgStore {
       startsAt: 'starts_at',
       bannerText: 'banner_text',
       allowDownload: 'allow_download',
+      maxDownloads: 'max_downloads',
     };
     const sets = [];
     const params = [];
@@ -651,13 +716,40 @@ export class PgStore {
     return true;
   }
 
-  async recordDownload(shareId) {
+  async recordDownload(shareId, day = new Date().toISOString().slice(0, 10)) {
     const { rows } = await this.pool.query(
-      `UPDATE pages_shares SET download_count = download_count + 1
-       WHERE id = $1 RETURNING download_count AS "downloadCount"`,
-      [shareId],
+      `WITH updated AS (
+         UPDATE pages_shares SET download_count = download_count + 1
+         WHERE id = $1 AND (max_downloads IS NULL OR download_count < max_downloads)
+         RETURNING id, download_count
+       ),
+       logged AS (
+         INSERT INTO pages_share_daily_downloads (share_id, day, downloads)
+         SELECT id, $2::date, 1 FROM updated
+         ON CONFLICT (share_id, day) DO UPDATE
+         SET downloads = pages_share_daily_downloads.downloads + 1
+         RETURNING share_id
+       )
+       SELECT download_count AS "downloadCount" FROM updated`,
+      [shareId, day],
     );
-    return rows[0] ? Number(rows[0].downloadCount || 0) : null;
+    if (rows[0]) return Number(rows[0].downloadCount || 0);
+    const exists = await this.pool.query('SELECT 1 FROM pages_shares WHERE id = $1', [shareId]);
+    return exists.rowCount ? false : null;
+  }
+
+  async getDailyDownloads(sinceDay, siteId = null, shareId = null) {
+    const { rows } = await this.pool.query(
+      `SELECT to_char(d.day, 'YYYY-MM-DD') AS day, SUM(d.downloads)::text AS downloads
+       FROM pages_share_daily_downloads d
+       JOIN pages_shares sh ON sh.id = d.share_id
+       WHERE d.day >= $1::date
+         AND ($2::text IS NULL OR sh.site_id = $2)
+         AND ($3::text IS NULL OR sh.id = $3)
+       GROUP BY d.day ORDER BY d.day ASC`,
+      [sinceDay, siteId || null, shareId || null],
+    );
+    return rows.map((r) => ({ day: r.day, downloads: Number(r.downloads || 0) }));
   }
 
   async getDailyViews(sinceDay, siteId = null, shareId = null) {
@@ -767,10 +859,12 @@ export class PgStore {
     const paths = await this.pool.query('DELETE FROM pages_share_path_daily_views WHERE day < $1::date', [day]);
     const referrers = await this.pool.query('DELETE FROM pages_share_referrer_daily_views WHERE day < $1::date', [day]);
     const visitors = await this.pool.query('DELETE FROM pages_share_daily_visitors WHERE day < $1::date', [day]);
+    const downloads = await this.pool.query('DELETE FROM pages_share_daily_downloads WHERE day < $1::date', [day]);
     return {
       paths: Number(paths.rowCount || 0),
       referrers: Number(referrers.rowCount || 0),
       visitors: Number(visitors.rowCount || 0),
+      downloads: Number(downloads.rowCount || 0),
     };
   }
 
@@ -856,7 +950,7 @@ export class PgStore {
               sh.last_viewed_at AS "lastViewedAt",
               sh.allowed_cidrs AS "allowedCidrs", sh.pinned_version AS "pinnedVersion",
               sh.starts_at AS "startsAt", sh.banner_text AS "bannerText",
-              sh.allow_download AS "allowDownload", sh.download_count AS "downloadCount",
+              sh.allow_download AS "allowDownload", sh.download_count AS "downloadCount", sh.max_downloads AS "maxDownloads",
               s.name AS "siteName", s.owner AS "siteOwner",
               s.project_id AS "siteProjectId", s.task_id AS "siteTaskId", s.source AS "siteSource"
        FROM pages_shares sh JOIN pages_sites s ON s.id = sh.site_id
@@ -926,6 +1020,24 @@ export class PgStore {
       [tokenId],
     );
     return rows[0] || null;
+  }
+
+  async rotateDeployToken(siteId, tokenId, { tokenHash, tokenHint } = {}) {
+    try {
+      const { rows } = await this.pool.query(
+        `UPDATE pages_deploy_tokens SET token_hash = $3, token_hint = $4
+         WHERE site_id = $1 AND id = $2 AND revoked_at IS NULL RETURNING ${DEPLOY_TOKEN_COLS}`,
+        [siteId, tokenId, tokenHash, tokenHint || ''],
+      );
+      return rows[0] || null;
+    } catch (err) {
+      if (err && err.code === '23505') {
+        const out = new Error('deploy token hash already exists');
+        out.code = 'token_taken';
+        throw out;
+      }
+      throw err;
+    }
   }
 
   // --- reports -----------------------------------------------------------

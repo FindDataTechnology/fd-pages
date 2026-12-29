@@ -64,7 +64,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
     return data;
   }
 
-  function siteQuery({ name, spa, ttlHours, label, accessCode, maxViews, slug, title, description, owner, projectId, taskId, source, expiresAt, tags } = {}) {
+  function siteQuery({ name, spa, ttlHours, label, accessCode, maxViews, slug, title, description, owner, projectId, taskId, source, expiresAt, tags, allowDownload, maxDownloads } = {}) {
     return buildQuery({
       name,
       spa: spa ? '1' : undefined,
@@ -72,6 +72,8 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       label,
       access_code: accessCode,
       max_views: maxViews,
+      allow_download: allowDownload === undefined ? undefined : (allowDownload ? '1' : '0'),
+      max_downloads: maxDownloads === null ? 'none' : maxDownloads,
       slug,
       title,
       description,
@@ -243,7 +245,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return request(`/v1/sites/${encodeURIComponent(siteId)}/diff${buildQuery({ from, to })}`);
     },
 
-    createShare(siteId, { ttlHours, label, title, description, accessCode, maxViews, slug, allowedCidrs, pinnedVersion, version, startsAt, bannerText, allowDownload } = {}) {
+    createShare(siteId, { ttlHours, label, title, description, accessCode, maxViews, slug, allowedCidrs, pinnedVersion, version, startsAt, bannerText, allowDownload, maxDownloads } = {}) {
       const body = {};
       if (ttlHours !== undefined) body.ttl_hours = ttlHours;
       if (label !== undefined) body.label = label;
@@ -258,6 +260,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       if (startsAt !== undefined) body.starts_at = startsAt instanceof Date ? startsAt.toISOString() : startsAt;
       if (bannerText !== undefined) body.banner_text = bannerText;
       if (allowDownload !== undefined) body.allow_download = allowDownload;
+      if (maxDownloads !== undefined) body.max_downloads = maxDownloads;
       return request(`/v1/sites/${encodeURIComponent(siteId)}/shares`, {
         method: 'POST',
         body: JSON.stringify(body),
@@ -280,6 +283,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       if (patch.startsAt !== undefined) body.starts_at = patch.startsAt instanceof Date ? patch.startsAt.toISOString() : patch.startsAt;
       if (patch.bannerText !== undefined) body.banner_text = patch.bannerText;
       if (patch.allowDownload !== undefined) body.allow_download = patch.allowDownload;
+      if (patch.maxDownloads !== undefined) body.max_downloads = patch.maxDownloads;
       return request(
         `/v1/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(shareId)}`,
         {
@@ -333,7 +337,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       return text;
     },
 
-    batchShares({ action, shareIds, ttlHours, allowedCidrs, pinnedVersion, version, startsAt, bannerText, allowDownload } = {}) {
+    batchShares({ action, shareIds, ttlHours, allowedCidrs, pinnedVersion, version, startsAt, bannerText, allowDownload, maxDownloads } = {}) {
       const body = { action, share_ids: shareIds };
       if (ttlHours !== undefined) body.ttl_hours = ttlHours;
       if (allowedCidrs !== undefined) body.allowed_cidrs = allowedCidrs;
@@ -342,6 +346,7 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       if (startsAt !== undefined) body.starts_at = startsAt instanceof Date ? startsAt.toISOString() : startsAt;
       if (bannerText !== undefined) body.banner_text = bannerText;
       if (allowDownload !== undefined) body.allow_download = allowDownload;
+      if (maxDownloads !== undefined) body.max_downloads = maxDownloads;
       return request('/v1/shares/batch', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -385,10 +390,18 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       );
     },
 
-    deployZip(token, zip, { note, spa } = {}) {
+    rotateDeployToken(siteId, tokenId) {
+      return request(
+        `/v1/sites/${encodeURIComponent(siteId)}/deploy-tokens/${encodeURIComponent(tokenId)}/rotate`,
+        { method: 'POST', body: '{}', contentType: 'application/json' },
+      );
+    },
+
+    deployZip(token, zip, { note, spa, activate } = {}) {
       const query = buildQuery({
         note,
         spa: spa === undefined ? undefined : (spa ? '1' : '0'),
+        activate: activate === undefined ? undefined : (activate ? '1' : '0'),
       });
       return request(`/deploy/${encodeURIComponent(token)}${query}`, {
         method: 'POST',
@@ -398,10 +411,11 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
       });
     },
 
-    deployHtml(token, html, { note, spa } = {}) {
+    deployHtml(token, html, { note, spa, activate } = {}) {
       const query = buildQuery({
         note,
         spa: spa === undefined ? undefined : (spa ? '1' : '0'),
+        activate: activate === undefined ? undefined : (activate ? '1' : '0'),
       });
       return request(`/deploy/${encodeURIComponent(token)}${query}`, {
         method: 'POST',
@@ -409,6 +423,18 @@ export function createPagesClient({ baseUrl, token, fetchImpl = globalThis.fetch
         contentType: 'text/html; charset=utf-8',
         auth: false,
       });
+    },
+
+    scheduleVersion(siteId, version, activateAt) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/versions/${encodeURIComponent(version)}/schedule`, {
+        method: 'POST',
+        body: JSON.stringify({ activate_at: activateAt instanceof Date ? activateAt.toISOString() : activateAt }),
+        contentType: 'application/json',
+      });
+    },
+
+    cancelScheduledVersion(siteId) {
+      return request(`/v1/sites/${encodeURIComponent(siteId)}/schedule`, { method: 'DELETE' });
     },
 
     async exportSite(siteId, { version } = {}) {

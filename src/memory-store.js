@@ -20,6 +20,7 @@ export class MemoryStore {
     this.apiTokensByHash = new Map();
     this.ownerQuotas = new Map();
     this.dailyViews = new Map(); // shareId -> Map(day -> count)
+    this.dailyDownloads = new Map(); // shareId -> Map(day -> count)
     this.pathDaily = new Map(); // `${shareId}\0${day}\0${path}` -> row
     this.referrerDaily = new Map(); // `${shareId}\0${day}\0${referrer}` -> row
     this.dailyVisitors = new Map(); // `${shareId}\0${day}\0${hash}` -> row
@@ -45,6 +46,8 @@ export class MemoryStore {
       spa: Boolean(site.spa),
       currentVersion: Number(site.currentVersion || 0),
       maxVersions: site.maxVersions === undefined || site.maxVersions === null ? null : Number(site.maxVersions),
+      scheduledVersion: null,
+      scheduledActivateAt: null,
       owner: site.owner || '',
       projectId: site.projectId || '',
       taskId: site.taskId || '',
@@ -112,6 +115,53 @@ export class MemoryStore {
     if (Object.prototype.hasOwnProperty.call(patch, 'maxVersions')) {
       row.maxVersions = patch.maxVersions === undefined || patch.maxVersions === null ? null : Number(patch.maxVersions);
     }
+    if (Object.prototype.hasOwnProperty.call(patch, 'scheduledVersion')) {
+      row.scheduledVersion = patch.scheduledVersion === undefined || patch.scheduledVersion === null ? null : Number(patch.scheduledVersion);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'scheduledActivateAt')) {
+      row.scheduledActivateAt = patch.scheduledActivateAt ? new Date(patch.scheduledActivateAt) : null;
+    }
+    return { ...row };
+  }
+
+  async scheduleVersionActivation(siteId, { version, activateAt }) {
+    const row = this.sites.get(siteId);
+    if (!row || row.status !== 'active') return null;
+    row.scheduledVersion = Number(version);
+    row.scheduledActivateAt = activateAt ? new Date(activateAt) : null;
+    return { ...row };
+  }
+
+  async cancelScheduledActivation(siteId) {
+    const row = this.sites.get(siteId);
+    if (!row || row.status !== 'active') return null;
+    row.scheduledVersion = null;
+    row.scheduledActivateAt = null;
+    return { ...row };
+  }
+
+  async listDueScheduledActivations(now = new Date(), limit = 50) {
+    const nowMs = new Date(now).getTime();
+    return [...this.sites.values()]
+      .filter((s) => s.status === 'active' && s.scheduledVersion !== null && s.scheduledVersion !== undefined
+        && s.scheduledActivateAt && new Date(s.scheduledActivateAt).getTime() <= nowMs)
+      .sort((a, b) => new Date(a.scheduledActivateAt) - new Date(b.scheduledActivateAt))
+      .slice(0, limit)
+      .map((s) => ({ id: s.id, scheduledVersion: Number(s.scheduledVersion), scheduledActivateAt: new Date(s.scheduledActivateAt) }));
+  }
+
+  async applyScheduledActivation(siteId, { version, activateAt, sha256, fileCount, totalBytes, spa }) {
+    const row = this.sites.get(siteId);
+    if (!row || row.status !== 'active') return null;
+    if (Number(row.scheduledVersion) !== Number(version)) return null;
+    if (!row.scheduledActivateAt || new Date(row.scheduledActivateAt).getTime() !== new Date(activateAt).getTime()) return null;
+    row.currentVersion = Number(version);
+    row.sha256 = sha256;
+    row.fileCount = fileCount;
+    row.totalBytes = totalBytes;
+    if (spa !== null && spa !== undefined) row.spa = Boolean(spa);
+    row.scheduledVersion = null;
+    row.scheduledActivateAt = null;
     return { ...row };
   }
 
@@ -233,6 +283,7 @@ export class MemoryStore {
     this.sharesByToken.delete(share.token);
     if (share.slug) this.sharesBySlug.delete(share.slug);
     this.dailyViews.delete(shareId);
+    this.dailyDownloads.delete(shareId);
     const prefix = `${shareId}\u0000`;
     for (const map of [this.pathDaily, this.referrerDaily, this.dailyVisitors]) {
       for (const key of [...map.keys()]) {
@@ -343,6 +394,7 @@ export class MemoryStore {
       bannerText: share.bannerText ? String(share.bannerText) : '',
       allowDownload: Boolean(share.allowDownload),
       downloadCount: 0,
+      maxDownloads: share.maxDownloads === undefined || share.maxDownloads === null ? null : Number(share.maxDownloads),
     };
     this.shares.set(row.id, row);
     this.sharesByToken.set(row.token, row.id);
@@ -404,6 +456,9 @@ export class MemoryStore {
     }
     for (const key of ['label', 'title', 'description', 'expiresAt', 'accessCodeHash', 'maxViews', 'allowedCidrs', 'pinnedVersion']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) row[key] = Array.isArray(patch[key]) ? [...patch[key]] : patch[key];
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'maxDownloads')) {
+      row.maxDownloads = patch.maxDownloads === undefined || patch.maxDownloads === null ? null : Number(patch.maxDownloads);
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'startsAt')) {
       row.startsAt = patch.startsAt ? new Date(patch.startsAt) : null;
@@ -505,11 +560,36 @@ export class MemoryStore {
     return true;
   }
 
-  async recordDownload(shareId) {
+  async recordDownload(shareId, day = todayUtc()) {
     const row = this.shares.get(shareId);
     if (!row) return null;
+    if (row.maxDownloads !== null && row.maxDownloads !== undefined
+      && Number(row.downloadCount || 0) >= Number(row.maxDownloads)) {
+      return false;
+    }
     row.downloadCount = Number(row.downloadCount || 0) + 1;
+    if (!this.dailyDownloads.has(shareId)) this.dailyDownloads.set(shareId, new Map());
+    const map = this.dailyDownloads.get(shareId);
+    map.set(day, (map.get(day) || 0) + 1);
     return row.downloadCount;
+  }
+
+  async getDailyDownloads(sinceDay, siteId = null, shareId = null) {
+    const totals = new Map();
+    for (const [shareIdKey, map] of this.dailyDownloads.entries()) {
+      if (siteId) {
+        const share = this.shares.get(shareIdKey);
+        if (!share || share.siteId !== siteId) continue;
+      }
+      if (shareId && shareIdKey !== shareId) continue;
+      for (const [day, count] of map.entries()) {
+        if (day < sinceDay) continue;
+        totals.set(day, (totals.get(day) || 0) + count);
+      }
+    }
+    return [...totals.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([day, downloads]) => ({ day, downloads }));
   }
 
   async getDailyViews(sinceDay, siteId = null, shareId = null) {
@@ -608,7 +688,7 @@ export class MemoryStore {
   }
 
   async deleteAnalyticsBefore(day) {
-    const counts = { paths: 0, referrers: 0, visitors: 0 };
+    const counts = { paths: 0, referrers: 0, visitors: 0, downloads: 0 };
     for (const [key, row] of this.pathDaily.entries()) {
       if (row.day < day) { this.pathDaily.delete(key); counts.paths += 1; }
     }
@@ -617,6 +697,12 @@ export class MemoryStore {
     }
     for (const [key, row] of this.dailyVisitors.entries()) {
       if (row.day < day) { this.dailyVisitors.delete(key); counts.visitors += 1; }
+    }
+    for (const [shareId, map] of [...this.dailyDownloads.entries()]) {
+      for (const [dayKey, count] of [...map.entries()]) {
+        if (dayKey < day) { map.delete(dayKey); counts.downloads += 1; }
+      }
+      if (map.size === 0) this.dailyDownloads.delete(shareId);
     }
     return counts;
   }
@@ -732,6 +818,22 @@ export class MemoryStore {
     const row = this.deployTokens.get(tokenId);
     if (!row) return null;
     row.lastUsedAt = new Date();
+    return { ...row };
+  }
+
+  async rotateDeployToken(siteId, tokenId, { tokenHash, tokenHint } = {}) {
+    const row = this.deployTokens.get(tokenId);
+    if (!row || row.siteId !== siteId || row.revokedAt) return null;
+    const existingId = this.deployTokensByHash.get(tokenHash);
+    if (existingId && existingId !== tokenId) {
+      const err = new Error('deploy token hash already exists');
+      err.code = 'token_taken';
+      throw err;
+    }
+    if (row.tokenHash) this.deployTokensByHash.delete(row.tokenHash);
+    row.tokenHash = tokenHash;
+    row.tokenHint = tokenHint || '';
+    this.deployTokensByHash.set(tokenHash, tokenId);
     return { ...row };
   }
 

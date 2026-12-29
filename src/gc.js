@@ -74,10 +74,11 @@ export function createGcRunner({ store, config, sitesDir, tmpDir, logger = conso
       const analyticsCutoff = new Date(nowMs - analyticsRetentionDays * 86400000).toISOString().slice(0, 10);
       const analyticsDeleted = typeof store.deleteAnalyticsBefore === 'function'
         ? await store.deleteAnalyticsBefore(analyticsCutoff)
-        : { paths: 0, referrers: 0, visitors: 0 };
+        : { paths: 0, referrers: 0, visitors: 0, downloads: 0 };
       const analyticsRowsDeleted = Number(analyticsDeleted.paths || 0)
         + Number(analyticsDeleted.referrers || 0)
-        + Number(analyticsDeleted.visitors || 0);
+        + Number(analyticsDeleted.visitors || 0)
+        + Number(analyticsDeleted.downloads || 0);
       if (analyticsRowsDeleted > 0) {
         await audit('gc.analytics', 'system', 'pages_share_analytics', {
           cutoff: analyticsCutoff,

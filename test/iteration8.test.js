@@ -274,7 +274,7 @@ test('traffic analytics: visitors, paths, referrers, CSV export and GC retention
   assert.equal(overview.totals.uniqueVisitors, 3);
   assert.equal(overview.daily.length, 7);
   const today = new Date().toISOString().slice(0, 10);
-  assert.deepEqual(overview.daily[overview.daily.length - 1], { day: today, views: 5, visitors: 3 });
+  assert.deepEqual(overview.daily[overview.daily.length - 1], { day: today, views: 5, visitors: 3, downloads: 0 });
   assert.deepEqual(overview.topPaths, [{ path: '/', views: 3 }, { path: '/about', views: 2 }]);
   assert.deepEqual(overview.topReferrers, [
     { referrer: 'direct', views: 3 },
@@ -392,7 +392,7 @@ test('v0.8 meta, limits, config env and stats', async (t) => {
   const { baseUrl } = await startTestServer(t, { analyticsRetentionDays: 45 });
   const client = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await client.meta();
-  assert.equal(meta.version, '0.14.0');
+  assert.equal(meta.version, '0.15.0');
   for (const cap of [
     'sites.redirects',
     'sites.headers',
@@ -415,7 +415,7 @@ test('v0.8 meta, limits, config env and stats', async (t) => {
     PAGES_ANALYTICS_RETENTION_DAYS: '30',
   });
   assert.equal(cfg.analyticsRetentionDays, 30);
-  assert.equal(cfg.version, '0.14.0');
+  assert.equal(cfg.version, '0.15.0');
   const cfgDefault = loadConfig({ DATABASE_URL: 'postgres://unused', PAGES_API_TOKEN: 'token' });
   assert.equal(cfgDefault.analyticsRetentionDays, 90);
 });

@@ -58,6 +58,7 @@ import {
 import { adminConsoleHtml } from './admin-console.js';
 import { hashAccessCode, parseCookies, safeEqual, unlockCookie, verifyAccessCode } from './access-code.js';
 import { createGcRunner } from './gc.js';
+import { createScheduleRunner } from './schedule-runner.js';
 import { extractZip, ZipError } from './zip.js';
 import { buildStoredZip } from './zip-export.js';
 import {
@@ -96,6 +97,7 @@ class HttpError extends Error {
 const REPORT_STATUSES = new Set(['open', 'reviewed', 'actioned', 'dismissed']);
 const SHARE_STATUSES = new Set(['active', 'scheduled', 'expired', 'revoked']);
 const MAX_SHARE_MAX_VIEWS = 1_000_000;
+const MAX_SHARE_MAX_DOWNLOADS = 1_000_000;
 const MAX_BANNER_TEXT_LENGTH = 200;
 const MAX_SITE_VERSION_LIMIT = 100;
 const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,46}[a-z0-9])$/;
@@ -466,6 +468,38 @@ function parseMaxViews(value) {
   return n;
 }
 
+function parseMaxDownloads(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    if (text === '' || text === 'none') return null;
+    if (!/^\d+$/.test(text)) {
+      throw new HttpError(400, 'invalid_max_downloads', `max_downloads must be an integer between 1 and ${MAX_SHARE_MAX_DOWNLOADS}, or null to clear`);
+    }
+    const n = Number(text);
+    if (n < 1 || n > MAX_SHARE_MAX_DOWNLOADS) {
+      throw new HttpError(400, 'invalid_max_downloads', `max_downloads must be an integer between 1 and ${MAX_SHARE_MAX_DOWNLOADS}, or null to clear`);
+    }
+    return n;
+  }
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_SHARE_MAX_DOWNLOADS) {
+    throw new HttpError(400, 'invalid_max_downloads', `max_downloads must be an integer between 1 and ${MAX_SHARE_MAX_DOWNLOADS}, or null to clear`);
+  }
+  return value;
+}
+
+function parseActivateAtInput(value) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new HttpError(400, 'invalid_activate_at', 'activate_at must be an ISO date string');
+  }
+  const ms = Date.parse(value.trim());
+  if (!Number.isFinite(ms)) {
+    throw new HttpError(400, 'invalid_activate_at', 'activate_at must be a valid ISO date string');
+  }
+  return new Date(ms);
+}
+
 function parsePinnedVersionInput(value) {
   if (value === undefined) return undefined;
   if (value === null) return null;
@@ -683,15 +717,17 @@ async function buildAnalyticsData(store, url) {
   const shareId = url.searchParams.get('share_id') || null;
   const rawLimit = Number(url.searchParams.get('limit') || 10);
   const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 100) : 10;
-  const [viewRows, visitorRows, uniqueVisitors, topPaths, topReferrers] = await Promise.all([
+  const [viewRows, visitorRows, downloadRows, uniqueVisitors, topPaths, topReferrers] = await Promise.all([
     store.getDailyViews(since, siteId, shareId),
     store.getDailyVisitors(since, { siteId, shareId }),
+    store.getDailyDownloads(since, siteId, shareId),
     store.getUniqueVisitors(since, { siteId, shareId }),
     store.getAnalyticsPaths(since, { siteId, shareId, limit }),
     store.getAnalyticsReferrers(since, { siteId, shareId, limit }),
   ]);
   const viewsByDay = new Map(viewRows.map((row) => [row.day, Number(row.views || 0)]));
   const visitorsByDay = new Map(visitorRows.map((row) => [row.day, Number(row.visitors || 0)]));
+  const downloadsByDay = new Map(downloadRows.map((row) => [row.day, Number(row.downloads || 0)]));
   const startMs = Date.parse(`${since}T00:00:00Z`);
   const daily = [];
   for (let i = 0; i < days; i += 1) {
@@ -700,15 +736,17 @@ async function buildAnalyticsData(store, url) {
       day,
       views: viewsByDay.get(day) || 0,
       visitors: visitorsByDay.get(day) || 0,
+      downloads: downloadsByDay.get(day) || 0,
     });
   }
   const totalViews = daily.reduce((sum, item) => sum + item.views, 0);
+  const totalDownloads = daily.reduce((sum, item) => sum + item.downloads, 0);
   return {
     range: { from: since, to, days },
     siteId,
     shareId,
     limit,
-    totals: { views: totalViews, uniqueVisitors: Number(uniqueVisitors || 0) },
+    totals: { views: totalViews, uniqueVisitors: Number(uniqueVisitors || 0), downloads: totalDownloads },
     daily,
     topPaths,
     topReferrers,
@@ -720,9 +758,11 @@ function buildAnalyticsCsv(data) {
   const rows = [['section', 'period', 'dimension', 'value']];
   rows.push(['summary', period, 'views', data.totals.views]);
   rows.push(['summary', period, 'unique_visitors', data.totals.uniqueVisitors]);
+  rows.push(['summary', period, 'downloads', data.totals.downloads || 0]);
   for (const day of data.daily) {
     rows.push(['daily', day.day, 'views', day.views]);
     rows.push(['daily', day.day, 'unique_visitors', day.visitors]);
+    rows.push(['daily', day.day, 'downloads', day.downloads || 0]);
   }
   for (const row of data.topPaths) rows.push(['path', period, row.path, row.views]);
   for (const row of data.topReferrers) rows.push(['referrer', period, row.referrer, row.views]);
@@ -1078,6 +1118,14 @@ export function createApp({ store, config, logger = console }) {
 
   const gc = createGcRunner({ store, config, sitesDir, tmpDir, logger, audit });
   const webhooks = createWebhookDispatcher({ store, config, logger });
+  const schedules = createScheduleRunner({
+    store,
+    config,
+    logger,
+    audit,
+    emitEvent: (event, data) => emitEvent(event, data),
+    getVersionDir: (siteId, version) => siteVersionDir(sitesDir, siteId, version),
+  });
 
   async function emitEvent(event, data) {
     try {
@@ -1247,6 +1295,9 @@ export function createApp({ store, config, logger = console }) {
     const versions = await store.listSiteVersions(siteId);
     const keep = new Set(versions.slice(0, maxKeep).map((v) => Number(v.version)));
     keep.add(Number(currentVersion));
+    if (siteRow && siteRow.scheduledVersion !== null && siteRow.scheduledVersion !== undefined) {
+      keep.add(Number(siteRow.scheduledVersion));
+    }
     const shares = await store.listShares(siteId);
     for (const sh of shares) {
       if (shareIsActive(sh) && sh.pinnedVersion !== null && sh.pinnedVersion !== undefined) {
@@ -1280,6 +1331,7 @@ export function createApp({ store, config, logger = console }) {
     let committedDir = null;
     let versionRow = null;
     let versionNumber = null;
+    let cancelledSchedule = null;
     try {
       const usage = await store.getUsage();
       if (usage.bytes + upload.totalBytes > config.maxTotalBytes) {
@@ -1364,6 +1416,13 @@ export function createApp({ store, config, logger = console }) {
           spa,
         });
         if (activate) {
+          if (site.scheduledVersion !== null && site.scheduledVersion !== undefined) {
+            cancelledSchedule = {
+              version: Number(site.scheduledVersion),
+              activateAt: site.scheduledActivateAt ? new Date(site.scheduledActivateAt).toISOString() : null,
+              reason: 'new_version_activated',
+            };
+          }
           let updated = await store.setSiteCurrentVersion(site.id, {
             version: versionNumber,
             sha256: upload.sha256,
@@ -1373,6 +1432,9 @@ export function createApp({ store, config, logger = console }) {
           if (!updated) throw new HttpError(404, 'site_not_found', 'site not found');
           if (Boolean(updated.spa) !== spa) {
             updated = await store.updateSite(site.id, { spa });
+          }
+          if (cancelledSchedule) {
+            updated = await store.updateSite(site.id, { scheduledVersion: null, scheduledActivateAt: null });
           }
           site = updated;
         }
@@ -1396,6 +1458,7 @@ export function createApp({ store, config, logger = console }) {
         note,
         spa,
         activated: activate,
+        ...(cancelledSchedule ? { cancelledSchedule } : {}),
         ...auditExtra,
       });
       await emitEvent('site.version.created', {
@@ -1408,6 +1471,7 @@ export function createApp({ store, config, logger = console }) {
         note,
         spa,
         activated: activate,
+        ...(cancelledSchedule ? { cancelledSchedule } : {}),
         ...auditExtra,
       });
       return { site, versionRow, versionNumber, activated: activate };
@@ -1444,7 +1508,6 @@ export function createApp({ store, config, logger = console }) {
     }
     const result = await createVersionFromUpload(req, site, url, {
       auditExtra: { via: 'deploy_token', deployTokenId: tokenRow.id },
-      forceActivate: true,
     });
     await store.touchDeployToken(tokenRow.id).catch(() => {});
     await audit('deploy_token.use', 'deploy_token', tokenRow.id, {
@@ -1454,12 +1517,13 @@ export function createApp({ store, config, logger = console }) {
       fileCount: result.versionRow.fileCount,
       totalBytes: result.versionRow.totalBytes,
       note: result.versionRow.note || '',
+      activated: Boolean(result.activated),
     });
     return sendJson(res, 201, {
       ok: true,
       site: serializeSite(result.site),
       version: serializeSiteVersion(result.versionRow, result.site.currentVersion),
-      activated: true,
+      activated: Boolean(result.activated),
     });
   }
 
@@ -1484,7 +1548,18 @@ export function createApp({ store, config, logger = console }) {
     if (row.spa !== null && row.spa !== undefined && Boolean(updated.spa) !== Boolean(row.spa)) {
       updated = await store.updateSite(siteId, { spa: Boolean(row.spa) });
     }
-    await audit('site.version.activate', 'site', siteId, { version: Number(version) });
+    let cancelledSchedule = null;
+    if (site.scheduledVersion !== null && site.scheduledVersion !== undefined) {
+      cancelledSchedule = {
+        version: Number(site.scheduledVersion),
+        activateAt: site.scheduledActivateAt ? new Date(site.scheduledActivateAt).toISOString() : null,
+      };
+      updated = await store.updateSite(siteId, { scheduledVersion: null, scheduledActivateAt: null });
+    }
+    await audit('site.version.activate', 'site', siteId, {
+      version: Number(version),
+      ...(cancelledSchedule ? { cancelledSchedule } : {}),
+    });
     await emitEvent('site.version.activated', {
       siteId,
       siteName: updated.name,
@@ -1508,6 +1583,10 @@ export function createApp({ store, config, logger = console }) {
     const accessCode = parseAccessCode(url.searchParams.get('access_code'));
     const accessCodeHash = accessCode ? hashAccessCode(accessCode) : '';
     const maxViews = parseMaxViews(url.searchParams.get('max_views'));
+    const parsedPublishAllowDownload = parseAllowDownloadInput(url.searchParams.get('allow_download'));
+    const allowDownload = parsedPublishAllowDownload === undefined ? false : parsedPublishAllowDownload;
+    const parsedPublishMaxDownloads = parseMaxDownloads(url.searchParams.get('max_downloads'));
+    const maxDownloads = parsedPublishMaxDownloads === undefined ? null : parsedPublishMaxDownloads;
     const title = parsePreviewText(url.searchParams.get('title'), 'title', 120);
     const description = parsePreviewText(url.searchParams.get('description'), 'description', 300);
     const slug = parseSlug(url.searchParams.get('slug'));
@@ -1528,6 +1607,8 @@ export function createApp({ store, config, logger = console }) {
         accessCodeHash,
         maxViews,
         expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000),
+        allowDownload,
+        maxDownloads,
       });
     } catch (err) {
       await store.deleteSite(row.id).catch(() => {});
@@ -1546,6 +1627,8 @@ export function createApp({ store, config, logger = console }) {
       description,
       hasAccessCode: Boolean(accessCodeHash),
       maxViews,
+      allowDownload,
+      maxDownloads,
     });
     await emitEvent('share.created', {
       site: { id: row.id, name: row.name },
@@ -1753,6 +1836,22 @@ export function createApp({ store, config, logger = console }) {
       if (!share.allowDownload) {
         return sendError(res, 403, 'download_disabled', 'package download is not enabled for this share', gateHeaders);
       }
+      const maxDownloads = share.maxDownloads === null || share.maxDownloads === undefined ? null : Number(share.maxDownloads);
+      const downloadLimitReached = () => {
+        if (method === 'HEAD') {
+          res.writeHead(410, {
+            ...SECURITY_HEADERS,
+            ...gateHeaders,
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          return res.end();
+        }
+        return sendError(res, 410, 'download_limit_reached', 'download limit reached for this share', gateHeaders);
+      };
+      if (maxDownloads !== null && Number(share.downloadCount || 0) >= maxDownloads) {
+        return downloadLimitReached();
+      }
       const downloadDir = pinnedRow
         ? siteVersionDir(sitesDir, site.id, Number(share.pinnedVersion))
         : siteContentDir(sitesDir, site);
@@ -1781,14 +1880,18 @@ export function createApp({ store, config, logger = console }) {
           await fsp.rm(zipPath, { force: true }).catch(() => {});
           return res.end();
         }
-        await store.recordDownload(share.id).catch((err) => {
+        let recorded;
+        try {
+          recorded = await store.recordDownload(share.id);
+        } catch (err) {
           logger.error?.(JSON.stringify({
             level: 'error',
             msg: 'download record failed',
             shareId: share.id,
             error: err?.message || String(err),
           }));
-        });
+        }
+        if (recorded === false) return downloadLimitReached();
         res.writeHead(200, {
           ...SECURITY_HEADERS,
           ...gateHeaders,
@@ -2048,6 +2151,11 @@ export function createApp({ store, config, logger = console }) {
           'shares.review_banner',
           'shares.download',
           'shares.clone',
+          'shares.max_downloads',
+          'analytics.downloads',
+          'sites.version_schedule',
+          'sites.deploy_token_rotate',
+          'sites.deploy_draft',
           'webhooks.site_filter',
           'sites.version_retention',
           'audit.time_range',
@@ -2063,6 +2171,8 @@ export function createApp({ store, config, logger = console }) {
           maxFiles: config.maxFiles,
           maxFileBytes: config.maxFileBytes,
           maxTtlHours: config.maxTtlHours,
+          maxShareMaxViews: MAX_SHARE_MAX_VIEWS,
+          maxShareMaxDownloads: MAX_SHARE_MAX_DOWNLOADS,
           maxSiteVersions: config.maxSiteVersions,
           maxSites: config.maxSites,
           maxTotalBytes: config.maxTotalBytes,
@@ -2525,7 +2635,7 @@ export function createApp({ store, config, logger = console }) {
         offset: 0,
       });
       const nowMs = Date.now();
-      const lines = ['id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text,allow_download,download_count'];
+      const lines = ['id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text,allow_download,download_count,max_downloads,remaining_downloads'];
       for (const row of rows) {
         const derivedStatus = shareStateOf(row, nowMs);
         const active = derivedStatus === 'active';
@@ -2554,6 +2664,10 @@ export function createApp({ store, config, logger = console }) {
           row.bannerText || '',
           row.allowDownload ? 'true' : 'false',
           Number(row.downloadCount || 0),
+          row.maxDownloads === null || row.maxDownloads === undefined ? '' : Number(row.maxDownloads),
+          row.maxDownloads === null || row.maxDownloads === undefined
+            ? ''
+            : Math.max(0, Number(row.maxDownloads) - Number(row.downloadCount || 0)),
         ].map(csvCell).join(','));
       }
       const body = Buffer.from(`${lines.join('\n')}\n`, 'utf8');
@@ -2636,14 +2750,18 @@ export function createApp({ store, config, logger = console }) {
       const hasDownloadField = Object.prototype.hasOwnProperty.call(body, 'allow_download');
       const hasDownloadAlias = Object.prototype.hasOwnProperty.call(body, 'allowDownload');
       const hasAllowDownload = hasDownloadField || hasDownloadAlias;
+      const hasMaxDownloadsField = Object.prototype.hasOwnProperty.call(body, 'max_downloads');
+      const hasMaxDownloadsAlias = Object.prototype.hasOwnProperty.call(body, 'maxDownloads');
+      const hasMaxDownloads = hasMaxDownloadsField || hasMaxDownloadsAlias;
       let batchAllowedCidrs;
       let batchPinnedVersion;
       let batchStartsAt;
       let batchBannerText;
       let batchAllowDownload;
+      let batchMaxDownloads;
       if (action === 'set_access') {
-        if (!hasAllowed && !hasPinned && !hasStarts && !hasBanner && !hasAllowDownload) {
-          throw new HttpError(400, 'empty_update', 'set_access requires allowed_cidrs, pinned_version, starts_at, banner_text and/or allow_download');
+        if (!hasAllowed && !hasPinned && !hasStarts && !hasBanner && !hasAllowDownload && !hasMaxDownloads) {
+          throw new HttpError(400, 'empty_update', 'set_access requires allowed_cidrs, pinned_version, starts_at, banner_text, allow_download and/or max_downloads');
         }
         if (hasAllowed) batchAllowedCidrs = parseAllowedCidrsInput(body.allowed_cidrs, config);
         if (hasPinned) batchPinnedVersion = parsePinnedVersionInput(hasPinnedField ? body.pinned_version : body.version);
@@ -2657,6 +2775,11 @@ export function createApp({ store, config, logger = console }) {
           const rawAllow = hasDownloadField ? body.allow_download : body.allowDownload;
           const parsedAllow = parseAllowDownloadInput(rawAllow);
           batchAllowDownload = parsedAllow === undefined ? false : parsedAllow;
+        }
+        if (hasMaxDownloads) {
+          const rawMaxDownloads = hasMaxDownloadsField ? body.max_downloads : body.maxDownloads;
+          const parsedMaxDownloads = parseMaxDownloads(rawMaxDownloads);
+          batchMaxDownloads = parsedMaxDownloads === undefined ? null : parsedMaxDownloads;
         }
       }
       const results = [];
@@ -2759,6 +2882,10 @@ export function createApp({ store, config, logger = console }) {
           patch.allowDownload = batchAllowDownload;
           fields.push('allowDownload');
         }
+        if (hasMaxDownloads) {
+          patch.maxDownloads = batchMaxDownloads;
+          fields.push('maxDownloads');
+        }
         const row = await store.updateShare(share.siteId, share.id, patch);
         if (!row) {
           results.push({ shareId, ok: false, code: 'share_not_found' });
@@ -2774,6 +2901,7 @@ export function createApp({ store, config, logger = console }) {
           ...(hasStarts ? { startsAt: row.startsAt ? new Date(row.startsAt).toISOString() : null } : {}),
           ...(hasBanner ? { bannerText: row.bannerText || '' } : {}),
           ...(hasAllowDownload ? { allowDownload: Boolean(row.allowDownload) } : {}),
+          ...(hasMaxDownloads ? { maxDownloads: row.maxDownloads === null || row.maxDownloads === undefined ? null : Number(row.maxDownloads) } : {}),
         });
         await emitEvent('share.updated', {
           share: shareView(config, row),
@@ -3123,6 +3251,32 @@ export function createApp({ store, config, logger = console }) {
       if (!row) return sendError(res, 404, 'deploy_token_not_found', 'deploy token not found');
       await audit('deploy_token.revoke', 'deploy_token', row.id, { siteId: row.siteId, hint: row.tokenHint });
       return sendJson(res, 200, { ok: true, deployToken: deployTokenView(config, row) });
+    }
+    const rotateDeployTokenMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/deploy-tokens\/([A-Za-z0-9_]+)\/rotate$/.exec(pathname);
+    if (rotateDeployTokenMatch && method === 'POST') {
+      const existing = await store.getDeployToken(rotateDeployTokenMatch[1], rotateDeployTokenMatch[2]);
+      if (!existing) return sendError(res, 404, 'deploy_token_not_found', 'deploy token not found');
+      if (existing.revokedAt) return sendError(res, 409, 'deploy_token_revoked', 'revoked deploy token cannot be rotated');
+      const plain = newDeployToken();
+      let row;
+      try {
+        row = await store.rotateDeployToken(existing.siteId, existing.id, {
+          tokenHash: hashDeployToken(plain),
+          tokenHint: plain.slice(-6),
+        });
+      } catch (err) {
+        if (err && err.code === 'token_taken') {
+          return sendError(res, 409, 'token_taken', 'deploy token already exists');
+        }
+        throw err;
+      }
+      if (!row) return sendError(res, 409, 'deploy_token_revoked', 'revoked deploy token cannot be rotated');
+      await audit('deploy_token.rotate', 'deploy_token', row.id, {
+        siteId: row.siteId,
+        previousHint: existing.tokenHint,
+        hint: row.tokenHint,
+      });
+      return sendJson(res, 200, { ok: true, deployToken: deployTokenView(config, row, { token: plain }) });
     }
 
     const cloneMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/clone$/.exec(pathname);
@@ -3486,6 +3640,75 @@ export function createApp({ store, config, logger = console }) {
     if (activateVersionMatch && method === 'POST') {
       return handleActivateVersion(req, res, activateVersionMatch[1], Number(activateVersionMatch[2]));
     }
+    const scheduleVersionMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/versions\/(\d+)\/schedule$/.exec(pathname);
+    if (scheduleVersionMatch && method === 'POST') {
+      const site = await store.getSite(scheduleVersionMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const version = Number(scheduleVersionMatch[2]);
+      if (Number(site.currentVersion || 0) === version) {
+        throw new HttpError(400, 'version_already_current', 'version is already the active site version');
+      }
+      const row = await store.getSiteVersion(site.id, version);
+      if (!row) return sendError(res, 404, 'version_not_found', 'site version not found');
+      const dir = siteVersionDir(sitesDir, site.id, version);
+      try {
+        const st = await fsp.stat(dir);
+        if (!st.isDirectory()) throw new Error('not a directory');
+      } catch {
+        throw new HttpError(409, 'version_files_missing', 'site version files are missing');
+      }
+      const body = await readJsonBody(req, 8 * 1024);
+      const rawActivateAt = Object.prototype.hasOwnProperty.call(body, 'activate_at') ? body.activate_at : body.activateAt;
+      const activateAt = parseActivateAtInput(rawActivateAt);
+      if (activateAt.getTime() <= Date.now()) {
+        throw new HttpError(400, 'activate_at_in_past', 'activate_at must be in the future');
+      }
+      if (site.expiresAt && activateAt.getTime() >= new Date(site.expiresAt).getTime()) {
+        throw new HttpError(400, 'activate_at_after_site_expiry', 'activate_at must be before the site expires');
+      }
+      const previous = site.scheduledVersion !== null && site.scheduledVersion !== undefined
+        ? {
+          version: Number(site.scheduledVersion),
+          activateAt: site.scheduledActivateAt ? new Date(site.scheduledActivateAt).toISOString() : null,
+        }
+        : null;
+      const updated = await store.scheduleVersionActivation(site.id, { version, activateAt });
+      if (!updated) return sendError(res, 404, 'site_not_found', 'site not found');
+      const activateIso = activateAt.toISOString();
+      await audit('site.version.schedule', 'site', site.id, {
+        version,
+        activateAt: activateIso,
+        replacedSchedule: previous,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        site: serializeSite(updated),
+        schedule: { version, activateAt: activateIso },
+      });
+    }
+    const scheduleCancelMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/schedule$/.exec(pathname);
+    if (scheduleCancelMatch && method === 'DELETE') {
+      const site = await store.getSite(scheduleCancelMatch[1]);
+      if (!site) return sendError(res, 404, 'site_not_found', 'site not found');
+      const hadSchedule = site.scheduledVersion !== null && site.scheduledVersion !== undefined;
+      let updated = site;
+      if (hadSchedule) {
+        const cancelled = await store.cancelScheduledActivation(site.id);
+        if (cancelled) {
+          updated = cancelled;
+          await audit('site.version.schedule_cancel', 'site', site.id, {
+            version: Number(site.scheduledVersion),
+            activateAt: site.scheduledActivateAt ? new Date(site.scheduledActivateAt).toISOString() : null,
+            reason: 'manual',
+          });
+        }
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        cancelled: Boolean(hadSchedule && updated !== site),
+        site: serializeSite(updated),
+      });
+    }
 
     const diffMatch = /^\/v1\/sites\/([A-Za-z0-9_]+)\/diff$/.exec(pathname);
     if (diffMatch && method === 'GET') {
@@ -3536,6 +3759,14 @@ export function createApp({ store, config, logger = console }) {
       if (pinnedShares.length > 0) {
         throw new HttpError(409, 'version_pinned_by_share', `version is pinned by ${pinnedShares.length} active share(s)`);
       }
+      if (site.scheduledVersion !== null && site.scheduledVersion !== undefined && Number(site.scheduledVersion) === version) {
+        await store.updateSite(site.id, { scheduledVersion: null, scheduledActivateAt: null });
+        await audit('site.version.schedule_cancel', 'site', site.id, {
+          version,
+          activateAt: site.scheduledActivateAt ? new Date(site.scheduledActivateAt).toISOString() : null,
+          reason: 'version_deleted',
+        });
+      }
       await store.deleteSiteVersion(site.id, version);
       await fsp.rm(siteVersionDir(sitesDir, site.id, version), { recursive: true, force: true }).catch(() => {});
       await audit('site.version.delete', 'site', site.id, { version });
@@ -3582,6 +3813,11 @@ export function createApp({ store, config, logger = console }) {
         : (Object.prototype.hasOwnProperty.call(body, 'allowDownload') ? body.allowDownload : undefined);
       const parsedAllowDownload = parseAllowDownloadInput(rawAllowDownload);
       const allowDownload = parsedAllowDownload === undefined ? false : parsedAllowDownload;
+      const rawMaxDownloads = Object.prototype.hasOwnProperty.call(body, 'max_downloads')
+        ? body.max_downloads
+        : (Object.prototype.hasOwnProperty.call(body, 'maxDownloads') ? body.maxDownloads : undefined);
+      const parsedMaxDownloads = parseMaxDownloads(rawMaxDownloads);
+      const maxDownloads = parsedMaxDownloads === undefined ? null : parsedMaxDownloads;
       const expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000);
       assertStartsBeforeExpiry(startsAt, expiresAt);
       await assertSlugAvailable(store, slug);
@@ -3604,6 +3840,7 @@ export function createApp({ store, config, logger = console }) {
           startsAt,
           bannerText,
           allowDownload,
+          maxDownloads,
         });
       } catch (err) {
         rethrowSlugConflict(err);
@@ -3622,6 +3859,7 @@ export function createApp({ store, config, logger = console }) {
         startsAt: startsAt ? startsAt.toISOString() : null,
         bannerText,
         allowDownload,
+        maxDownloads,
       });
       await emitEvent('share.created', {
         site: { id: site.id, name: site.name },
@@ -3686,6 +3924,7 @@ export function createApp({ store, config, logger = console }) {
           startsAt: existing.startsAt || null,
           bannerText: existing.bannerText || '',
           allowDownload: Boolean(existing.allowDownload),
+          maxDownloads: existing.maxDownloads === null || existing.maxDownloads === undefined ? null : Number(existing.maxDownloads),
         });
       } catch (err) {
         rethrowSlugConflict(err);
@@ -3703,6 +3942,7 @@ export function createApp({ store, config, logger = console }) {
         startsAt: row.startsAt ? new Date(row.startsAt).toISOString() : null,
         bannerText: row.bannerText || '',
         allowDownload: Boolean(row.allowDownload),
+        maxDownloads: row.maxDownloads === null || row.maxDownloads === undefined ? null : Number(row.maxDownloads),
       });
       await emitEvent('share.created', {
         site: { id: site.id, name: site.name },
@@ -3798,8 +4038,12 @@ export function createApp({ store, config, logger = console }) {
         const rawAllow = Object.prototype.hasOwnProperty.call(body, 'allow_download') ? body.allow_download : body.allowDownload;
         patch.allowDownload = parseAllowDownloadInput(rawAllow);
       }
+      if (Object.prototype.hasOwnProperty.call(body, 'max_downloads') || Object.prototype.hasOwnProperty.call(body, 'maxDownloads')) {
+        const rawMaxDownloads = Object.prototype.hasOwnProperty.call(body, 'max_downloads') ? body.max_downloads : body.maxDownloads;
+        patch.maxDownloads = parseMaxDownloads(rawMaxDownloads);
+      }
       if (Object.keys(patch).length === 0) {
-        throw new HttpError(400, 'empty_update', 'provide at least one of ttl_hours, label, title, description, access_code, max_views, slug, allowed_cidrs, pinned_version, starts_at, banner_text, allow_download');
+        throw new HttpError(400, 'empty_update', 'provide at least one of ttl_hours, label, title, description, access_code, max_views, slug, allowed_cidrs, pinned_version, starts_at, banner_text, allow_download, max_downloads');
       }
       const effectiveStartsAt = Object.prototype.hasOwnProperty.call(patch, 'startsAt') ? patch.startsAt : existing.startsAt;
       const effectiveExpiresAt = Object.prototype.hasOwnProperty.call(patch, 'expiresAt') ? patch.expiresAt : existing.expiresAt;
@@ -3823,6 +4067,7 @@ export function createApp({ store, config, logger = console }) {
         startsAt: row.startsAt ? new Date(row.startsAt).toISOString() : null,
         bannerText: row.bannerText || '',
         allowDownload: Boolean(row.allowDownload),
+        maxDownloads: row.maxDownloads === null || row.maxDownloads === undefined ? null : Number(row.maxDownloads),
       });
       await emitEvent('share.updated', {
         share: shareView(config, row),
@@ -4062,5 +4307,5 @@ export function createApp({ store, config, logger = console }) {
     }
   }
 
-  return { handler, gc, webhooks };
+  return { handler, gc, webhooks, schedules };
 }

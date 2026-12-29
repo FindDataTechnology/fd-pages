@@ -89,8 +89,8 @@ test('scheduled shares: starts_at visibility, banner injection, validation, batc
   const { baseUrl, store } = await startTestServer(t, { trustProxy: true });
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
-  assert.equal(meta.version, '0.14.0');
-  assert.equal(meta.capabilities.length, 50);
+  assert.equal(meta.version, '0.15.0');
+  assert.equal(meta.capabilities.length, 55);
   for (const cap of ['shares.schedule', 'shares.review_banner', 'webhooks.site_filter', 'sites.version_retention', 'audit.time_range', 'audit.pagination']) {
     assert.ok(meta.capabilities.includes(cap), `missing ${cap}`);
   }
@@ -234,7 +234,7 @@ test('scheduled shares: starts_at visibility, banner injection, validation, batc
   const sched2 = await root.createShare(siteId, { label: 'csv scheduled, with "quote"', startsAt: new Date(Date.now() + 7200 * 1000).toISOString(), bannerText: 'CSV "banner", here' });
   const csv = await root.exportSharesCsv({ q: 'schedule-site', limit: 100 });
   const lines = csv.trimEnd().split('\n').map(parseCsvLine);
-  assert.equal(lines[0].length, 24);
+  assert.equal(lines[0].length, 26);
   assert.equal(lines[0][20], 'starts_at');
   assert.equal(lines[0][21], 'banner_text');
   const header = lines[0];
@@ -254,7 +254,7 @@ test('scheduled shares: starts_at visibility, banner injection, validation, batc
   const adminRes = await fetch(`${baseUrl}/admin`);
   assert.equal(adminRes.status, 200);
   const adminHtml = await adminRes.text();
-  assert.ok(adminHtml.includes('v0.14.0'));
+  assert.ok(adminHtml.includes('v0.15.0'));
   assert.ok(adminHtml.includes('<option value="scheduled">待生效</option>'));
   assert.ok(adminHtml.includes('data-action="share-edit"'));
   assert.ok(adminHtml.includes('定时'));

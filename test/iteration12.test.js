@@ -304,8 +304,8 @@ test('share batch set_access, share.updated webhooks, audits, share CSV export a
   const { baseUrl, store, app } = await startTestServer(t, { trustProxy: true, webhookIntervalMs: 20 });
   const root = createPagesClient({ baseUrl, token: TEST_TOKEN });
   const meta = await root.meta();
-  assert.equal(meta.version, '0.14.0');
-  assert.equal(meta.capabilities.length, 50);
+  assert.equal(meta.version, '0.15.0');
+  assert.equal(meta.capabilities.length, 55);
   for (const cap of ['shares.pinned_version', 'shares.ip_allowlist', 'shares.batch_access', 'shares.export_csv']) {
     assert.ok(meta.capabilities.includes(cap), `missing capability ${cap}`);
   }
@@ -434,7 +434,7 @@ test('share batch set_access, share.updated webhooks, audits, share CSV export a
 
   const csv = await root.exportSharesCsv({ siteId: siteCsv.site.id });
   const lines = csv.trimEnd().split('\n');
-  assert.equal(lines[0], 'id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text,allow_download,download_count');
+  assert.equal(lines[0], 'id,site_id,site_name,owner,project_id,task_id,source,slug,label,title,status,url,created_at,expires_at,revoked_at,view_count,max_views,has_access_code,allowed_cidrs,pinned_version,starts_at,banner_text,allow_download,download_count,max_downloads,remaining_downloads');
   assert.equal(lines.length, 4);
   const activeRows = lines.slice(1).map(parseCsvLine).filter((r) => r[10] === 'active');
   assert.equal(activeRows.length, 1);
@@ -492,7 +492,7 @@ test('share batch set_access, share.updated webhooks, audits, share CSV export a
   const adminRes = await fetch(`${baseUrl}/admin`);
   assert.equal(adminRes.status, 200);
   const html = await adminRes.text();
-  assert.ok(html.includes('v0.14.0'));
+  assert.ok(html.includes('v0.15.0'));
   assert.ok(html.includes('id="shares-export-btn"'));
   assert.ok(html.includes('data-action="share-edit"'));
   assert.ok(html.includes('分享 IP 上限'));
