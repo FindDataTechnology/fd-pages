@@ -1,4 +1,4 @@
-# 全球访问与稳定性（v0.16 边界与运维手册）
+# 全球访问与稳定性（v0.19 边界与运维手册）
 
 本文记录 fd-pages 当前的生产拓扑、已具备的稳定性能力、以及全球 CDN / 高可用 / 备份的落地方式与边界。目标：对外承诺与现状一致。
 
@@ -41,34 +41,68 @@
 - 过渡方案：至少对 PG 做定时备份与快速恢复演练；单副本故障时由 K8s 重启，RTO 取决于调度与卷挂载。
 - 边缘：多入口 VIP/多 Caddy 实例 + SafeLine 高可用需单独规划；当前 SafeLine 社区版是单点。
 
-## 5. 备份与恢复（遵守既有备份裁决）
+## 5. 备份与恢复（v0.19 已自动化）
 
-**不要**在 cheap 集群（cheap-ts）内保存备份：不建 backup PVC、不写集群内卷。备份副本放集群外受控位置，如 windows-laptop（100.64.0.10）或 admin 的 RustFS（100.64.0.5）。
+**不在 cheap 集群（cheap-ts）内保存备份**：不建 backup PVC、不写集群内卷。最终副本落在集群外的 windows-laptop（`chengsi@100.64.0.10`）`D:\fd-backups\fd-pages`；cheap3 仅做短时 staging 与定时调度。部署仓真源与详细运维手册见 `fd-infra-deploy/docs/volume-and-db-backup-restore.md` §6。
 
-需要备份的两类数据：
-1. PostgreSQL `fd_pages` 库：`pg_dump -Fc` 定期导出（业务表含 sites/shares/versions/domains/tokens/webhooks/audit 等），保留多代；导出文件校验后传输到外部备份位置。
-2. 站点文件 PVC `fd-pages-data`（`/data/sites`）：可用 `kubectl cp` 或临时 Pod tar 打包同步到同一外部位置；恢复时解包回 PVC。
+### 5.1 自动化编排
 
-恢复演练步骤（至少季度一次，在非生产库/目录验证）：
-1. 在临时库 `fd_pages_restore_test` 执行 `pg_restore --no-owner --role=fd_pages -d ...`（或先建库并授权）。
-2. 解包站点文件到临时 `PAGES_DATA_DIR`，启动 fd-pages 指向该库与目录。
-3. 调用 `/readyz`、`/v1/meta`、抽查站点页面/manifest/digest 与下载；确认后再切换生产。
+- 调度（cheap3 宿主 cron `/etc/cron.d/fd-pages-backup`，真源 `fd-infra-deploy/tools/host/cron.d-cheap3/fd-pages-backup`，CST）：每日 **04:47** `run` 备份；每日 **09:23** `check` 心跳/最新包检查；每周日 **05:41** `restore-test` 一键恢复演练。
+- 主脚本：cheap3 `/usr/local/sbin/fd-pages-backup.sh`（真源 `fd-infra-deploy/tools/host/fd-pages-backup.sh`）。
+- 远端 helper：Windows `C:\fd-tools\fd-pages-sink.ps1`（真源 `fd-infra-deploy/tools/host/fd-pages-sink.ps1`），提供 `free/mkdir/verify/rmdir/rm/prune/latest`。
 
-备份脚本/计划（由运维在集群外定时执行）：
+### 5.2 备份内容与落盘契约
+
+每次 `run` 生成一个 UTC 时间戳 bundle（如 `20261229T221713Z`）：
+
+1. **PostgreSQL `fd_pages` 库**：`kubectl -n postgres exec postgres-0 -- pg_dump -U fd_pages -d fd_pages -Fc -Z6 > db.dump`，并用 `pg_restore --list` 核对包含 `pages_sites`。
+2. **站点文件 PVC `/data/sites`**：`kubectl -n fd-prod exec deploy/fd-pages -- tar czf - -C /data sites > sites.tar.gz`，并校验归档可读。
+3. **`manifest.json`**：记录 `db.bytes/sha256`、`sites.bytes/sha256/files`、业务表计数 `sites/versions/shares/domains`、备份前后计数与 `consistency.stable`、生产镜像版本。
+4. 上传到 `windows-laptop:D:/fd-backups/fd-pages/<ts>/`：先 `db.dump`、`sites.tar.gz`，**最后** `manifest.json`（manifest 存在才视为完整 bundle）；每个文件用 helper 做远端 `size+sha256` 双端核验。
+5. 远端保留最近 **7** 个完整 bundle（按 bundle 名倒序，带 manifest 才计入），并清理超过 2 天的不完整目录；cheap3 本地 staging `/var/backups/fd-pages` 成功后只留最近 **1** 份。
+6. 空间门：远端 D: 可用 ≥ 8 GiB、cheap3 staging 可用 ≥ 1 GiB；不足时失败并告警，不静默跳过。
+
+### 5.3 失败告警与心跳
+
+- 任一步失败（`pg_dump`、tar、上传、核验、轮转、心跳检查等）会 POST 一条 `[fd-pages]` 文本到集群既有 Mattermost webhook（Secret `fd-prod/mattermost-alert-webhook` 的 `url` 键），不打印任何 token/密码；该 webhook 读取权限仅授予备份 SA。
+- 成功写心跳 `/var/lib/fd-pages-backup.last`（含 bundle、远端路径、大小/sha256、计数、`verify=sha256-ok`）；**只有远端双端核验通过后才写**。
+- `check` 检查：心跳 ≤ 26 小时、Windows 远端最新完整 bundle 与心跳 bundle 一致、D: 可用 ≥ 8 GiB；任一不满足 exit 1 并告警。
+- 最小权限凭据（已落地，不提交仓库）：`fd-prod` SA `fd-pages-backup` + Secret `fd-pages-backup-token` + Role/RoleBinding `fd-pages-backup`（Pod get/list/watch/create/delete、pods/exec、pods/portforward、pods/log、Deployment get、仅 `fd-pages-env` 与 `mattermost-alert-webhook` 两个 Secret get）；`postgres` namespace Role/RoleBinding `fd-pages-backup-postgres`（Pod get/list + pods/exec）；cheap3 `/etc/fd-pages-backup/kubeconfig`（600）；`/root/.ssh/fd_pages_backup` 已把公钥加入 Windows `C:\ProgramData\ssh\administrators_authorized_keys`。
+
+### 5.4 一键恢复演练（`restore-test`）
+
+`restore-test` 默认从 Windows 远端取最新完整 bundle（也可传历史 bundle 时间戳）：
+
+1. 下载 `manifest.json`、`db.dump`、`sites.tar.gz`，本地重新计算 size/sha256 与 manifest 比对。
+2. 在 `postgres-0` 建临时库 `fd_pages_restore_test`，`pg_restore -U fd --no-owner --role=fd_pages --dbname=fd_pages_restore_test --exit-on-error`；核对 `pages_sites/pages_site_versions/pages_shares/pages_site_domains` 计数与 manifest 完全一致。
+3. 解包站点文件到 cheap3 `/var/tmp/fd-pages-restore-test.*/data`，`chown -R 1000:1000`，核对文件数与 manifest 一致。
+4. 用**生产 Deployment 当前镜像**和 `fd-pages-env`（`DATABASE_URL` 改写为临时库）在 cheap3 节点起临时 Pod `fd-pages-restore-test`（hostPath 挂恢复目录），等待 Ready；在 Pod 内请求 `/healthz`、`/readyz` 均须 200。
+5. 若恢复库存在未撤销/未过期的公开分享，在 Pod 内访问 `/p/<token>/` 校验 200，并把响应 `<title>` 与恢复出的对应版本 `index.html` 比对（同时覆盖固定版本分享）。
+6. 报告写 `/var/lib/fd-pages-backup-drill.last` 并留档到 `D:/fd-backups/fd-pages/drills/restore-drill-<ts>.json`；无论成败清理临时 Pod、临时库（`DROP DATABASE ... WITH (FORCE)`）与临时目录。
+7. 生产原地恢复切换（替换生产 PVC/库）尚未自动化，仍需维护窗口人工执行；恢复前先另备一份。
+
+### 5.5 生产实测记录（2026-12-30）
+
+- 备份：测试站点（2 版本 + 1 个固定 v1 公开分享）bundle `20261229T221301Z` 产出 `db.dump=80439B`、`sites.tar.gz=364B/2 files`，`counts={sites:1,versions:2,shares:1,domains:0}`，远端双端 `sha256` 核验通过。
+- 一键恢复演练：同一 bundle 从 Windows 远端取回并核验通过，临时库恢复 `COUNTS_OK`、站点文件 `files=2`、`healthz=200`、`readyz=200`、公开分享页 `200`、`publicShareTitleMatch=true`（恢复页面确实来自固定 v1 的 `index.html`，605B）；演练后临时 Pod/库/目录清理干净。
+- 清理后最终备份：测试站点删除后生产计数归零，bundle `20261229T221713Z` 备份 `verify=sha256-ok`；`check` 返回 `OK`；通过 `FD_PAGES_BACKUP_MAX_AGE_HOURS=0.000001` 注入心跳过期，`check` exit 1 且 Mattermost `[fd-pages]` 告警发送成功。
+- 保留策略：Windows 临时根目录夹具自证 `prune -Keep 7` 保留最新 7 个完整目录、删除超期完整目录与 3 天前不完整目录、保留新的不完整目录；夹具已清理。
+- 清理状态：生产库 `pages_sites=0`、`pages_site_versions=0`、`pages_shares=0`、`pages_site_domains=0`，`/data/sites` 为空，无残留临时 Pod/临时库/临时目录。
 
 ```bash
-# 示例：在能访问集群的运维机执行，输出直接送到外部备份主机，不落 cheap 集群卷
-kubectl -n postgres exec postgres-0 -- pg_dump -U app -Fc -d fd_pages > /tmp/fd_pages_$(date +%F).dump
-scp /tmp/fd_pages_$(date +%F).dump backup-host:/backup/fd-pages/
-# 站点文件
-kubectl -n fd-prod exec deploy/fd-pages -- tar czf - -C /data sites > /tmp/fd_pages_sites_$(date +%F).tgz
-scp /tmp/fd_pages_sites_$(date +%F).tgz backup-host:/backup/fd-pages/
-rm -f /tmp/fd_pages_*.dump /tmp/fd_pages_sites_*.tgz
+# 在 cheap3 上手动执行与排查
+/usr/local/sbin/fd-pages-backup.sh run
+/usr/local/sbin/fd-pages-backup.sh check
+/usr/local/sbin/fd-pages-backup.sh restore-test
+cat /var/lib/fd-pages-backup.last
+cat /var/lib/fd-pages-backup-drill.last
 ```
 
-## 6. 本轮未自动化的部分（诚实边界）
+## 6. 仍未自动化的部分（诚实边界）
 
-- CDN 接入、对象存储文件后端、多副本 Deployment/PDB、SafeLine 多活、备份定时任务与恢复演练脚本**尚未在本轮实施**（涉及生产基础设施与外部账号，需单独变更窗口）。本轮交付的是明确的现状、方案与操作手册；如需我继续在部署仓实施其中某项，可按部署仓流程逐项落地。
+- CDN 接入、站点文件对象存储后端、多副本 Deployment/PDB、SafeLine 多活**尚未实施**（需外部账号/架构变更窗口）。
+- 备份自动化与一键恢复演练已在 v0.19 落地（见 §5）；生产原地回切切换仍需人工维护窗口。
+- v0.18 自定义域名生产公共可信证书验收因 cheap3 为国内节点、未备案测试域名的跨境 ACME 链路被 reset 而挂起，等境外边缘主机到位后继续（见 §7 与 `docs/CUSTOM_DOMAINS.md`）。
 
 ## 7. 自定义域名独立边缘（v0.18 方案与回滚策略）
 
