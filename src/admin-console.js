@@ -909,7 +909,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-si
         var parts = answer.split(',');
         if (parts.length < 2) throw new Error('格式应为：版本号,ISO 时间');
         var verText = parts[0].trim();
-        if (!/^\d+$/.test(verText) || Number(verText) < 1) throw new Error('版本号必须是正整数');
+        if (!/^\\d+$/.test(verText) || Number(verText) < 1) throw new Error('版本号必须是正整数');
         var whenText = parts.slice(1).join(',').trim();
         var sched = await api('/v1/sites/' + encodeURIComponent(siteId) + '/versions/' + encodeURIComponent(Number(verText)) + '/schedule', { method: 'POST', body: { activate_at: whenText } });
         notice('global-notice', '定时发布已设置：v' + sched.schedule.version + ' @ ' + sched.schedule.activateAt, 'ok');

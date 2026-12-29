@@ -452,6 +452,8 @@ test('v0.15 config env, meta and admin console v0.15 markers', async (t) => {
   for (const text of ['share-max-downloads', '下载上限', '剩余下载', '交付包下载', 'site-schedule', '设置定时发布', '取消定时', '定时发布']) {
     assert.ok(admin.includes(text), `missing ${text}`);
   }
+  assert.ok(admin.includes('/^\\d+$/.test(verText)'), 'served admin console schedule version regex must keep its backslash');
+  assert.ok(!admin.includes('/^d+$/.test(verText)'), 'served admin console schedule version regex lost its backslash');
   const m = admin.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(m);
   assert.doesNotThrow(() => new Function(m[1]));
